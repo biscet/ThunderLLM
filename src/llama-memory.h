@@ -6,6 +6,8 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <string>
+#include <utility>
 #include <vector>
 
 struct llama_ubatch;
@@ -113,6 +115,12 @@ struct llama_memory_i {
 
     virtual ~llama_memory_i() = default;
 
+
+
+
+    void set_owner(llama_context * lctx) { owner = lctx; }
+    llama_context * get_owner() const { return owner; }
+
     // split the input batch into a set of ubatches and verify that they can fit into the cache
     // return a context object containing the ubatches and memory state required to process them
     // check the llama_memory_context_i::get_status() for the result
@@ -132,6 +140,10 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+
+
+    virtual void set_kq_range_allowed(bool allowed) { GGML_UNUSED(allowed); }
+
     //
     // ops
     //
@@ -150,12 +162,23 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+
+
+    virtual void collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const = 0;
+
     //
     // state write/read
     //
 
+
+
+    virtual bool seq_ops_write_device() const { return false; }
+
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+private:
+    llama_context * owner = nullptr;
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

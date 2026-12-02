@@ -593,6 +593,8 @@ mtmd_context_params mtmd_context_params_default() {
     mtmd_context_params params {
         /* use_gpu           */ true,
         /* device            */ nullptr,
+        /* devices           */ nullptr,
+        0,
         /* print_timings     */ true,
         /* n_threads         */ 4,
         /* image_marker      */ nullptr,
@@ -933,12 +935,23 @@ struct mtmd_context {
             }
         }
 
-        ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
+        std::vector<ggml_backend_dev_t> selected_devices;
+        if (ctx_params.use_gpu && ctx_params.devices != nullptr && ctx_params.n_devices > 0) {
+            for (int32_t i = 0; i < ctx_params.n_devices; ++i) {
+                auto dev = ctx_params.devices[i];
+                if (dev && std::find(selected_devices.begin(), selected_devices.end(), dev) == selected_devices.end()) {
+                    selected_devices.push_back(dev);
+                }
+            }
+        }
+        ggml_backend_dev_t device = selected_devices.empty()
+            ? mtmd_select_device(ctx_params.use_gpu, ctx_params.device) : selected_devices.front();
 
         mtmd_model_params model_params;
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
         model_params.image_max_tokens            = ctx_params.image_max_tokens;
         model_params.no_alloc                    = no_alloc;
+        model_params.devices                     = selected_devices;
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
 
@@ -961,7 +974,7 @@ struct mtmd_context {
 
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data, selected_devices);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {

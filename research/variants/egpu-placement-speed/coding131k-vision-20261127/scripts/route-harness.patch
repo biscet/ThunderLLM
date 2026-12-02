@@ -1,0 +1,66 @@
+--- a/browser.cjs
++++ b/browser.cjs
+@@ -76,6 +76,7 @@
+   const activeMonitors=new Set();
+   try{
+     const {context:ctx,token}=await require('./browser_auth.cjs')(browser,base);
++    if(env.TEMP_CHAT==='1') await ctx.addInitScript(() => localStorage.setItem('defaultTemporaryChat','true'));
+     const page=await ctx.newPage();
+     let current;
+     onFailure=async()=>{
+@@ -110,13 +111,14 @@
+         return;
+       }
+       if(controlled) Object.assign(p,{reasoning_effort:'none',max_tokens:768,temperature:0,top_p:1,top_k:1});
++      if(env.TEMP_CHAT==='1') p.isTemporary=true;
+       current.turn.ingress={at:Date.now()/1000,text_sha256:hash(p.text),trimmed_text_sha256:hash(p.text.trim()),
+         bytes:Buffer.byteLength(p.text),endpoint:p.endpoint,model:p.model,spec:p.spec,isTemporary:p.isTemporary??false,
+         has_parent:!!p.parentMessageId,reasoning_effort:p.reasoning_effort,max_tokens:p.max_tokens,maxContextTokens:p.maxContextTokens,
+         has_current_date_template:/{{\s*current_date\s*}}/i.test(p.promptPrefix||''),
+         prompt_prefix_sha256:typeof p.promptPrefix==='string'?hash(p.promptPrefix):null};
+       persist();
+-      return controlled ? route.continue({postData:JSON.stringify(p)}) : route.continue();
++      return controlled || env.TEMP_CHAT==='1' ? route.continue({postData:JSON.stringify(p)}) : route.continue();
+     });
+     await page.goto(base+'/c/new');
+     const input=page.locator('#prompt-textarea');
+@@ -127,6 +129,11 @@
+         persist();
+       }
+     });
++    if(env.SETUP_ONLY==='1'){
++      report.setup={authenticated:true,textarea_visible:true};
++      persist();
++      return;
++    }
+     timer=setInterval(()=>sample().catch(err=>{report.slot_observer_error=err.message;}),1200);
+     async function send(label,text,minSeconds){
+       const turn={label,fixture_bytes:Buffer.byteLength(text),fixture_sha256:hash(text)};
+@@ -234,11 +241,12 @@
+       persist();
+       return;
+     }
+-    const first=await send('first',fs.readFileSync(path.join(fixture,'prompt.txt'),'utf8'),Number(env.FIRST_MIN_SECONDS||180));
++    const first=await send('first',fs.readFileSync(path.join(fixture,'prompt.txt'),'utf8').trimEnd()+'\nNo web search.',Number(env.FIRST_MIN_SECONDS||180));
+     const prior=path.resolve(env.PRIOR_FIXTURE);
+     const py=path.join(prior,'venv','bin','python');
+     execFileSync(py,[path.join(prior,'check.py'),first,'--checkout',path.join(fixture,'click'),'--python',py,'--out',out],{timeout:50000});
+     report.check=JSON.parse(fs.readFileSync(path.join(out,'tool-result.json')));
++    if(env.COLD_ONLY==='1'){persist();return;}
+     const after=report.turns[0].submitted;
+     const helperUntil=Date.now()+Number(env.HELPER_WAIT_SECONDS||240)*1000;
+     const followDeadline=deadline-Number(env.FOLLOWUP_MIN_SECONDS||90)*1000;
+--- a/qualify.py
++++ b/qualify.py
+@@ -130,8 +130,9 @@
+        retained_full_input=cold['provider_first_user_sha256']==follow['provider_first_user_sha256'],auxiliary_completed_before_followup=bool(between or associated),directly_tagged_auxiliary=bool(between))
+     answer=r1.get('answer','').casefold()
+     passed_count=test_count[1] if test_count else None
+-    mentioned_count=bool(passed_count and (re.search(r'\b'+passed_count+r'\b',answer) or
+-        (passed_count=='8' and re.search(r'\b(?:eight|восемь)\b',answer))))
++    count_words={'5': ('five','пять'), '8': ('eight','восемь')}
++    count_patterns=[passed_count, *count_words.get(passed_count, ())] if passed_count else []
++    mentioned_count=any(re.search(r'\b'+re.escape(pattern)+r'\b',answer) for pattern in count_patterns)
+     mentions_permissions=bool(re.search(r'permission|mode|прав[а-я]*',answer))
+     positive=bool(re.search(r'preserv|retain|keep|kept|сохран',answer))
+     neg=bool(re.search(r'not preserv|not retain|didn.t preserv|не сохран',answer))

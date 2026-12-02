@@ -1019,6 +1019,21 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         return true;
     }
 
+
+
+
+
+    for (int i = 0; i < graph->n_leafs; i++) {
+        struct ggml_tensor * leaf = graph->leafs[i];
+
+        if (!ggml_gallocr_node_needs_realloc(galloc, leaf, &galloc->leaf_allocs[i].leaf)) {
+#ifndef NDEBUG
+            GGML_LOG_DEBUG("%s: leaf %s is not valid\n", __func__, leaf->name);
+#endif
+            return true;
+        }
+    }
+
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
@@ -1092,6 +1107,23 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
         ggml_gallocr_init_tensor(galloc, node, &node_alloc->dst);
     }
 
+    return true;
+}
+
+bool ggml_gallocr_get_node_slot(ggml_gallocr_t galloc, int node_index, int * buffer_id, int * chunk, size_t * offset, size_t * size) {
+    if (node_index < 0 || node_index >= galloc->n_nodes) {
+        return false;
+    }
+    const struct tensor_alloc * ta = &galloc->node_allocs[node_index].dst;
+    if (ta->buffer_id < 0 || ta->size_max == 0) {
+
+        return false;
+    }
+    *buffer_id = ta->buffer_id;
+    *chunk     = ta->addr.chunk;
+    *offset    = ta->addr.offset;
+
+    *size      = aligned_offset(NULL, ta->size_max, galloc->buf_tallocs[ta->buffer_id]->alignment);
     return true;
 }
 

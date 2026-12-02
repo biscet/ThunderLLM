@@ -236,6 +236,17 @@ static void parse_tensor_buffer_overrides(const std::string & value, std::vector
         if (buft) {
             buft_list[ggml_backend_buft_name(buft)] = buft;
         }
+
+        auto * reg = ggml_backend_dev_backend_reg(dev);
+        auto get_extra_bufts = reg ? (ggml_backend_dev_get_extra_bufts_t)
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+        if (get_extra_bufts) {
+            ggml_backend_buffer_type_t * extra = get_extra_bufts(dev);
+            while (extra && *extra) {
+                buft_list[ggml_backend_buft_name(*extra)] = *extra;
+                ++extra;
+            }
+        }
     }
 
     for (const auto & override : string_split<std::string>(value, ',')) {
@@ -359,7 +370,9 @@ common_models_handler common_models_handler_init(const common_params & params, l
 
     const bool spec_type_draft_eagle3 = std::find(params.speculative.types.begin(),
                                            params.speculative.types.end(),
-                                           COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) != params.speculative.types.end();
+                                           COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) != params.speculative.types.end() ||
+                                 std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                           COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE4) != params.speculative.types.end();
 
     const bool spec_type_draft_dspark = std::find(params.speculative.types.begin(),
                                            params.speculative.types.end(),
@@ -1459,7 +1472,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--server-base"}, "URL",
-        string_format("connect to this server instead of starting a new one, example: 'http://localhost:9931' (default: none)"),
+        string_format("connect to this server instead of starting a new one, example: 'http://localhost:8080' (default: none)"),
         [](common_params & params, const std::string & value) {
             params.server_base = value;
         }
@@ -1685,6 +1698,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.n_ctx_checkpoints = value;
         }
     ).set_env("LLAMA_ARG_CTX_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--prefill-pace"}, "P",
+        string_format("while a request is generating, limit the time spent on processing prompt chunks of other requests to P%% of the wall clock (default: %d, 0 = disabled, 100 = unlimited)\n"
+            "lower values make running requests generate faster at the cost of a slower time-to-first-token for new requests", params.prefill_pace),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 100) {
+                throw std::invalid_argument("prefill-pace must be between 0 and 100");
+            }
+            params.prefill_pace = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_PACE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-cms", "--checkpoint-min-step"}, "N",
         string_format("minimum spacing between context checkpoints in tokens (default: %d, 0 = no minimum)", params.checkpoint_min_step),
@@ -2583,21 +2607,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
-        "device to use for multimodal projector (none = don't offload, default: follows --device)\n"
+        "comma-separated devices for multimodal projector (none = don't offload; default: main model GPUs)\n"
         "use --list-devices to see a list of available devices",
         [](common_params & params, const std::string & value) {
             if (value == "none") {
                 params.mmproj_use_gpu = false;
                 params.mmproj_device  = nullptr;
+                params.mmproj_devices.clear();
                 return;
             }
             auto devices = parse_device_list(value);
-            // parse_device_list pushes nullptr at back so devices is length 2 for single device.
-            if (devices.size() > 2) {
-                throw std::invalid_argument("only one device may be specified for mmproj");
-            }
+            // parse_device_list appends a null terminator; the owned vector uses an explicit count.
+            if (!devices.empty() && devices.back() == nullptr) devices.pop_back();
+            if (devices.empty()) throw std::invalid_argument("no device specified for mmproj");
+            params.mmproj_devices = devices;
             params.mmproj_use_gpu = true;
             params.mmproj_device  = devices.front();
+            params.mmproj_device_explicit = true;
         }
     ).set_examples(mmproj_examples).set_env("MTMD_BACKEND_DEVICE")); // no LLAMA_ARG_ prefix for backward compatibility reason
     add_opt(common_arg(
@@ -2780,6 +2806,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_DENSE_REGEX, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_N_CPU_FFN"));
+    add_opt(common_arg(
+        {"--expert-profile"}, "FILE",
+        "expert routing profile for tiered expert weights: lines of 'layer expert count [launches]'\n"
+        "(the launches field, written by --dump-expert-routing, ranks the device slots by the mul_mat_id\n"
+        "launches that route to an expert; the count balances the experts over the devices),\n"
+        "the experts with the most hits keep a device memory slot (default: uniform placement)",
+        [](common_params & params, const std::string & value) {
+            params.expert_profile = value;
+            ggml_expert_store_set_profile(params.expert_profile.c_str());
+        }
+    ));
+    add_opt(common_arg(
+        {"--dump-expert-routing"}, "FILE",
+        "write the observed per-layer per-expert routing counts and launch counts to this file\n"
+        "when the model unloads; the file has the same format as --expert-profile, so one run profiles the next.\n"
+        "With more than one GPU every device writes FILE.devN with its own experts; concatenate\n"
+        "these files to get one profile",
+        [](common_params & params, const std::string & value) {
+            params.dump_expert_routing = value;
+            ggml_expert_store_set_dump_path(params.dump_expert_routing.c_str());
+        }
+    ));
+    add_opt(common_arg(
+        {"--dump-routing-trace"}, "FILE",
+        "record the per-token top-k routing of every mul_mat_id (expert store and plain expert\n"
+        "tensors) to this binary trace for offline analysis of the routing; with more than one GPU\n"
+        "every device writes FILE.devN (record layout: ggml/src/ggml-cuda/ggml-cuda-routing-trace.cu)",
+        [](common_params & params, const std::string & value) {
+            params.dump_routing_trace = value;
+            ggml_expert_store_set_trace_path(params.dump_routing_trace.c_str(), params.dump_routing_trace_size);
+        }
+    ));
+    add_opt(common_arg(
+        {"--dump-routing-trace-size"}, "N",
+        "device ring size per device for --dump-routing-trace, in MiB (default: 4)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.dump_routing_trace_size = value;
+            ggml_expert_store_set_trace_path(params.dump_routing_trace.c_str(), params.dump_routing_trace_size);
+        }
+    ));
     GGML_ASSERT(params.n_gpu_layers < 0); // string_format would need to be extended for a default >= 0
     add_opt(common_arg(
         {"-ngl", "--gpu-layers", "--n-gpu-layers"}, "N",
@@ -2875,6 +2944,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_FIT"));
     add_opt(common_arg(
+        { "-fit-mmproj", "--fit-mmproj" }, "[on|off]",
+        string_format("whether --fit adds the estimated memory of the multimodal projector (mmproj) to the per-device "
+            "margin it leaves free ('on' or 'off', default: '%s'); with 'off' the projector memory must be reserved "
+            "with --fit-target yourself", params.fit_mmproj ? "on" : "off"),
+        [](common_params & params, const std::string & value) {
+            if (is_truthy(value)) {
+                params.fit_mmproj = true;
+            } else if (is_falsey(value)) {
+                params.fit_mmproj = false;
+            } else {
+                throw std::runtime_error(
+                    string_format("error: unknown value for --fit-mmproj: '%s'\n", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_FIT_MMPROJ"));
+    add_opt(common_arg(
         { "-fitp", "--fit-print" }, "[on|off]",
         string_format("print the estimated required memory ('on' or 'off', default: '%s')", params.fit_params_print ? "on" : "off"),
         [](common_params & params, const std::string & value) {
@@ -2891,7 +2976,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         { "-fitt", "--fit-target" }, "MiB0,MiB1,MiB2,...",
         string_format("target margin per device for --fit, comma-separated list of values, "
-            "single value is broadcast across all devices, default: %zu", params.fit_params_target[0]/(1024*1024)),
+            "single value is broadcast across all devices, default: %zu (the expert parallel fit of a tensor split "
+            "budgets the communication buffers and page tables itself and defaults to %zu)",
+            COMMON_FIT_TARGET_DEFAULT/(1024*1024), COMMON_FIT_EP_MARGIN_DEFAULT/(1024*1024)),
         [](common_params & params, const std::string & value) {
             std::string arg_next = value;
 
@@ -2904,6 +2991,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                     string_format("got %zu input configs, but system only has %zu devices", split_arg.size(), llama_max_devices())
                 );
             }
+            params.fit_params_target_set = true;
             if (split_arg.size() == 1) {
                 std::fill(params.fit_params_target.begin(), params.fit_params_target.end(), std::stoull(split_arg[0]) * 1024*1024);
                 return;
@@ -4217,15 +4305,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN"));
     add_opt(common_arg(
-        {"--spec-draft-n-ubatch"}, "N",
-        string_format("physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: %d - same as --n-ubatch)", params.speculative.draft.n_ubatch),
+        {"--spec-draft-window"}, "N",
+        string_format("the MTP draft layer attends to the last N positions; 0 = attend every position (default: %d)", params.speculative.draft.window),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.window = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_WINDOW"));
+    add_opt(common_arg(
+        {"--spec-draft-ubatch", "--spec-draft-n-ubatch"}, "N",
+        string_format("physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: %d - inherit the target -ub)", params.speculative.draft.n_ubatch),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_ubatch = value;
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_UBATCH"));
     add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",

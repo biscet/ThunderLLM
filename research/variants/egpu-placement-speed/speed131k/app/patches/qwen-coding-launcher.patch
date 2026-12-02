@@ -1,0 +1,128 @@
+--- a/opt/qwen38/scripts/launch-qwen-original.py
++++ b/opt/qwen38/scripts/launch-qwen-original.py
+@@ -82,17 +82,53 @@
+     return f"{int(domain, 16):04x}:{bus}:{device_function}"
+ 
+ 
++CODING_SWITCHES = {
++    "QWEN38_CANONICAL_VERIFY_ATTN", "QWEN38_DFLASH_N_PROBS", "QWEN38_LONG_GQA_PAIR",
++    "QWEN38_DFLASH_TAIL_PREFILL", "QWEN38_LONG_VERIFY_ROWS", "QWEN38_PREFILL_GQA_ORDER",
++    "QWEN38_FAST_TOP1", "QWEN38_LONG_HEAD_ROWS", "QWEN38_CANONICAL_WIDE",
++}
++
++
++def active_coding_profile(config):
++    profile = config.get("coding_131k")
++    if not profile:
++        return None
++    mode = config["mode"] if config.get("speculative_enabled") else "plain"
++    matching_draft = mode != "dflash" or config["drafts"]["dflash"].get("device") == profile["draft_device"]
++    if mode == profile["mode"] and matching_draft and not config.get("vision_enabled"):
++        return profile
++    # Restore the exact previously active launch settings for alternative modes.
++    for key, value in profile["other_modes"].items():
++        if key == "dflash_runtime":
++            config["drafts"]["dflash"]["full_logits_runtime"] = value
++        elif key == "dflash_device":
++            config["drafts"]["dflash"]["device"] = value
++        elif key == "dflash_max_tokens":
++            config["drafts"]["dflash"]["max_tokens"] = value
++        else:
++            config[key] = value
++    config.pop("coding_131k")
++    return None
++
++
+ def server_arguments(config, log_path):
+     """Exactly one neural speculative mode: embedded MTP OR external DFlash2."""
+     configured_mode = config["mode"]
+     if configured_mode not in ("mtp", "dflash"):
+         raise ValueError(f"Unsupported speculative mode: {configured_mode}")
+     mode = configured_mode if config.get("speculative_enabled", False) else "plain"
++    profile = config.get("coding_131k", {})
++    placement = profile.get("placement", "main")
++    devices = profile.get("devices", "CUDA0")
++    override = { "main": ".*=CUDA0",
++                 "embedding-aux": "^token_embd[.]weight$=CUDA1,.*=CUDA0",
++                 "layer": "token_embd.weight=CUDA0" }[placement]
++    split_mode = profile.get("split_mode", "none")
+     model_dir = pathlib.Path(config["model_directory"])
+     argv = [config["runtime"],
+             "--model", str(model_dir / config["main_model"]), "--alias", config["alias"],
+-            "--device", "CUDA0", "--main-gpu", "0", "--split-mode", "none",
+-            "--gpu-layers", "all", "--override-tensor", ".*=CUDA0", "--fit", "off",
++            "--device", devices, "--main-gpu", "0", "--split-mode", split_mode,
++            "--gpu-layers", "all", "--override-tensor", override, "--fit", "off",
+             "--ctx-size", str(config["context_size"]),
+             "--batch-size", str(config["batch_size"]), "--ubatch-size", str(config["ubatch_size"]),
+             "--parallel", str(config.get("parallel", 1)), "--cache-type-k", config["cache_type_k"],
+@@ -104,6 +140,14 @@
+             "--log-file", str(log_path), "--log-timestamps"]
+     if config.get("kv_unified") is False:
+         argv.append("--no-kv-unified")
++    elif profile and config.get("kv_unified") is True:
++        argv.append("--kv-unified")
++    if profile.get("slot_cap") is not None:
++        argv.extend(["--kv-unified-per-slot", str(profile["slot_cap"])])
++    if "tensor_split" in profile:
++        argv.extend(["--tensor-split", profile["tensor_split"]])
++    if profile.get("log_verbosity") is not None:
++        argv.extend(["--log-verbosity", str(profile["log_verbosity"])])
+     for key, flag in (("temperature", "--temp"), ("top_p", "--top-p"),
+                       ("top_k", "--top-k"), ("min_p", "--min-p"),
+                       ("repeat_penalty", "--repeat-penalty"),
+@@ -115,6 +159,8 @@
+                      "--mmproj-device", "CUDA1"])
+     if mode == "plain":
+         argv.extend(["--spec-type", "none"])
++        if profile:
++            argv.extend(["--no-host", "--ctx-checkpoints", str(profile["checkpoints"])])
+     else:
+         draft = config["drafts"][mode]
+         expected_type = "draft-mtp" if mode == "mtp" else "draft-dflash"
+@@ -132,8 +178,9 @@
+             if not draft.get("file"):
+                 raise ValueError("DFlash2 requires a separately verified draft")
+             device = {"main": "CUDA0", "auxiliary": "CUDA1"}[draft.get("device", "auxiliary")]
+-            if device == "CUDA0":
+-                argv.extend(["--no-host", "--ctx-checkpoints", "0", "--spec-draft-sampling", "greedy"])
++            if device == "CUDA0" or profile:
++                argv.extend(["--no-host", "--ctx-checkpoints", str(profile.get("checkpoints", 0)),
++                             "--spec-draft-sampling", "greedy"])
+             argv.extend(["--spec-draft-model", str(model_dir / draft["file"]),
+                          "--spec-draft-device", device, "--spec-draft-ngl", "all",
+                          "--spec-draft-override-tensor", ".*=" + device])
+@@ -149,12 +196,14 @@
+                         help="Verify actual device mapping and print the launch command without starting the model")
+     args = parser.parse_args()
+     config = json.loads(args.config.read_text())
++    profile = active_coding_profile(config)
+     identities = [config["gpus"][role] for role in ("main", "auxiliary")]
+     if identities[0]["uuid"] == identities[1]["uuid"]:
+         raise ValueError("Main and auxiliary GPU UUIDs must identify different devices")
+     single_device_dflash = (config.get("speculative_enabled") and config["mode"] == "dflash"
+                             and config["drafts"]["dflash"].get("device") == "main")
+-    if config.get("plain_main_gpu_only") and not config.get("vision_enabled") and (not config.get("speculative_enabled") or single_device_dflash):
++    auxiliary_weights = profile and profile["placement"] != "main"
++    if config.get("plain_main_gpu_only") and not auxiliary_weights and not config.get("vision_enabled") and (not config.get("speculative_enabled") or single_device_dflash):
+         identities = identities[:1]
+     for key in ("context_size", "batch_size", "ubatch_size", "max_output_tokens", "port"):
+         if isinstance(config[key], bool) or not isinstance(config[key], int) or config[key] <= 0:
+@@ -169,6 +218,17 @@
+         config["runtime"] = config["drafts"]["dflash"]["full_logits_runtime"]
+         env["QWEN38_DFLASH_N_PROBS"] = "1"
+         env["QWEN38_CANONICAL_VERIFY_ATTN"] = "1"
++    for key in CODING_SWITCHES - {"QWEN38_CANONICAL_VERIFY_ATTN", "QWEN38_DFLASH_N_PROBS"}:
++        env.pop(key, None)
++    if profile:
++        # Only use the switches from the measured runtime environment.
++        for key, value in profile["environment"].items():
++            if key not in CODING_SWITCHES or value not in ("0", "1"):
++                raise ValueError(f"Unsupported coding profile environment switch: {key}")
++            if profile["mode"] != "dflash" and value == "1" and key not in {
++                    "QWEN38_CANONICAL_VERIFY_ATTN", "QWEN38_DFLASH_N_PROBS"}:
++                raise ValueError(f"DFlash-only switch on another Qwen mode: {key}")
++            env[key] = value
+     # Do not inherit a different model's placement or llama argument environment.
+     for name in list(env):
+         if name.startswith("LLAMA_ARG_") or name in (

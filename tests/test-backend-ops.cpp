@@ -14108,6 +14108,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 for (float scale_w : {0.0f, 2.0f}) {
                     test_cases.emplace_back(new test_topk_moe({8, 22, 1, 1}, 4, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({31, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
+                    test_cases.emplace_back(new test_topk_moe({24, 1, 1, 1}, 8, with_norm, bias_probs, gate, 2.5f, 1, with_norm));
+                    test_cases.emplace_back(new test_topk_moe({24, 22, 1, 1}, 8, with_norm, bias_probs, gate, 2.5f, 1, with_norm));
+                    test_cases.emplace_back(new test_topk_moe({24, 64, 1, 1}, 8, with_norm, bias_probs, gate, 2.5f, 1, with_norm));
                     test_cases.emplace_back(new test_topk_moe({32, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({40, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({71, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));

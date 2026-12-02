@@ -172,6 +172,7 @@ enum llm_arch {
     LLM_ARCH_TALKIE,
     LLM_ARCH_MELLUM,
     LLM_ARCH_EAGLE3,
+    LLM_ARCH_EAGLE4,
     LLM_ARCH_MINIMAX_M3,
     LLM_ARCH_DFLASH,
     LLM_ARCH_NANBEIGE,
@@ -259,6 +260,7 @@ enum llm_kv {
     LLM_KV_MOE_LATENT_SIZE,
     LLM_KV_POST_NORM_EPS,
     LLM_KV_NEXTN_PREDICT_LAYERS,
+    LLM_KV_NEXTN_SHARED_TARGET_TENSORS,
     LLM_KV_NUM_DEEPSTACK_LAYERS,
     LLM_KV_DEEPSTACK_MAPPING,
     LLM_KV_HIDDEN_ACT,
@@ -509,6 +511,8 @@ enum llm_kv {
     LLM_KV_LILICORR_MLP_HIDDEN_SIZE,
     LLM_KV_NORM_BEFORE_RESIDUAL,
     LLM_KV_NORM_BEFORE_FC,
+    LLM_KV_FC_NORM,
+    LLM_KV_NORM_OUTPUT,
 
     LLM_KV_SHORTCONV_L_CACHE,
 
@@ -913,6 +917,9 @@ enum llm_tensor {
     LLM_TENSOR_MASKED_EMBD_ORDERING,
     LLM_TENSOR_HRM_Z_L_INIT,
     LLM_TENSOR_FC,
+    LLM_TENSOR_FC_NORM,
+    LLM_TENSOR_EFFICIENT_LM_HEAD,
+    LLM_TENSOR_EFFICIENT_LM_HEAD_DOWN,
     LLM_TENSOR_D2T,
     LLM_TENSOR_DSPARK_MARKOV_W1,
     LLM_TENSOR_DSPARK_MARKOV_W2,
@@ -1043,6 +1050,8 @@ bool llm_arch_is_recurrent      (const llm_arch & arch);
 bool llm_arch_is_hybrid         (const llm_arch & arch);
 bool llm_arch_is_diffusion      (const llm_arch & arch);
 bool llm_arch_supports_sm_tensor(const llm_arch & arch);
+
+bool llm_arch_uses_expert_parallel(const llm_arch & arch);
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);
 bool llm_arch_mmid_down_bf16(const llm_arch & arch);

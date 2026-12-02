@@ -1,0 +1,9 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5111,5 +5111,5 @@
+         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() ||
+                 slot.task->is_parent() || slot.task->n_tokens_shared || slot.task->need_embd() ||
+-                slot.task->tokens.has_mtmd || slot.mctx || !slot.lora.empty()) {
++                slot.task->tokens.text_tokens_or_null() == nullptr || !slot.lora.empty()) {
+             return bypass("task-shape");
+         }

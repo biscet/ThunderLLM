@@ -16,8 +16,8 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
-__launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, int head_slabs = 1> // D == head size
+__launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device()*head_slabs, 1)
 static __global__ void flash_attn_ext_vec(
         const char * Q_ptr,
         const char * K_ptr,
@@ -103,10 +103,13 @@ static __global__ void flash_attn_ext_vec(
     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, float, V_rows_per_thread>();
 #endif // V_DOT2_F32_F16_AVAILABLE
 
-    const int ic0 = blockIdx.x * ncols; // Index of the Q/QKV column to work on.
-
-    const int sequence = blockIdx.z / ne02;
-    const int head = blockIdx.z - sequence*ne02;
+    static_assert(head_slabs == 1 || (head_slabs == 2 && ncols == 1 &&
+            type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16));
+    const int slab = head_slabs == 1 ? 0 : threadIdx.z;
+    const int ic0 = blockIdx.x * ncols;
+    const int head_groups = ne02 / head_slabs;
+    const int sequence = blockIdx.z / head_groups;
+    const int head = (blockIdx.z - sequence*head_groups)*head_slabs + slab;
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     Q += nb03*sequence + nb02* head              + nb01*ic0;
     K += nb13*sequence + nb12*(head / gqa_ratio);
@@ -125,11 +128,12 @@ static __global__ void flash_attn_ext_vec(
     constexpr int ne_combine = nwarps*V_cols_per_iter*D;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     half2            VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
-    __shared__ half   KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
+    __shared__ half   KQ_storage[head_slabs][ne_KQ > ne_combine ? ne_KQ : ne_combine];
 #else
     float2           VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
-    __shared__ float  KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
+    __shared__ float  KQ_storage[head_slabs][ne_KQ > ne_combine ? ne_KQ : ne_combine];
 #endif // V_DOT2_F32_F16_AVAILABLE
+    auto * KQ = KQ_storage[slab];
 
     float KQ_max[ncols];
     float KQ_sum[ncols];
@@ -434,8 +438,10 @@ static __global__ void flash_attn_ext_vec(
         }
     }
 
-    __shared__ float KQ_max_shared[ncols][WARP_SIZE];
-    __shared__ float KQ_sum_shared[ncols][WARP_SIZE];
+    __shared__ float KQ_max_storage[head_slabs][ncols][WARP_SIZE];
+    __shared__ float KQ_sum_storage[head_slabs][ncols][WARP_SIZE];
+    auto & KQ_max_shared = KQ_max_storage[slab];
+    auto & KQ_sum_shared = KQ_sum_storage[slab];
 #pragma unroll
     for (int j = 0; j < ncols; ++j) {
         if (threadIdx.y == 0) {
@@ -461,7 +467,9 @@ static __global__ void flash_attn_ext_vec(
         }
 
         float kqmax_new = KQ_max_shared[j_VKQ][threadIdx.x];
-        kqmax_new = warp_reduce_max(kqmax_new);
+        // The vector kernel needs an all-lane XOR reduction. The grouped SM70
+        // header also declares a lane-zero-only overload with the same name.
+        kqmax_new = warp_reduce_max<WARP_SIZE>(kqmax_new);
         const float kqmax_scale = expf(KQ_max[j_VKQ] - kqmax_new);
         KQ_max[j_VKQ] = kqmax_new;
 
@@ -499,7 +507,7 @@ static __global__ void flash_attn_ext_vec(
 #endif // V_DOT2_F32_F16_AVAILABLE
 
         KQ_sum[j_VKQ] *= kqmax_scale;
-        KQ_sum[j_VKQ] = warp_reduce_sum(KQ_sum[j_VKQ]);
+        KQ_sum[j_VKQ] = warp_reduce_sum<WARP_SIZE>(KQ_sum[j_VKQ]);
         if (threadIdx.x == 0) {
             KQ_sum_shared[j_VKQ][threadIdx.y] = KQ_sum[j_VKQ];
         }
@@ -508,7 +516,7 @@ static __global__ void flash_attn_ext_vec(
 
         if (nthreads <= D || tid < D) {
             KQ_sum[j_VKQ] = KQ_sum_shared[j_VKQ][threadIdx.x];
-            KQ_sum[j_VKQ] = warp_reduce_sum(KQ_sum[j_VKQ]);
+            KQ_sum[j_VKQ] = warp_reduce_sum<WARP_SIZE>(KQ_sum[j_VKQ]);
 
 #pragma unroll
             for (int i0 = 0; i0 < D; i0 += nthreads) {

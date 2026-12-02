@@ -1,0 +1,45 @@
+--- a/qwen-config.json
++++ b/qwen-config.json
+@@ -1,14 +1,14 @@
+ {
+   "display_name": "Qwen 3.8 27B Original",
+   "alias": "qwen3.8-27b-q6k,server-active",
+-  "runtime": "/opt/thunderllm/baseline/bin/llama-server",
++  "runtime": "/opt/qwen38/original/runtimes/sm70-mixed-ffn/llama-server",
+   "cuda_toolkit": "/opt/qwen38/cuda-12.9.2",
+   "model_directory": "/opt/qwen38/models",
+   "main_model": "Qwen3.8-27B-UD-Q6_K.gguf",
+   "mmproj": "mmproj-Qwen3.8-27B-Q8_0.gguf",
+   "log_directory": "/opt/qwen38/original/logs",
+   "port": 1234,
+-  "context_size": 131072,
++  "context_size": 65536,
+   "batch_size": 256,
+   "ubatch_size": 128,
+   "max_output_tokens": 32768,
+@@ -41,16 +41,21 @@
+     }
+   },
+   "scheduler_debug": 0,
+-  "speculative_enabled": true,
++  "speculative_enabled": false,
+   "translation_enabled": false,
+   "vision_enabled": false,
+-  "cache_type_k": "q8_0",
+-  "cache_type_v": "q8_0",
++  "cache_type_k": "f16",
++  "cache_type_v": "f16",
+   "temperature": 1.0,
+   "top_p": 0.95,
+   "top_k": 20,
+   "min_p": 0.0,
+   "repeat_penalty": 1.0,
+   "presence_penalty": 0.0,
+-  "frequency_penalty": 0.0
++  "frequency_penalty": 0.0,
++  "runtime_library_directory": "/opt/qwen38/original/runtimes/sm70-mixed-ffn/lib",
++  "timing_collector": "/opt/qwen38/original/runtimes/sm70-mixed-ffn/capture.py",
++  "parallel": 2,
++  "kv_unified": false,
++  "plain_main_gpu_only": true
+ }

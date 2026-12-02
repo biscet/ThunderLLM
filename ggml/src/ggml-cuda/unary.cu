@@ -1,3 +1,5 @@
+// The scale+silu fusion ports the scaled activation epilogue of Strata's fused_gr kernels
+// (MIT, https://github.com/Niko1221/Strata src/kernels/cuda/fused_gr.cu, see licenses/LICENSE-strata).
 #include "unary.cuh"
 #include "convert.cuh"
 
@@ -46,7 +48,7 @@ static __device__ __forceinline__ float op_relu(float x) {
 }
 
 static __device__ __forceinline__ float op_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return ggml_cuda_op_sigmoid_single(x);
 }
 
 static __device__ __forceinline__ float op_hardsigmoid(float x) {
@@ -745,6 +747,45 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     }
 }
 
+
+
+
+
+
+static __global__ void scale_silu_kernel(const float * x, float * dst, const float scale, const int64_t k) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const float v = scale * x[i];
+    dst[i] = ggml_cuda_op_silu_single(v);
+}
+
+void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node) {
+
+
+
+    const ggml_tensor * x = scale_node->src[0];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(silu_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x));
+
+    float scale;
+    memcpy(&scale, scale_node->op_params, sizeof(float));
+
+    const int64_t k = ggml_nelements(silu_node);
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
+
+    ggml_cuda_kernel_launch(scale_silu_kernel, launch_params, (const float *) x->data, (float *) silu_node->data, scale, k);
+}
+
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
@@ -759,6 +800,178 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
     }
+}
+
+
+
+
+
+
+static __global__ void sigmoid_mul_add_rows_kernel(const float * x, const float * g, const float * a, float * dst,
+                                                   const int64_t ncols, const int64_t k) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const float s = ggml_cuda_op_sigmoid_single(g[i / ncols]);
+    dst[i] = __fadd_rn(a[i], __fmul_rn(x[i], s));
+}
+
+void ggml_cuda_op_sigmoid_mul_add_rows(ggml_backend_cuda_context & ctx, ggml_tensor * sigmoid, ggml_tensor * mul, ggml_tensor * add) {
+    const ggml_tensor * g = sigmoid->src[0];
+    const ggml_tensor * x = mul->src[0] == sigmoid ? mul->src[1] : mul->src[0];
+    const ggml_tensor * a = add->src[0] == mul ? add->src[1] : add->src[0];
+
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && ggml_is_contiguous(g));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && ggml_is_contiguous(a));
+    GGML_ASSERT(add->type == GGML_TYPE_F32 && ggml_is_contiguous(add));
+    GGML_ASSERT(ggml_nrows(g) == ggml_nrows(x) && g->ne[0] == 1);
+
+    const int64_t k = ggml_nelements(add);
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(sigmoid_mul_add_rows_kernel, launch_params,
+        (const float *) x->data, (const float *) g->data, (const float *) a->data, (float *) add->data, x->ne[0], k);
+}
+
+
+
+
+
+template <float (*op)(float), bool write_f16>
+static __global__ void unary_gated_view_kernel(
+        const float * x, const float * g, float * dst, half * dst_f16,
+        const int64_t k, const int64_t nc, const int64_t ne0, const int64_t ne2,
+        const int64_t nb1, const int64_t nb2, const int64_t nb3) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t col = i % nc;
+    const int64_t row = i / nc;
+
+    const int64_t g0 = col % ne0;
+    const int64_t g1 = col / ne0;
+    const int64_t g2 = row % ne2;
+
+    const int64_t j = g0 + g1*nb1 + g2*nb2 + (row / ne2)*nb3;
+
+    ggml_cuda_pdl_sync();
+    const float value = op(g[j]) * x[i];
+    dst[i] = value;
+    if constexpr (write_f16) {
+        dst_f16[i] = __float2half(value);
+    }
+}
+
+static void unary_gated_view_cuda(
+        const float * x, const float * g, float * dst, half * dst_f16,
+        const int64_t k, const int64_t nc, const int64_t ne0, const int64_t ne2,
+        const int64_t nb1, const int64_t nb2, const int64_t nb3, cudaStream_t stream) {
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+    auto kernel = dst_f16 != nullptr ? unary_gated_view_kernel<op_sigmoid, true> : unary_gated_view_kernel<op_sigmoid, false>;
+    ggml_cuda_kernel_launch(kernel, launch_params, x, g, dst, dst_f16, k, nc, ne0, ne2, nb1, nb2, nb3);
+}
+
+
+void ggml_cuda_op_cont_sigmoid_mul(ggml_backend_cuda_context & ctx, ggml_tensor * cont, ggml_tensor * sigmoid, ggml_tensor * mul,
+                                   half * dst_f16) {
+    const ggml_tensor * gate = cont->src[0];
+    const ggml_tensor * attn = mul->src[0] == sigmoid ? mul->src[1] : mul->src[0];
+
+    cudaStream_t stream = ctx.stream();
+
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && gate->nb[0] == sizeof(float));
+    GGML_ASSERT(attn->type == GGML_TYPE_F32 && ggml_is_contiguous(attn));
+    GGML_ASSERT(mul->type  == GGML_TYPE_F32 && ggml_is_contiguous(mul));
+
+    const int64_t k  = ggml_nelements(mul);
+    const int64_t nc = cont->ne[0];
+
+    unary_gated_view_cuda((const float *) attn->data, (const float *) gate->data, (float *) mul->data, dst_f16,
+        k, nc, gate->ne[0], gate->ne[2],
+        gate->nb[1] / sizeof(float), gate->nb[2] / sizeof(float), gate->nb[3] / sizeof(float), stream);
+}
+
+
+
+
+
+
+
+static __global__ void gdn_gating_kernel(
+        const float * beta, float * beta_out, const int64_t n_beta,
+        const float * alpha, float * gate, const int64_t n_alpha,
+        const float * dt, const float * a, const int64_t n_heads) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (n_beta == n_alpha) {
+        if (i >= n_beta) {
+            return;
+        }
+
+        ggml_cuda_pdl_sync();
+        const float b = beta[i];
+        const float x = alpha[i];
+        const int64_t h = i % n_heads;
+        const float d = dt[h];
+        const float w = a[h];
+        beta_out[i] = op_sigmoid(b);
+        gate[i]     = op_softplus(x + d) * w;
+        return;
+    }
+
+    if (i >= n_beta + n_alpha) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    if (i < n_beta) {
+        beta_out[i] = op_sigmoid(beta[i]);
+        return;
+    }
+
+    const int64_t j = i - n_beta;
+    const int64_t h = j % n_heads;
+    gate[j] = op_softplus(alpha[j] + dt[h]) * a[h];
+}
+
+static void gdn_gating_cuda(
+        const float * beta, float * beta_out, const int64_t n_beta,
+        const float * alpha, float * gate, const int64_t n_alpha,
+        const float * dt, const float * a, const int64_t n_heads, cudaStream_t stream) {
+
+    const int64_t n = n_beta == n_alpha ? n_beta : n_beta + n_alpha;
+    const int64_t num_blocks = (n + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(gdn_gating_kernel, launch_params, beta, beta_out, n_beta, alpha, gate, n_alpha, dt, a, n_heads);
+}
+
+void ggml_cuda_op_gdn_gating(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * beta_in, ggml_tensor * beta_out,
+        const ggml_tensor * alpha_in, const ggml_tensor * dt, const ggml_tensor * a,
+        ggml_tensor * gate_out) {
+    GGML_ASSERT(beta_in->type  == GGML_TYPE_F32 && beta_out->type  == GGML_TYPE_F32);
+    GGML_ASSERT(alpha_in->type == GGML_TYPE_F32 && gate_out->type == GGML_TYPE_F32);
+    GGML_ASSERT(dt->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(beta_in) && ggml_is_contiguous(alpha_in));
+
+    cudaStream_t stream = ctx.stream();
+
+    gdn_gating_cuda((const float *) beta_in->data,  (float *) beta_out->data,  ggml_nelements(beta_out),
+                    (const float *) alpha_in->data, (float *) gate_out->data, ggml_nelements(gate_out),
+                    (const float *) dt->data, (const float *) a->data, alpha_in->ne[0], stream);
 }
 
 /* fused relu + sqr */

@@ -5,6 +5,7 @@
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
+#include "llama-ple-reader.h"
 #include "llama-vocab.h"
 
 #include <map>
@@ -743,6 +744,10 @@ struct llama_meta_device_get_split_state_userdata {
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
 
+
+
+bool attn_kv_overlap_3card(const llama_hparams & hparams, const llama_model & model, uint32_t il);
+
 struct llama_prec_policy {
     // the key is the weight tensor `res->src[0]`, stores the recommended accumulation type of the op
     std::unordered_map<const ggml_tensor *, ggml_prec> prec_acc;
@@ -832,6 +837,22 @@ struct llama_model {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
     std::string name = "n/a";
+
+
+
+
+    bool h_nextn_sink_ok = false;
+
+
+
+
+    bool draft_ring_ok = false;
+
+
+
+
+
+    bool gate_up_fused_swiglu = false;
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
@@ -946,6 +967,9 @@ struct llama_model {
     struct ggml_tensor * fc      = nullptr;
     struct ggml_tensor * fc_s    = nullptr;
     struct ggml_tensor * fc_in_s = nullptr;
+    struct ggml_tensor * fc_norm[3] = { nullptr, nullptr, nullptr };
+    struct ggml_tensor * efficient_lm_head = nullptr;
+    struct ggml_tensor * efficient_lm_head_down = nullptr;
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
     // dspark
@@ -1029,6 +1053,10 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
+
+
+    std::unique_ptr<llama_ple_reader> ple_reader;
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -1068,6 +1096,9 @@ struct llama_model {
 
     bool has_tensor_overrides() const;
 
+
+    bool has_host_tensor_overrides() const;
+
     const struct ggml_tensor * get_tensor(const char * name) const;
 
     // the RoPE of a layer, used by both the model graph and the K-shift
@@ -1080,6 +1111,10 @@ struct llama_model {
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;
 
     ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
+
+
+
+    bool kq_range_mask_supported() const;
 
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
 
@@ -1129,18 +1164,24 @@ struct llama_model_base : public llama_model {
     const int TENSOR_SKIP_IF_VIRTUAL;
     const int TENSOR_ALLOW_RESHAPE;
     const int TENSOR_READ_LAZY;
+    const int TENSOR_GATE_UP_INTERLEAVE;
+    const int TENSOR_F32_AS_BF16;
 
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;
 
-    ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+    ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+            const LLM_TN_IMPL * tn_src_gate = nullptr, const LLM_TN_IMPL * tn_src_up = nullptr);
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
-    ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+    ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+            const LLM_TN_IMPL * tn_src_gate = nullptr, const LLM_TN_IMPL * tn_src_up = nullptr);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
+    // when the file ships gate and up separately and the model wants the fused SwiGLU path
+    // (TENSOR_GATE_UP_INTERLEAVE), the two weights are merged into one tensor while loading
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
-                int64_t n_ff_, int64_t n_expert_, int flags);
+                int64_t n_ff_, int64_t n_expert_, int flags, int flags_extra = 0);
 
     // helper: try to load merged qkv first, fall back to separate q, k, v
     void create_tensor_qkv(llama_layer & layer, int bid,

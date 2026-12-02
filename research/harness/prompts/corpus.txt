@@ -1,0 +1,13 @@
+ThunderLLM deterministic synthetic workload v1.
+A laboratory records device identities, software revisions, memory placement, and elapsed times before comparing inference systems. Every result retains the original response and a digest of the prompt. Unknown quantities remain unspecified.
+
+def stable_unique(values):
+    seen = set()
+    result = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            result.append(value)
+    return result
+
+Explain the boundary cases of this function, including empty input, repeated values, and input order.

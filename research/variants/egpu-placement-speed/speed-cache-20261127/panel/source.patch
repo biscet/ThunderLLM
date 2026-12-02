@@ -1,0 +1,373 @@
+--- a/apps/api/src/app.ts
++++ b/apps/api/src/app.ts
+@@ -1,6 +1,7 @@
+ import { registerGpuRoutes } from './routes/gpu.routes.js';
+ import { GpuInferenceMetricsService } from './services/gpu-inference-metrics.service.js';
+ import { GpuTemperatureService } from './services/gpu-temperature.service.js';
++import { ChatStorageService } from './services/chat-storage.service.js';
+ import fs from 'node:fs';
+ import Fastify, { type FastifyInstance } from 'fastify';
+ import cookie from '@fastify/cookie';
+@@ -29,6 +30,7 @@
+   const gpu = collector.gpu;
+   const gpuTemperatures = new GpuTemperatureService();
+   const gpuInferenceMetrics = new GpuInferenceMetricsService();
++  const chatStorage = new ChatStorageService();
+   const restart = new RestartService(store, collector, config.restartIntentTtlMs);
+   const virtualKeyIssuer = options.virtualKeyIssuer ?? (config.bifrostAdminPassword
+     ? new BifrostVirtualKeyIssuer(config.bifrostUrl, config.bifrostAdminUsername, config.bifrostAdminPassword)
+@@ -62,6 +64,10 @@
+     reply.header('cache-control', 'no-store');
+     return gpuTemperatures.status();
+   });
++  app.get('/api/v1/ai/chat-storage', { preHandler: [auth.requireSession] }, (_request, reply) => {
++    reply.header('cache-control', 'no-store');
++    return chatStorage.status();
++  });
+   registerDeviceRoutes(app, auth, enrollment, store);
+ 
+   if (fs.existsSync(config.webDistDir)) {
+--- a/apps/api/src/app.test.ts
++++ b/apps/api/src/app.test.ts
+@@ -8,6 +8,7 @@
+ import { buildApp } from './app.js';
+ import { GpuService } from './services/gpu.service.js';
+ import { GpuInferenceMetricsService } from './services/gpu-inference-metrics.service.js';
++import { ChatStorageService } from './services/chat-storage.service.js';
+ import type { AppConfig } from './types/config.js';
+ import { RESTART_TARGET_BY_ID } from './constants/sources.js';
+ import { DATABASE_FILENAME } from './constants/database.js';
+@@ -166,6 +167,28 @@
+     } finally {status.mockRestore();gpuStatus.mockRestore();}
+   });
+ 
++  it('keeps chat storage totals behind a private session and out of HTTP caches', async () => {
++    const sample = {
++      collectedAt: new Date().toISOString(),
++      storage: { conversations: 2, messages: 6, bsonBytes: 120, allocatedBytes: 4096 },
++      qwenKv: { status: 'volatile' as const, diskBytes: 0 as const }
++    };
++    const status = vi.spyOn(ChatStorageService.prototype, 'status').mockResolvedValue(sample);
++    try {
++      const app = await createApp();
++      const url = '/api/v1/ai/chat-storage';
++      expect((await app.inject({ method: 'GET', url })).statusCode).toBe(401);
++      expect(status).not.toHaveBeenCalled();
++      const { cookie } = await login(app);
++      const response = await app.inject({ method: 'GET', url, headers: { cookie } });
++      expect(response.statusCode).toBe(200);
++      expect(response.headers['cache-control']).toBe('no-store');
++      expect(response.json()).toEqual(sample);
++    } finally {
++      status.mockRestore();
++    }
++  });
++
+   it('gates metric collection before and after a model transition', async () => {
+     const ready={available:true,active:'swift' as const,busy:false,queueKnown:true,switching:false,operation:null,checkedAt:new Date().toISOString()};
+     const empty={available:false,stale:true,collectedAt:null,checkedAt:new Date().toISOString(),pollIntervalMs:5000,staleAfterMs:15000,
+--- a/apps/web/src/services/api.service.ts
++++ b/apps/web/src/services/api.service.ts
+@@ -1,6 +1,7 @@
+ import type { GpuStatus, GpuOperation, GpuMode, GpuModelMode, GpuModelProfile, GpuModelSettingsPatch, MedicalRagSettings, GpuPower } from '../types/gpu';
+ import type { GpuTemperatures } from '../types/gpu-temperature';
+ import type { GpuInferenceMetrics } from '../types/gpu-inference';
++import type { ChatStorageSnapshot } from '../types/chat-storage';
+ import type {
+   AiStatus,
+   ApiFailure,
+@@ -62,6 +63,7 @@
+   switchGpu(mode: GpuMode): Promise<GpuOperation> { return this.request('/api/v1/gpu/switch', { method: 'POST', body: JSON.stringify({ mode }) }); }
+   cancelGpu(mode: GpuModelMode): Promise<{ cancelled: number; status: GpuStatus }> { return this.request('/api/v1/gpu/cancel', { method: 'POST', body: JSON.stringify({ mode }), signal: AbortSignal.timeout(60_000) }); }
+   aiStatus(): Promise<AiStatus> { return this.request('/api/v1/ai/status'); }
++  chatStorage(): Promise<ChatStorageSnapshot> { return this.request('/api/v1/ai/chat-storage'); }
+   mcp(): Promise<McpConnection[]> { return this.request('/api/v1/mcp'); }
+   incidents(windowMinutes: number, limit: number): Promise<IncidentsResponse> { return this.request(`/api/v1/incidents?windowMinutes=${encodeURIComponent(windowMinutes)}&limit=${encodeURIComponent(limit)}`); }
+   devices(offset = 0, limit = 20): Promise<DeviceListResponse> { return this.request(`/api/v1/devices?offset=${offset}&limit=${limit}`); }
+--- a/apps/web/src/views/AiView.vue
++++ b/apps/web/src/views/AiView.vue
+@@ -1,6 +1,7 @@
+ <script setup lang="ts">
+ import GpuSwitcher from '../components/GpuSwitcher.vue';
+ import GpuTemperatures from '../components/GpuTemperatures.vue';
++import ChatStorage from '../components/ChatStorage.vue';
+ import AppIcon from '../components/AppIcon.vue';
+ import { toRef } from 'vue';
+ import type { AiViewProps } from '../types/views';
+@@ -15,6 +16,7 @@
+ 
+ <template>
+   <GpuTemperatures />
++  <ChatStorage />
+   <GpuSwitcher />
+   <div v-if="ai" class="view-stack">
+     <section class="panel ai-hero">
+--- /dev/null
++++ b/apps/api/src/services/chat-storage.service.ts
+@@ -0,0 +1,110 @@
++import { z } from 'zod';
++import { runCommand } from './command.service.js';
++
++const REFRESH_MS = 60_000;
++const MONGO_QUERY = `
++const names = ["conversations", "messages"];
++const rows = names.map((name) => {
++  const stats = db.runCommand({collStats: name, scale: 1});
++  if (!stats.ok) throw Error("collection stats unavailable");
++  const totals = db.getCollection(name).aggregate([
++    {$group: {_id: null, count: {$sum: 1}, bsonBytes: {$sum: {$bsonSize: "$$ROOT"}}}}
++  ], {maxTimeMS: 6000}).toArray()[0];
++  return {
++    count: Number(totals?.count ?? 0),
++    bsonBytes: Number(totals?.bsonBytes ?? 0),
++    dataBytes: Number(stats.storageSize),
++    indexBytes: Number(stats.totalIndexSize)
++  };
++});
++print(JSON.stringify({conversations: rows[0], messages: rows[1]}));
++`;
++
++// Inspect only the active Qwen unit. The command never returns process arguments,
++// paths, request content, or environment values to the dashboard.
++const QWEN_PROBE = `python3 -c '
++import json, os, pathlib, subprocess
++
++unit = "qwen38.service"
++pid = int(subprocess.check_output(["systemctl", "show", unit, "-p", "MainPID", "--value"]))
++status = "offline"
++if pid:
++    proc = pathlib.Path("/proc") / str(pid)
++    status = "unavailable"
++    if pathlib.Path(os.readlink(proc / "exe")).name == "llama-server":
++        argv = (proc / "cmdline").read_bytes().split(b"\\0")
++        env = (proc / "environ").read_bytes().split(b"\\0")
++        configured = any(x == b"--slot-save-path" or x.startswith(b"--slot-save-path=") for x in argv)
++        configured |= any(x.startswith(b"LLAMA_ARG_SLOT_SAVE_PATH=") for x in env)
++        current = int(subprocess.check_output(["systemctl", "show", unit, "-p", "MainPID", "--value"]))
++        if current == pid:
++            status = "manual-save-enabled" if configured else "volatile"
++print(json.dumps(status))
++'`;
++
++const safeCount = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
++const collectionSchema = z.object({ count: safeCount, bsonBytes: safeCount, dataBytes: safeCount, indexBytes: safeCount });
++const mongoSchema = z.object({ conversations: collectionSchema, messages: collectionSchema });
++const kvSchema = z.enum(['volatile', 'manual-save-enabled', 'offline', 'unavailable']);
++type KvStatus = z.infer<typeof kvSchema>;
++
++interface ConversationStorage {
++  conversations: number;
++  messages: number;
++  bsonBytes: number;
++  allocatedBytes: number;
++}
++
++export interface ChatStorageSnapshot {
++  collectedAt: string;
++  storage: ConversationStorage | null;
++  qwenKv: { status: KvStatus; diskBytes: 0 | null };
++}
++
++/** Read aggregate figures without fetching stored chat content. */
++export class ChatStorageService {
++  private cached: ChatStorageSnapshot | null = null;
++  private pending: Promise<ChatStorageSnapshot> | null = null;
++
++  constructor(private readonly command = runCommand) {}
++
++  async status(): Promise<ChatStorageSnapshot> {
++    if (this.cached && Date.now() - Date.parse(this.cached.collectedAt) < REFRESH_MS) return this.cached;
++    this.pending ??= this.collect()
++      .then(snapshot => { this.cached = snapshot; return snapshot; })
++      .finally(() => { this.pending = null; });
++    return this.pending;
++  }
++
++  private async collect(): Promise<ChatStorageSnapshot> {
++    const [mongo, runtime] = await Promise.allSettled([this.readMongo(), this.readQwenKv()]);
++    const status = runtime.status === 'fulfilled' ? runtime.value : 'unavailable';
++    return {
++      collectedAt: new Date().toISOString(),
++      storage: mongo.status === 'fulfilled' ? mongo.value : null,
++      qwenKv: { status, diskBytes: status === 'volatile' ? 0 : null }
++    };
++  }
++
++  private async readMongo(): Promise<ConversationStorage> {
++    const result = await this.command('/usr/local/bin/docker', [
++      'exec', 'librechat-mongodb', 'mongosh', '--quiet', 'LibreChat', '--eval', MONGO_QUERY
++    ], 14_000);
++    if (result.exitCode !== 0) throw Error('LIBRECHAT_STORAGE_UNAVAILABLE');
++    const { conversations, messages } = mongoSchema.parse(JSON.parse(result.stdout.trim()));
++    return {
++      conversations: conversations.count,
++      messages: messages.count,
++      bsonBytes: safeCount.parse(conversations.bsonBytes + messages.bsonBytes),
++      allocatedBytes: safeCount.parse(conversations.dataBytes + conversations.indexBytes + messages.dataBytes + messages.indexBytes)
++    };
++  }
++
++  private async readQwenKv(): Promise<KvStatus> {
++    const result = await this.command('/usr/bin/ssh', [
++      '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', '-o', 'StrictHostKeyChecking=yes', 'inference-host', QWEN_PROBE
++    ], 5_000);
++    if (result.exitCode !== 0) throw Error('LIBRECHAT_KV_STATUS_UNAVAILABLE');
++    return kvSchema.parse(JSON.parse(result.stdout.trim()));
++  }
++}
+--- /dev/null
++++ b/apps/api/src/services/chat-storage.service.test.ts
+@@ -0,0 +1,29 @@
++import { describe, expect, it, vi } from 'vitest';
++import { ChatStorageService } from './chat-storage.service.js';
++
++const mongo = {
++  conversations: { count: 2, bsonBytes: 100, dataBytes: 1024, indexBytes: 256 },
++  messages: { count: 8, bsonBytes: 900, dataBytes: 2048, indexBytes: 512 }
++};
++const output = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: '' });
++
++describe('chat storage', () => {
++  it('sums chat and message BSON and allocations and coalesces concurrent requests', async () => {
++    const command = vi.fn(async (binary: string) => output(binary.endsWith('docker') ? mongo : 'volatile'));
++    const service = new ChatStorageService(command);
++    const [first, second] = await Promise.all([service.status(), service.status()]);
++    expect(first).toBe(second);
++    expect(await service.status()).toBe(first);
++    expect(command).toHaveBeenCalledTimes(2);
++    expect(first.storage).toEqual({ conversations: 2, messages: 8, bsonBytes: 1000, allocatedBytes: 3840 });
++    expect(first.qwenKv).toEqual({ status: 'volatile', diskBytes: 0 });
++  });
++
++  it('reports an unavailable database without converting unknown disk size to zero', async () => {
++    const command = vi.fn(async (binary: string) => output(binary.endsWith('docker') ? { incorrect: true } : 'manual-save-enabled'));
++    const service = new ChatStorageService(command);
++    const snapshot = await service.status();
++    expect(snapshot.storage).toBeNull();
++    expect(snapshot.qwenKv).toEqual({ status: 'manual-save-enabled', diskBytes: null });
++  });
++});
+--- /dev/null
++++ b/apps/web/src/components/ChatStorage.vue
+@@ -0,0 +1,105 @@
++<script setup lang="ts">
++import { computed, onMounted, onUnmounted, ref } from 'vue';
++import { api } from '../services/api.service';
++import type { ChatStorageSnapshot } from '../types/chat-storage';
++
++const snapshot = ref<ChatStorageSnapshot | null>(null);
++const loading = ref(false);
++const failed = ref(false);
++let stopped = false;
++let timer: ReturnType<typeof setTimeout> | undefined;
++const formatNumber = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
++const formatTime = new Intl.DateTimeFormat('ru-RU', {
++  hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'Europe/Samara'
++});
++
++function formatBytes(bytes: number): string {
++  const units = ['Б', 'КиБ', 'МиБ', 'ГиБ', 'ТиБ'];
++  let position = 0;
++  while (bytes >= 1024 && position < units.length - 1) {
++    bytes /= 1024;
++    position++;
++  }
++  return `${formatNumber.format(bytes)} ${units[position]}`;
++}
++
++const updatedAt = computed(() => snapshot.value ? formatTime.format(new Date(snapshot.value.collectedAt)) : '');
++const kvStatus = computed(() => {
++  const kv = snapshot.value?.qwenKv;
++  if (kv?.diskBytes === 0) return formatBytes(kv.diskBytes);
++  if (kv?.status === 'manual-save-enabled') return 'Доступно ручное сохранение';
++  if (kv?.status === 'offline') return 'Qwen остановлен';
++  return 'Нет данных';
++});
++
++async function refresh(): Promise<void> {
++  if (loading.value || stopped) return;
++  clearTimeout(timer);
++  loading.value = true;
++  try {
++    const result = await api.chatStorage();
++    if (!stopped) {
++      snapshot.value = result;
++      failed.value = false;
++    }
++  } catch {
++    if (!stopped) failed.value = true;
++  } finally {
++    loading.value = false;
++    if (!stopped) timer = setTimeout(refresh, 60_000);
++  }
++}
++
++onMounted(() => { void refresh(); });
++onUnmounted(() => { stopped = true; clearTimeout(timer); });
++</script>
++
++<template>
++  <section class="panel chat-storage" aria-labelledby="chat-storage-title">
++    <header class="section-header chat-storage__header">
++      <div><h3 id="chat-storage-title">Хранилище чатов LibreChat</h3></div>
++      <button type="button" class="button button--ghost button--small" :disabled="loading" aria-label="Обновить хранилище чатов" @click="refresh">Обновить</button>
++    </header>
++    <dl v-if="snapshot" class="chat-storage__values">
++      <div>
++        <dt>Сохранённые чаты</dt>
++        <dd>{{ snapshot.storage ? formatNumber.format(snapshot.storage.conversations) : 'Нет данных' }}</dd>
++        <dd v-if="snapshot.storage" class="chat-storage__meta">{{ formatNumber.format(snapshot.storage.messages) }} сообщ.</dd>
++      </div>
++      <div>
++        <dt>Документы BSON</dt>
++        <dd>{{ snapshot.storage ? formatBytes(snapshot.storage.bsonBytes) : 'Нет данных' }}</dd>
++      </div>
++      <div>
++        <dt>MongoDB на диске</dt>
++        <dd>{{ snapshot.storage ? formatBytes(snapshot.storage.allocatedBytes) : 'Нет данных' }}</dd>
++        <dd class="chat-storage__meta">Данные и индексы чатов</dd>
++      </div>
++      <div>
++        <dt>KV Qwen на диске</dt>
++        <dd>{{ kvStatus }}</dd>
++        <dd v-if="snapshot.qwenKv.status === 'volatile'" class="chat-storage__meta">Активный KV в памяти</dd>
++      </div>
++    </dl>
++    <p v-if="!snapshot && loading" class="chat-storage__note" role="status">Загрузка статистики чатов…</p>
++    <p v-if="failed || (snapshot && !snapshot.storage)" class="chat-storage__note" role="status">Статистика хранилища пока недоступна.</p>
++    <footer v-if="snapshot" class="chat-storage__note">
++      {{ failed ? 'Последние данные' : 'Обновлено' }} <time :datetime="snapshot.collectedAt">{{ updatedAt }}</time>
++      <span> · Вложения, журналы и отдельные исследовательские снимки учитываются отдельно.</span>
++    </footer>
++  </section>
++</template>
++
++<style scoped>
++.chat-storage__header { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
++.chat-storage__values { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 0 22px; }
++.chat-storage__values > div { min-width: 0; border-bottom: 1px solid var(--border); padding: 6px 0; }
++.chat-storage__values dt, .chat-storage__note, .chat-storage__values .chat-storage__meta { color: var(--muted); font-size: 12px; line-height: 1.5; }
++.chat-storage__values dd { margin: 3px 0 0; font-size: 15px; font-variant-numeric: tabular-nums; }
++.chat-storage__note { margin: 10px 22px 16px; }
++@media (max-width: 940px) { .chat-storage__values { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
++@media (max-width: 460px) {
++  .chat-storage__values { margin-inline: 16px; }
++  .chat-storage__note { margin-inline: 16px; }
++}
++</style>
+--- /dev/null
++++ b/apps/web/src/types/chat-storage.ts
+@@ -0,0 +1,13 @@
++export interface ChatStorageSnapshot {
++  collectedAt: string;
++  storage: {
++    conversations: number;
++    messages: number;
++    bsonBytes: number;
++    allocatedBytes: number;
++  } | null;
++  qwenKv: {
++    status: 'volatile' | 'manual-save-enabled' | 'offline' | 'unavailable';
++    diskBytes: 0 | null;
++  };
++}

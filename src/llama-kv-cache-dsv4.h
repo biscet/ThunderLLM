@@ -40,6 +40,8 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    void collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const;
+
     void state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, const std::vector<uint32_t> & rs_idx) const;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
@@ -89,6 +91,9 @@ private:
 
 class llama_kv_cache_dsv4 : public llama_memory_i {
 public:
+
+    bool seq_ops_write_device() const override { return true; }
+
     llama_kv_cache_dsv4(
             const llama_model & model,
                          bool   no_alloc,
@@ -134,6 +139,8 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    void collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const override;
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
@@ -235,6 +242,10 @@ public:
 
     // token history of the raw (window) cells, for host-side n-gram hashing (deepseek41 Engram)
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+    ggml_tensor * build_input_k_rot(int32_t il) const;
+
+
+    void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
 
 private:
     size_t i_next = 0;
@@ -275,6 +286,7 @@ public:
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
 
     std::vector<ggml_tensor *> get_k_rot() const;
+    ggml_tensor * build_input_k_rot(int32_t il) const;
 
 private:
     llama_kv_cache * kv;

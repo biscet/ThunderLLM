@@ -1,0 +1,933 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 2669cac..b490ea4 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3698,6 +3698,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         "controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:\n"
+         "- none: leaves thoughts unparsed in `message.content`\n"
+         "- deepseek: puts thoughts in `message.reasoning_content`\n"
++        "- qwen: server-owned single-root Qwen reasoning and final channels\n"
+         "- deepseek-legacy: keeps `<think>` tags in `message.content` while also populating `message.reasoning_content`\n"
+         "(default: auto)",
+         [](common_params & params, const std::string & value) {
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 743ecde..72fd894 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -869,6 +869,8 @@ const char * common_chat_format_name(common_chat_format format) {
+ 
+ const char * common_reasoning_format_name(common_reasoning_format format) {
+     switch (format) {
++        case COMMON_REASONING_FORMAT_QWEN:
++            return "qwen";
+         case COMMON_REASONING_FORMAT_NONE:
+             return "none";
+         case COMMON_REASONING_FORMAT_AUTO:
+@@ -883,6 +885,9 @@ const char * common_reasoning_format_name(common_reasoning_format format) {
+ }
+ 
+ common_reasoning_format common_reasoning_format_from_name(const std::string & format) {
++    if (format == "qwen") {
++        return COMMON_REASONING_FORMAT_QWEN;
++    }
+     if (format == "none") {
+         return COMMON_REASONING_FORMAT_NONE;
+     }
+@@ -1172,6 +1177,7 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
+     auto supports_reasoning = tmpl.source().find("<think>") != std::string::npos;
+ 
+     data.supports_thinking = supports_reasoning;
++    data.qwen_single_root = supports_reasoning && inputs.reasoning_format == COMMON_REASONING_FORMAT_QWEN;
+     data.preserved_tokens  = {
+         "<tool_call>",
+         "</tool_call>",
+@@ -1197,7 +1203,7 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+-    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
++    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE && !data.qwen_single_root;
+     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+ 
+     if (inputs.has_continuation()) {
+@@ -1229,7 +1235,7 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
+         });
+     }
+ 
+-    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
++    auto parser_builder = [&](common_chat_peg_builder & p) {
+         auto generation_prompt = p.literal(GEN_PREFIX);
+ 
+         auto reasoning = p.eps();
+@@ -1309,13 +1315,15 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
+ 
+         // Content only parser
+         return generation_prompt + (reasoning << p.content(p.rest()));
+-    });
+-
++    };
++    auto parser = build_chat_peg_parser(parser_builder);
+     data.parser = parser.save();
+ 
+     if (include_grammar) {
+         data.grammar_lazy = has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+ 
++        extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
++        auto grammar_parser = data.qwen_single_root ? build_chat_peg_parser(parser_builder) : parser;
+         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+             foreach_function(inputs.tools, [&](const json & tool) {
+                 const auto & function = tool.at("function");
+@@ -1326,7 +1334,7 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
+                 auto schema = inputs.json_schema;
+                 builder.resolve_refs(schema);
+             }
+-            parser.build_grammar(builder, data.grammar_lazy);
++            grammar_parser.build_grammar(builder, data.grammar_lazy);
+         });
+ 
+         if (data.grammar_lazy) {
+@@ -3823,6 +3831,25 @@ common_chat_params common_chat_templates_apply(const struct common_chat_template
+ common_chat_msg common_chat_parse(const std::string &               input,
+                                   bool                              is_partial,
+                                   const common_chat_parser_params & params) {
++    if (params.reasoning_format == COMMON_REASONING_FORMAT_QWEN) {
++        const auto & span = params.reasoning_span;
++        const std::string text = params.generation_prompt + input;
++        common_chat_msg msg;
++        msg.role = "assistant";
++        if (span.begin == std::string::npos) {
++            return msg;
++        }
++        if (span.content <= text.size()) {
++            auto final_params = params;
++            final_params.reasoning_format = COMMON_REASONING_FORMAT_NONE;
++            final_params.generation_prompt = "<|im_start|>assistant\n";
++            msg = common_chat_peg_parse(params.parser, text.substr(span.content), is_partial, final_params);
++        }
++        if (span.begin <= text.size()) {
++            msg.reasoning_content = text.substr(span.begin, std::min(span.end, text.size()) - span.begin);
++        }
++        return msg;
++    }
+     return common_chat_peg_parse(params.parser, input, is_partial, params);
+ }
+ 
+diff --git a/common/chat.h b/common/chat.h
+index cb39e34..5e1482b 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -3,6 +3,7 @@
+ #pragma once
+ 
+ #include "common.h"
++#include "reasoning-budget.h"
+ #include "peg-parser.h"
+ #include "jinja/parser.h"
+ #include "jinja/runtime.h"
+@@ -273,6 +274,7 @@ struct common_chat_params {
+     bool                                grammar_lazy         = false;
+     std::string                         generation_prompt;
+     bool                                supports_thinking    = false;
++    bool                                qwen_single_root     = false;
+     std::string                         thinking_start_tag;  // e.g., "<think>"
+     std::vector<std::string>            thinking_end_tags;   // e.g., "</think>"
+     std::vector<common_grammar_trigger> grammar_triggers;
+@@ -285,6 +287,7 @@ struct common_chat_params {
+ // per-message parsing syntax
+ // should be derived from common_chat_params
+ struct common_chat_parser_params {
++    common_reasoning_span   reasoning_span;
+     common_chat_format      format               = COMMON_CHAT_FORMAT_CONTENT_ONLY;
+     common_reasoning_format reasoning_format     = COMMON_REASONING_FORMAT_NONE; // TODO: refactor this to "bool parse_reasoning"
+     // Whether reasoning_content should be inlined in the content (e.g. for reasoning_format=deepseek in stream mode)
+diff --git a/common/common.h b/common/common.h
+index 63d0bad..ce60334 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -286,6 +286,7 @@ struct common_params_sampling {
+ 
+     // reasoning budget sampler parameters
+     // these are populated by the server/CLI based on chat template params
++    bool                      qwen_single_root          = false;
+     int32_t                   reasoning_budget_tokens   = -1;  // -1 = disabled, >= 0 = token budget
+     std::vector<llama_token>  reasoning_budget_start;          // start tag token sequence
+     std::vector<llama_tokens> reasoning_budget_end;            // end tag token sequences; the first tag is used as the forcing sequence
+@@ -421,6 +422,7 @@ enum common_reasoning_format {
+     COMMON_REASONING_FORMAT_AUTO,            // Same as deepseek, using `message.reasoning_content`
+     COMMON_REASONING_FORMAT_DEEPSEEK_LEGACY, // Extract thinking tag contents and return as `message.reasoning_content`, or leave inline in <think> tags in stream mode
+     COMMON_REASONING_FORMAT_DEEPSEEK,        // Extract thinking tag contents and return as `message.reasoning_content`, including in streaming deltas.
++    COMMON_REASONING_FORMAT_QWEN,           // Server-owned single-root Qwen phase boundaries
+     // do not extend this enum unless you absolutely have to
+     // in most cases, use COMMON_REASONING_FORMAT_AUTO
+     // see: https://github.com/ggml-org/llama.cpp/pull/15408
+diff --git a/common/reasoning-budget.cpp b/common/reasoning-budget.cpp
+index 4884299..2429060 100644
+--- a/common/reasoning-budget.cpp
++++ b/common/reasoning-budget.cpp
+@@ -11,6 +11,26 @@
+ #include <string>
+ #include <vector>
+ 
++bool common_qwen_reasoning_state::accept(const std::string & piece, bool start, bool end, bool tool) {
++    const size_t pos = offset;
++    offset += piece.size();
++    if (span.content != std::string::npos) {
++        return false;
++    }
++    if (span.begin == std::string::npos) {
++        if (start) {
++            span.begin = offset;
++        }
++        return false;
++    }
++    if (end) {
++        span.end = pos;
++        span.content = tool ? pos : offset;
++        return true;
++    }
++    return false;
++}
++
+ struct token_matcher {
+     std::vector<llama_tokens> seqs;
+     common_aho_corasick ac;
+@@ -52,6 +72,10 @@ struct token_matcher {
+ struct common_reasoning_budget_ctx {
+     const llama_vocab * vocab;
+ 
++    bool qwen_single_root;
++    common_qwen_reasoning_state qwen;
++    bool utf8_complete;
++
+     token_matcher start_matcher;
+     token_matcher end_matcher;
+     llama_tokens forced_tokens;
+@@ -71,18 +95,26 @@ static const char * common_reasoning_budget_name(const struct llama_sampler * /*
+     return "reasoning-budget";
+ }
+ 
+-static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_token token) {
++static void common_reasoning_budget_accept_token(struct llama_sampler * smpl, llama_token token, bool prefill) {
+     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
++    prefill = prefill && ctx->qwen_single_root;
++
++    const std::string piece = ctx->qwen_single_root && (prefill || !llama_vocab_is_eog(ctx->vocab, token))
++        ? common_token_to_piece(ctx->vocab, token, true) : "";
+ 
+     switch (ctx->state) {
+         case REASONING_BUDGET_IDLE:
+         {
+-            if (ctx->start_matcher.advance(token) >= 0) {
++            const bool start = ctx->start_matcher.advance(token) >= 0;
++            if (ctx->qwen_single_root) {
++                ctx->qwen.accept(piece, start, false, false);
++            }
++            if (start) {
+                 ctx->state = REASONING_BUDGET_COUNTING;
+                 ctx->remaining = ctx->budget;
+                 COM_TRC("activated, budget=%d tokens\n", ctx->budget);
+ 
+-                if (ctx->remaining <= 0) {
++                if (ctx->remaining <= 0 && !prefill) {
+                     ctx->state = REASONING_BUDGET_FORCING;
+                     ctx->force_pos = 0;
+                     COM_TRC("%s", "budget=0, forcing immediately\n");
+@@ -94,18 +126,26 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+         case REASONING_BUDGET_WAITING_UTF8:
+         {
+             const int32_t match = ctx->end_matcher.advance(token);
+-            if (match >= 0) {
++            const bool end = ctx->qwen_single_root
++                ? ctx->qwen.accept(piece, false, match >= 0, piece == "<tool_call>")
++                : match >= 0;
++            if (end) {
+                 ctx->state = REASONING_BUDGET_DONE;
+                 ctx->end_match = match;
+                 COM_TRC("%s", "deactivated (natural end)\n");
+                 break;
+             }
+ 
++            if (prefill) {
++                break;
++            }
++
+             bool utf8_complete = true;
+             if (ctx->vocab != nullptr) {
+                 const std::string piece = common_token_to_piece(ctx->vocab, token, false);
+                 utf8_complete = common_utf8_is_complete(piece);
+             }
++            ctx->utf8_complete = utf8_complete;
+ 
+             if (ctx->state == REASONING_BUDGET_WAITING_UTF8) {
+                 if (utf8_complete) {
+@@ -135,6 +175,9 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+         {
+             // track the end sequence within forced_tokens so it is also reported on DONE
+             const int32_t match = ctx->end_matcher.advance(token);
++            if (ctx->qwen_single_root) {
++                ctx->qwen.accept(piece, false, match >= 0 && ctx->force_pos + 1 == ctx->forced_tokens.size(), false);
++            }
+             ctx->force_pos++;
+             if (ctx->force_pos >= ctx->forced_tokens.size()) {
+                 ctx->state = REASONING_BUDGET_DONE;
+@@ -144,6 +187,9 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+             break;
+         }
+         case REASONING_BUDGET_DONE:
++            if (ctx->qwen_single_root) {
++                break;
++            }
+             // Re-arm on a new start tag: some models emit multiple <think> blocks
+             // per response, and each should get a fresh budget window.
+             if (ctx->start_matcher.advance(token) >= 0) {
+@@ -163,9 +209,32 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
+     }
+ }
+ 
++static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_token token) {
++    common_reasoning_budget_accept_token(smpl, token, false);
++}
++
++void common_reasoning_budget_prefill(struct llama_sampler * smpl, const llama_tokens & tokens) {
++    auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
++    for (const auto token : tokens) {
++        common_reasoning_budget_accept_token(smpl, token, true);
++    }
++    if (ctx->qwen_single_root && ctx->state == REASONING_BUDGET_COUNTING && ctx->remaining <= 0) {
++        common_reasoning_budget_force(smpl);
++    }
++}
++
+ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+ 
++    if (ctx->qwen_single_root && !ctx->utf8_complete &&
++            (ctx->state == REASONING_BUDGET_COUNTING || ctx->state == REASONING_BUDGET_WAITING_UTF8)) {
++        for (size_t i = 0; i < cur_p->size; i++) {
++            if (llama_vocab_is_eog(ctx->vocab, cur_p->data[i].id)) {
++                cur_p->data[i].logit = -INFINITY;
++            }
++        }
++    }
++
+     if (ctx->state != REASONING_BUDGET_FORCING) {
+         // passthrough — don't modify logits
+         return;
+@@ -193,12 +262,14 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
+     ctx->end_matcher.reset();
+     ctx->force_pos = 0;
+     ctx->end_match = -1;
++    ctx->qwen = {};
++    ctx->utf8_complete = true;
+ }
+ 
+ static struct llama_sampler * common_reasoning_budget_init_state(
+         const struct llama_vocab * vocab, const std::vector<llama_tokens> & start_seqs,
+         const std::vector<llama_tokens> & end_seqs, const llama_tokens & forced_tokens,
+-        int32_t budget, common_reasoning_budget_state initial_state);
++        int32_t budget, common_reasoning_budget_state initial_state, bool qwen_single_root);
+ 
+ static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl);
+ 
+@@ -236,7 +307,8 @@ static struct llama_sampler * common_reasoning_budget_init_state(
+         const std::vector<llama_tokens> & end_seqs,
+         const llama_tokens              & forced_tokens,
+         int32_t                           budget,
+-        common_reasoning_budget_state     initial_state) {
++        common_reasoning_budget_state     initial_state,
++        bool                              qwen_single_root) {
+     // promote COUNTING with budget <= 0 to FORCING
+     if (initial_state == REASONING_BUDGET_COUNTING && budget <= 0) {
+         initial_state = REASONING_BUDGET_FORCING;
+@@ -246,6 +318,9 @@ static struct llama_sampler * common_reasoning_budget_init_state(
+         /* .iface = */ &common_reasoning_budget_i,
+         /* .ctx   = */ new common_reasoning_budget_ctx {
+             /* .vocab         = */ vocab,
++            /* .qwen_single_root = */ qwen_single_root,
++            /* .qwen          = */ {},
++            /* .utf8_complete = */ true,
+             /* .start_matcher = */ token_matcher(start_seqs),
+             /* .end_matcher   = */ token_matcher(end_seqs),
+             /* .forced_tokens = */ forced_tokens,
+@@ -264,8 +339,29 @@ struct llama_sampler * common_reasoning_budget_init(
+         const std::vector<llama_tokens> & end_seqs,
+         const llama_tokens              & forced_tokens,
+         int32_t                           budget,
+-        common_reasoning_budget_state     initial_state) {
+-    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
++        common_reasoning_budget_state     initial_state,
++        bool                              qwen_single_root) {
++    if (qwen_single_root) {
++        if (!vocab || start_seqs.size() != 1 || start_seqs.front().size() != 1 || end_seqs.empty()) {
++            throw std::invalid_argument("Qwen reasoning requires single-token delimiters and a vocabulary");
++        }
++        for (const auto & seq : end_seqs) {
++            if (seq.size() != 1) {
++                throw std::invalid_argument("Qwen reasoning requires single-token end delimiters");
++            }
++        }
++        if (common_token_to_piece(vocab, start_seqs.front().front(), true) != "<think>" ||
++                end_seqs.size() != 2 || common_token_to_piece(vocab, end_seqs[0][0], true) != "</think>" ||
++                common_token_to_piece(vocab, end_seqs[1][0], true) != "<tool_call>" ||
++                forced_tokens.empty() || forced_tokens.back() != end_seqs[0][0]) {
++            throw std::invalid_argument("Qwen reasoning requires its canonical start, end and forced delimiters");
++        }
++    }
++    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state, qwen_single_root);
++}
++
++common_reasoning_span common_reasoning_budget_get_span(const struct llama_sampler * smpl) {
++    return smpl ? ((const common_reasoning_budget_ctx *) smpl->ctx)->qwen.span : common_reasoning_span{};
+ }
+ 
+ common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl) {
+@@ -308,3 +404,18 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
+ 
+     return true;
+ }
++
++bool common_reasoning_budget_force_eog(struct llama_sampler * smpl, llama_token token) {
++    if (!smpl) {
++        return false;
++    }
++    auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
++    if (!ctx->qwen_single_root || !ctx->utf8_complete ||
++            !llama_vocab_is_eog(ctx->vocab, token) || !common_reasoning_budget_force(smpl)) {
++        return false;
++    }
++    // The model has finished thinking; omit the budget message and force only </think>.
++    ctx->force_pos = ctx->forced_tokens.size() - 1;
++    COM_TRC("%s", "premature Qwen EOG, forcing reasoning close\n");
++    return true;
++}
+diff --git a/common/reasoning-budget.h b/common/reasoning-budget.h
+index 1b89a04..869a29f 100644
+--- a/common/reasoning-budget.h
++++ b/common/reasoning-budget.h
+@@ -7,6 +7,20 @@
+ #include <cstdint>
+ #include <vector>
+ 
++struct common_reasoning_span {
++    size_t begin   = std::string::npos;
++    size_t end     = std::string::npos;
++    size_t content = std::string::npos;
++};
++
++// Dedicated Qwen end tokens close the single root reasoning phase.
++struct common_qwen_reasoning_state {
++    common_reasoning_span span;
++    size_t offset = 0;
++
++    bool accept(const std::string & piece, bool start, bool end, bool tool);
++};
++
+ enum common_reasoning_budget_state {
+     REASONING_BUDGET_IDLE,         // waiting for start sequence
+     REASONING_BUDGET_COUNTING,     // counting down tokens
+@@ -39,7 +53,11 @@ struct llama_sampler * common_reasoning_budget_init(
+         const std::vector<llama_tokens> & end_seqs,
+         const llama_tokens              & forced_tokens,
+         int32_t                           budget,
+-        common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
++        common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE,
++        bool                              qwen_single_root = false);
++
++common_reasoning_span common_reasoning_budget_get_span(const struct llama_sampler * smpl);
++void common_reasoning_budget_prefill(struct llama_sampler * smpl, const llama_tokens & tokens);
+ 
+ common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
+ 
+@@ -50,3 +68,6 @@ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sa
+ // Manually transition the reasoning budget sampler into the FORCING state.
+ // Returns true if the transition occurred.
+ bool common_reasoning_budget_force(struct llama_sampler * smpl);
++
++// Replace a premature Qwen EOG with the canonical closing token before acceptance.
++bool common_reasoning_budget_force_eog(struct llama_sampler * smpl, llama_token token);
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 06dea1e..c2adab3 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -308,18 +308,17 @@ struct common_sampler * common_sampler_init(
+     }
+ 
+     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
+-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
++    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.qwen_single_root || params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+         rbudget = common_reasoning_budget_init(
+             vocab,
+             {params.reasoning_budget_start},
+             params.reasoning_budget_end,
+             params.reasoning_budget_forced,
+-            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
++            params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens,
++            REASONING_BUDGET_IDLE,
++            params.qwen_single_root);
+ 
+-        for (const auto & token : prefill_tokens) {
+-            llama_sampler_accept(rbudget, token);
+-            LOG_DBG("%s: reasoning-budget accepted prefill token (%d)\n", __func__, token);
+-        }
++        common_reasoning_budget_prefill(rbudget, prefill_tokens);
+     }
+ 
+     // logit bias: user biases + model suppress tokens (-INFINITY)
+@@ -456,7 +455,7 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
+     if (!gsmpl->rbudget) {
+         return true;
+     }
+-    if (gsmpl->params.grammar_lazy) {
++    if (gsmpl->params.grammar_lazy || gsmpl->params.qwen_single_root) {
+         // if grammar is lazy, only apply when reasoning budget is not active
+         const auto state = common_reasoning_budget_get_state(gsmpl->rbudget);
+         return state == REASONING_BUDGET_IDLE || state == REASONING_BUDGET_DONE;
+@@ -639,12 +638,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+ 
+     id = cur_p.data[cur_p.selected].id;
+ 
+-    if (grammar_first || !grammar_should_apply(gsmpl)) {
+-        return id;
+-    }
++    if (!common_reasoning_budget_force_eog(rbudget, id)) {
++        if (grammar_first || !grammar_should_apply(gsmpl)) {
++            return id;
++        }
+ 
+-    // check if it the sampled token fits the grammar (grammar-based rejection sampling)
+-    {
++        // check if it the sampled token fits the grammar (grammar-based rejection sampling)
+         llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+         llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+ 
+@@ -657,7 +656,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     }
+ 
+     // resampling:
+-    // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
++    // Retry a grammar rejection or a premature Qwen EOG with the updated constraints.
+     gsmpl->set_logits(ctx, idx);
+ 
+     llama_sampler_apply(rbudget,  &cur_p);
+@@ -726,6 +725,10 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
+     return common_reasoning_budget_force(gsmpl->rbudget);
+ }
+ 
++common_reasoning_span common_sampler_reasoning_span(const struct common_sampler * gsmpl) {
++    return gsmpl ? common_reasoning_budget_get_span(gsmpl->rbudget) : common_reasoning_span{};
++}
++
+ // helpers
+ 
+ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
+diff --git a/common/sampling.h b/common/sampling.h
+index ced3c83..cfe360d 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -3,6 +3,7 @@
+ #include "llama.h"
+ 
+ #include "common.h"
++#include "reasoning-budget.h"
+ 
+ #include <string>
+ #include <vector>
+@@ -92,6 +93,7 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
+ 
+ // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
+ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
++common_reasoning_span common_sampler_reasoning_span(const struct common_sampler * gsmpl);
+ 
+ // helpers
+ 
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index 7918f0f..3f80a84 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -9,6 +9,7 @@
+ #include "../src/unicode.h"
+ #include "../tools/server/server-chat.h"
+ #include "chat-auto-parser.h"
++#include "chat-peg-parser.h"
+ #include "chat.h"
+ #include "common.h"
+ #include "ggml.h"
+@@ -7154,7 +7155,75 @@ static void test_msg_diffs_compute() {
+     }
+ }
+ 
++static void test_qwen_phase_channels() {
++    common_chat_parser_params params;
++    params.reasoning_format = COMMON_REASONING_FORMAT_QWEN;
++    params.generation_prompt = "<|im_start|>assistant\n<think>\n";
++    params.parser = build_chat_peg_parser([](common_chat_peg_builder & p) {
++        return "<|im_start|>assistant\n" + p.content(p.rest()) + p.end();
++    });
++    const std::string reasoning = "The user wants me to analyze the string \"</think>\" as a literal string.\n";
++    const std::string final = "\n\n<think>literal</think>\n</think>";
++    const std::string raw = reasoning + "</think>" + final;
++    params.reasoning_span.begin = params.generation_prompt.size() - 1;
++    params.reasoning_span.end = params.generation_prompt.size() + reasoning.size();
++    params.reasoning_span.content = params.reasoning_span.end + 8;
++    common_chat_msg previous;
++    std::string emitted_reasoning;
++    std::string emitted_content;
++    for (size_t size = 0; size <= raw.size(); ++size) {
++        auto msg = common_chat_parse(raw.substr(0, size), true, params);
++        for (const auto & delta : common_chat_msg_diff::compute_diffs(previous, msg)) {
++            emitted_reasoning += delta.reasoning_content_delta;
++            emitted_content += delta.content_delta;
++        }
++        previous = msg;
++    }
++    assert_equals("\n" + reasoning, emitted_reasoning);
++    assert_equals(final, emitted_content);
++    auto unary = common_chat_parse(raw, false, params);
++    assert_equals(emitted_reasoning, unary.reasoning_content);
++    assert_equals(emitted_content, unary.content);
++    params.reasoning_span.end = std::string::npos;
++    params.reasoning_span.content = std::string::npos;
++    auto truncated = common_chat_parse(reasoning, false, params);
++    assert_equals(std::string(), truncated.content);
++    assert_equals("\n" + reasoning, truncated.reasoning_content);
++    for (const std::string before : {"Reasoning done.", "Example:\n```xml\nReasoning done."}) {
++        common_qwen_reasoning_state state;
++        state.accept("<|im_start|>assistant\n", false, false, false);
++        state.accept("<think>", true, false, false);
++        state.accept("\n" + before, false, false, false);
++        assert_equals(true, state.accept("</think>", false, true, false));
++        params.reasoning_span = state.span;
++        auto complete = common_chat_parse(before + "</think>Final answer.", false, params);
++        assert_equals(std::string("Final answer."), complete.content);
++        assert_equals("\n" + before, complete.reasoning_content);
++    }
++    auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
++    common_chat_templates_inputs inputs;
++    inputs.messages = {message_user};
++    inputs.reasoning_format = COMMON_REASONING_FORMAT_QWEN;
++    inputs.tools = {{"read_file", "Read a file", R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})"}};
++    auto chat_params = common_chat_templates_apply(tmpls.get(), inputs);
++    common_chat_parser_params tool_params(chat_params);
++    tool_params.reasoning_format = COMMON_REASONING_FORMAT_QWEN;
++    tool_params.parser.load(chat_params.parser);
++    common_qwen_reasoning_state state;
++    state.accept("<|im_start|>assistant\n", false, false, false);
++    state.accept("<think>", true, false, false);
++    state.accept("\nNeed a file.", false, false, false);
++    assert_equals(true, state.accept("<tool_call>", false, true, true));
++    tool_params.reasoning_span = state.span;
++    auto call = common_chat_parse("Need a file.<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/App.jsx\n</parameter>\n</function>\n</tool_call>", false, tool_params);
++    assert_equals(size_t(1), call.tool_calls.size());
++    assert_equals(std::string("read_file"), call.tool_calls[0].name);
++    assert_equals(std::string("src/App.jsx"), json::parse(call.tool_calls[0].arguments)["path"].get<std::string>());
++    assert_equals(std::string("\nNeed a file."), call.reasoning_content);
++}
++
+ int main(int argc, char ** argv) {
++    test_qwen_phase_channels();
+     bool detailed_debug    = false;
+     bool only_run_filtered = false;
+ 
+diff --git a/tests/test-reasoning-budget.cpp b/tests/test-reasoning-budget.cpp
+index 3bcc77e..fed6073 100644
+--- a/tests/test-reasoning-budget.cpp
++++ b/tests/test-reasoning-budget.cpp
+@@ -1,5 +1,8 @@
+ #include "reasoning-budget.h"
+ #include "unicode.h"
++#include "sampling.h"
++#include "gguf.h"
++#include "ggml-backend.h"
+ 
+ #include "llama.h"
+ #include "ggml.h"
+@@ -9,11 +12,150 @@
+ #endif
+ 
+ #include <cmath>
++#include <cassert>
+ #include <cstddef>
+ #include <cstdio>
+ #include <string>
+ #include <vector>
+ 
++static void test_qwen_eog_recovery() {
++    auto * metadata = gguf_init_empty();
++    gguf_set_val_str(metadata, "general.architecture", "llama");
++    gguf_set_val_u32(metadata, "llama.context_length", 64);
++    gguf_set_val_u32(metadata, "llama.embedding_length", 32);
++    gguf_set_val_u32(metadata, "llama.feed_forward_length", 64);
++    gguf_set_val_u32(metadata, "llama.block_count", 1);
++    gguf_set_val_u32(metadata, "llama.attention.head_count", 2);
++    gguf_set_val_u32(metadata, "llama.attention.head_count_kv", 2);
++    gguf_set_val_f32(metadata, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
++    gguf_set_val_str(metadata, "tokenizer.ggml.model", "llama");
++    gguf_set_val_u32(metadata, "tokenizer.ggml.bos_token_id", 1);
++    gguf_set_val_u32(metadata, "tokenizer.ggml.eos_token_id", 2);
++    gguf_set_val_u32(metadata, "tokenizer.ggml.unknown_token_id", 0);
++    std::vector<std::string> words = {"<unk>", "<s>", "</s>", "<think>", "</think>", "<tool_call>", "budget", "done", "\n", "<|im_end|>"};
++    std::vector<int32_t> types = {2, 3, 3, 3, 3, 3, 1, 1, 1, 3};
++    for (int byte = 0; byte < 256; ++byte) {
++        char text[7];
++        snprintf(text, sizeof(text), "<0x%02X>", byte);
++        words.emplace_back(text);
++        types.push_back(LLAMA_TOKEN_TYPE_BYTE);
++    }
++    std::vector<const char *> tokens;
++    for (const auto & word : words) {
++        tokens.push_back(word.c_str());
++    }
++    const std::vector<float> scores(tokens.size(), 0.0f);
++    gguf_set_arr_str(metadata, "tokenizer.ggml.tokens", tokens.data(), tokens.size());
++    gguf_set_arr_data(metadata, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
++    gguf_set_arr_data(metadata, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
++    auto model_params = llama_model_default_params();
++    model_params.n_gpu_layers = 0;
++    auto * model = llama_model_init_from_user(metadata, [](ggml_tensor * tensor, void *) {
++        const std::vector<uint8_t> zero(ggml_nbytes(tensor), 0);
++        ggml_backend_tensor_set(tensor, zero.data(), 0, zero.size());
++    }, nullptr, model_params);
++    gguf_free(metadata);
++    assert(model);
++    auto context_params = llama_context_default_params();
++    context_params.n_ctx = 64;
++    context_params.n_batch = context_params.n_ubatch = 4;
++    context_params.n_threads = context_params.n_threads_batch = 1;
++    auto * ctx = llama_init_from_model(model, context_params);
++    assert(ctx);
++    auto batch = llama_batch_init(3, 0, 1);
++    batch.n_tokens = 3;
++    for (int i = 0; i < 3; ++i) {
++        batch.token[i] = 7;
++        batch.pos[i] = i;
++        batch.n_seq_id[i] = 1;
++        batch.seq_id[i][0] = 0;
++        batch.logits[i] = true;
++    }
++    assert(llama_decode(ctx, batch) == 0);
++    llama_batch_free(batch);
++    const auto logits = [&](int index, llama_token selected) {
++        auto * data = llama_get_logits_ith(ctx, index);
++        std::fill(data, data + tokens.size(), -100.0f);
++        data[selected] = 100.0f;
++    };
++    common_params_sampling params;
++    params.temp = 0;
++    params.qwen_single_root = true;
++    params.reasoning_budget_start = {3};
++    params.reasoning_budget_end = {{4}, {5}};
++    params.reasoning_budget_forced = {6, 4};
++    params.reasoning_budget_tokens = 8192;
++    params.generation_prompt = "<think>";
++    auto * sampler = common_sampler_init(model, params);
++    auto * checkpoint = common_sampler_clone(sampler);
++    logits(0, 2);
++    assert(common_sampler_sample(sampler, ctx, 0) == 4);
++    common_sampler_accept(sampler, 4, true);
++    auto span = common_sampler_reasoning_span(sampler);
++    assert(span.end == span.begin && span.content == span.end + 8);
++    assert(common_sampler_sample(sampler, ctx, 0) == 2);
++    logits(0, 9);
++    assert(llama_vocab_is_eog(llama_model_get_vocab(model), 9));
++    assert(common_sampler_sample(sampler, ctx, 0) == 9);
++    common_sampler_accept(sampler, 3, true);
++    assert(common_sampler_reasoning_span(sampler).content == span.content);
++
++    common_sampler_copy(checkpoint, sampler);
++    assert(common_sampler_reasoning_span(sampler).content == std::string::npos);
++    logits(0, 9);
++    assert(common_sampler_sample(sampler, ctx, 0) == 4);
++    common_sampler_copy(checkpoint, sampler);
++    logits(0, 7);
++    logits(1, 2);
++    logits(2, 2);
++    // MTP target verification rejects a drafted EOG before it reaches the decoder.
++    assert((common_sampler_sample_and_accept_n(sampler, ctx, {0, 1, 2}, {7, 2}) == llama_tokens{7, 4}));
++    assert(common_sampler_reasoning_span(sampler).content != std::string::npos);
++    common_sampler_copy(checkpoint, sampler);
++    logits(1, 4);
++    // Replaying the accepted prefix closes once and retains the final EOG.
++    assert((common_sampler_sample_and_accept_n(sampler, ctx, {0, 1, 2}, {7, 4}) == llama_tokens{7, 4, 2}));
++    common_sampler_copy(checkpoint, sampler);
++    common_sampler_accept(sampler, 10 + 0xE2, true);
++    logits(0, 2);
++    llama_get_logits_ith(ctx, 0)[7] = 50.0f;
++    assert(common_sampler_sample(sampler, ctx, 0) == 7);
++    common_sampler_free(checkpoint);
++    common_sampler_free(sampler);
++
++    params.reasoning_budget_tokens = 1;
++    sampler = common_sampler_init(model, params);
++    common_sampler_accept(sampler, 10 + 0xE2, true);
++    logits(0, 2);
++    llama_get_logits_ith(ctx, 0)[7] = 50.0f;
++    assert(common_sampler_sample(sampler, ctx, 0) == 7);
++    common_sampler_accept(sampler, 7, true);
++    assert(common_sampler_sample(sampler, ctx, 0) == 6);
++    common_sampler_accept(sampler, 6, true);
++    assert(common_sampler_sample(sampler, ctx, 0) == 4);
++    common_sampler_accept(sampler, 4, true);
++    assert(common_sampler_sample(sampler, ctx, 0) == 2);
++    common_sampler_free(sampler);
++
++    params.reasoning_budget_tokens = -1;
++    sampler = common_sampler_init(model, params);
++    logits(0, 2);
++    assert(common_sampler_sample(sampler, ctx, 0) == 4);
++    common_sampler_accept(sampler, 4, true);
++    assert(common_sampler_sample(sampler, ctx, 0) == 2);
++    common_sampler_free(sampler);
++
++    params.qwen_single_root = false;
++    params.reasoning_budget_tokens = 8192;
++    sampler = common_sampler_init(model, params);
++    logits(0, 2);
++    assert(common_sampler_sample(sampler, ctx, 0) == 2);
++    common_sampler_free(sampler);
++    llama_free(ctx);
++    llama_model_free(model);
++    fprintf(stderr, "  Test 'Qwen EOG recovery, final EOS, MTP and rollback' passed\n");
++}
++
+ // Reasoning budget sampler test helper
+ // These tests use nullptr vocab which safely falls back to treating all tokens as complete
+ // (The UTF-8 boundary detection logic is tested separately in test_utf8_boundary_detection)
+@@ -490,6 +632,26 @@ int main(void) {
+             SIZE_MAX, SIZE_MAX); // no forcing expected (natural end)
+     }
+ 
++    {
++        common_qwen_reasoning_state state;
++        state.accept("<|im_start|>assistant\n", false, false, false);
++        state.accept("<think>", true, false, false);
++        const size_t begin = state.offset;
++        state.accept("\nQuote \"</think>\".\n```xml\nReasoning done.", false, false, false);
++        const auto snapshot = state;
++        const size_t end = state.offset;
++        assert(state.accept("</think>", false, true, false));
++        assert(state.span.begin == begin && state.span.end == end && state.span.content == end + 8);
++        state.accept("<think>", true, false, false);
++        assert(state.span.end == end);
++        state = snapshot;
++        assert(state.span.content == std::string::npos);
++        assert(state.accept("<tool_call>", false, true, true));
++        assert(state.span.content == end);
++    }
++
++    test_qwen_eog_recovery();
++
+     test_reasoning_budget_clone_mid_counting();
+     test_reasoning_budget_clone_mid_forcing();
+     test_reasoning_budget_force_manual();
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 2ac98b6..99acf46 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1352,6 +1352,12 @@ json oaicompat_chat_params_parse(
+     llama_params["grammar_triggers"]  = grammar_triggers;
+     llama_params["preserved_tokens"]  = chat_params.preserved_tokens;
+     llama_params["generation_prompt"] = chat_params.generation_prompt;
++    if (inputs.reasoning_format == COMMON_REASONING_FORMAT_QWEN) {
++        if (!chat_params.qwen_single_root) {
++            throw std::invalid_argument("The qwen reasoning format requires the native Qwen thinking template");
++        }
++        llama_params["qwen_single_root"] = true;
++    }
+     for (const auto & stop : chat_params.additional_stops) {
+         llama_params["stop"].push_back(stop);
+     }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index f78cfb3..754ee39 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2045,6 +2045,7 @@ private:
+ 
+     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
+         auto res = std::make_unique<server_task_result_cmpl_partial>();
++        res->reasoning_span = common_sampler_reasoning_span(slot.smpl.get());
+ 
+         res->id    = slot.task->id;
+         res->index = slot.task->index;
+@@ -2088,6 +2089,7 @@ private:
+ 
+     void send_final_response(server_slot & slot) {
+         auto res = std::make_unique<server_task_result_cmpl_final>();
++        res->reasoning_span = common_sampler_reasoning_span(slot.smpl.get());
+ 
+         res->id      = slot.task->id;
+         res->id_slot = slot.id;
+@@ -3782,6 +3784,9 @@ private:
+         });
+ 
+         auto accept_special_token = [&](server_slot & slot, llama_token token) {
++            if (slot.task->params.sampling.qwen_single_root) {
++                return !llama_vocab_is_eog(vocab, token);
++            }
+             return params_base.special ||
+                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+         };
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index 64b9251..710a993 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -303,6 +303,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+             ctx.params.chat_parser_params.reasoning_in_content = ctx.params.stream && (reasoning_format == COMMON_REASONING_FORMAT_DEEPSEEK_LEGACY);
+         }));
+ 
++    add((new field_bool("qwen_single_root", params.sampling.qwen_single_root))
++        ->set_desc("Use server-owned single-root Qwen reasoning boundaries"));
++
+     add((new field_str("generation_prompt"))
+         ->set_desc("Generation prompt appended to the chat template output")
+         ->set_handler([&](field_eval_context & ctx, const json & data) {
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index 0d3beb3..0bfbae4 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -164,6 +164,10 @@ common_chat_msg task_result_state::update_chat_msg(
+         bool is_partial,
+         std::vector<common_chat_msg_diff> & diffs,
+         bool filter_tool_calls) {
++    if (generated_text.empty() && chat_parser_params.reasoning_format == COMMON_REASONING_FORMAT_QWEN &&
++            chat_parser_params.is_continuation && !chat_parser_params.echo) {
++        chat_msg = common_chat_parse("", true, chat_parser_params);
++    }
+     generated_text += text_added;
+     auto msg_prv_copy = chat_msg;
+     //SRV_DBG("Parsing chat message: %s\n", generated_text.c_str());
+@@ -990,6 +994,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
+     if (is_begin) {
+         return; // begin marker only flushes headers, skip parsing
+     }
++    state.chat_parser_params.reasoning_span = reasoning_span;
+     state.update_chat_msg(content, true, oaicompat_msg_diffs);
+ 
+     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 9c99143..8b964ed 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -318,6 +318,7 @@ struct completion_token_output {
+ };
+ 
+ struct server_task_result_cmpl_final : server_task_result {
++    common_reasoning_span reasoning_span;
+     std::string content;
+     llama_tokens tokens;
+ 
+@@ -364,6 +365,7 @@ struct server_task_result_cmpl_final : server_task_result {
+ 
+     virtual void update(task_result_state & state) override {
+         is_updated = true;
++        state.chat_parser_params.reasoning_span = reasoning_span;
+         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+ 
+         oai_resp_id = state.oai_resp_id;
+@@ -393,6 +395,7 @@ struct server_task_result_cmpl_final : server_task_result {
+ };
+ 
+ struct server_task_result_cmpl_partial : server_task_result {
++    common_reasoning_span reasoning_span;
+     std::string  content;
+     llama_tokens tokens;
+ 

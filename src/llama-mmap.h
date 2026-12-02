@@ -34,6 +34,10 @@ struct llama_file {
     void read_aligned_chunk(void * dest, size_t size);
     uint32_t read_u32();
 
+
+
+    size_t drop_page_cache(size_t first, size_t last);
+
     void write_raw(const void * ptr, size_t len) const;
     void write_u32(uint32_t val) const;
 
@@ -57,6 +61,14 @@ struct llama_mmap {
     void * addr() const;
 
     void unmap_fragment(size_t first, size_t last);
+
+
+    void drop_page_cache(size_t first, size_t last);
+
+
+
+
+    size_t release_page_cache(size_t first, size_t last);
 
     static const bool SUPPORTED;
 

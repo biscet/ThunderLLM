@@ -115,6 +115,14 @@ public:
 
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
+
+
+
+
+    virtual void prepare(const llama_ubatch * ubatch) {
+        GGML_UNUSED(ubatch);
+    }
+
     // return true if the resulting input tensors using the provided graph parameters would be
     //   the same as the previous input tensors that we have currently stored in the object
     virtual bool can_reuse(const llm_graph_params & params) {
@@ -166,6 +174,22 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch], the host input or the rows gathered with h_rows
     ggml_tensor * h_rows = nullptr; // I32 [n_batch], rows of the h_nextn device buffer of ctx_state_src, nullptr on the host path
+
+
+
+
+    ggml_tensor * mixed_tokens = nullptr; // I32 [n_tok_rows], ids of the token rows
+    ggml_tensor * mixed_slots  = nullptr; // I64 [n_tok_rows], batch index of the token rows
+    ggml_tensor * mixed_embd   = nullptr; // F32 [n_embd, n_batch], embd rows, token rows are overwritten
+
+
+
+    ggml_tensor * h_cols = nullptr;       // I32 [n_batch]
+    const int32_t * h_cols_src = nullptr;
+
+
+
+    bool tokens_device = false;
 
     const int64_t n_embd       = 0;
     const int64_t n_embd_state = 0;
@@ -414,6 +438,22 @@ public:
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
+    ggml_tensor * get_kq_mask() const { return self_attn_mask.raw; }
+
+    // the rotation matrices of layer il, stored in the KV cache buffers
+    // note: assumes rot^2 == I
+    ggml_tensor * get_k_rot(int32_t il) const;
+    ggml_tensor * get_v_rot(int32_t il) const;
+
+
+    ggml_tensor * self_kq_mask     = nullptr; // F32/F16 [n_kv, n_batch/n_stream, 1, n_stream]
+                                              // or I32 [4, n_batch/n_stream, 1, n_stream] range mask
+    ggml_tensor * self_kq_mask_cnv = nullptr; //         [n_kv, n_batch/n_stream, 1, n_stream]
+
+
+
+    bool     allow_range = false;
+    uint32_t n_kv_graph  = 0;
 
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed
@@ -478,6 +518,12 @@ public:
 
     ggml_tensor * get_k_idxs_mla() const { return self_k_idxs_mla; }
     ggml_tensor * get_k_idxs_lid() const { return self_k_idxs_lid; }
+
+    ggml_tensor * get_kq_mask_mla() const { return self_attn_mask_mla.raw; }
+    ggml_tensor * get_kq_mask_lid() const { return self_attn_mask_lid.raw; }
+
+
+    ggml_tensor * get_k_rot_lid(int32_t il) const;
 
     ggml_tensor * self_k_idxs_mla = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_lid = nullptr; // I64 [n_batch]
@@ -560,6 +606,14 @@ public:
     ggml_tensor * get_k_idxs_swa() const { return self_k_idxs_swa; }
     ggml_tensor * get_v_idxs_swa() const { return self_v_idxs_swa; }
 
+    ggml_tensor * get_kq_mask()     const { return self_attn_mask.raw; }
+    ggml_tensor * get_kq_mask_swa() const { return self_attn_mask_swa.raw; }
+
+    // the rotation matrices of the base or SWA cache that layer il belongs to
+    // note: assumes rot^2 == I
+    ggml_tensor * get_k_rot(int32_t il) const;
+    ggml_tensor * get_v_rot(int32_t il) const;
+
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
@@ -599,6 +653,13 @@ public:
     ggml_tensor * get_k_idxs()     const { return self_k_idxs; }
     ggml_tensor * get_k_idxs_swa() const { return self_k_idxs_swa; }
 
+    ggml_tensor * get_kq_mask()     const { return self_attn_mask.raw; }
+    ggml_tensor * get_kq_mask_swa() const { return self_attn_mask_swa.raw; }
+
+    // the rotation matrices of the base or SWA cache that layer il belongs to
+    // note: assumes rot^2 == I
+    ggml_tensor * get_k_rot(int32_t il) const;
+
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
 
@@ -628,6 +689,9 @@ public:
     void set_input(const llama_ubatch * ubatch);
 
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
+
+
+    ggml_tensor * get_k_rot(int32_t il) const;
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
 
@@ -677,6 +741,11 @@ public:
     const comp_input & get_csa() const { return inp_csa; }
     const comp_input & get_hca() const { return inp_hca; }
     const comp_input & get_lid() const { return inp_lid; }
+
+
+    ggml_tensor * get_csa_k_rot(int32_t il) const;
+    ggml_tensor * get_hca_k_rot(int32_t il) const;
+    ggml_tensor * get_lid_k_rot(int32_t il) const;
 
     std::unique_ptr<llm_graph_input_dsv4_raw> inp_raw;
 
@@ -901,6 +970,35 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+
+    ggml_tensor * t_layer_inp_sink = nullptr;
+    ggml_tensor * t_embd_src       = nullptr;
+    std::vector<uint32_t> layer_inp_sink_layers;
+    size_t token_offset = 0;
+
+
+    ggml_tensor * t_h_sink      = nullptr;
+    ggml_tensor * t_embd_h_src  = nullptr;
+    const int32_t * h_src_cols  = nullptr;
+    size_t h_token_offset = 0;
+    bool h_sink_is_target = false;
+    bool h_sink_write = true;
+
+
+
+    bool fa_assist = false;
+
+
+
+
+    bool mtp_kv_only = false;
+
+
+
+
+    ggml_tensor * t_draft_ring    = nullptr;
+    bool          draft_ring_ptop = false;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -967,6 +1065,8 @@ struct llm_graph_params {
 
         return
             cparams.embeddings              == other.cparams.embeddings              &&
+            cparams.qwen4exp_eagle3_features == other.cparams.qwen4exp_eagle3_features &&
+            cparams.embeddings_layer_inp     == other.cparams.embeddings_layer_inp     &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
@@ -978,7 +1078,20 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            t_layer_inp_sink      == other.t_layer_inp_sink      &&
+            t_embd_src            == other.t_embd_src            &&
+            token_offset          == other.token_offset          &&
+            t_h_sink              == other.t_h_sink              &&
+            t_embd_h_src          == other.t_embd_h_src          &&
+            h_token_offset        == other.h_token_offset        &&
+            h_sink_is_target      == other.h_sink_is_target      &&
+            h_sink_write          == other.h_sink_write          &&
+            fa_assist             == other.fa_assist             &&
+            mtp_kv_only           == other.mtp_kv_only           &&
+            t_draft_ring          == other.t_draft_ring          &&
+            draft_ring_ptop       == other.draft_ring_ptop       &&
+            layer_inp_sink_layers == other.layer_inp_sink_layers;
     }
 };
 
@@ -1012,6 +1125,7 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+    void prepare_inputs(const llama_ubatch * ubatch);
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it
@@ -1040,6 +1154,16 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+
+
+    ggml_tensor * t_logits_topk     = nullptr;
+    ggml_tensor * t_logits_topk_ids = nullptr;
+
+
+
+    ggml_tensor * t_draft_top1 = nullptr;
+    ggml_tensor * t_draft_ptop = nullptr;
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1160,6 +1284,22 @@ struct llm_graph_context {
 
     llm_graph_result * res;
 
+
+    ggml_tensor * const t_layer_inp_sink;
+    ggml_tensor * const t_embd_src;
+    const std::vector<uint32_t> layer_inp_sink_layers;
+    const size_t token_offset;
+    ggml_tensor * const t_h_sink;
+    ggml_tensor * const t_embd_h_src;
+    const int32_t * const h_src_cols;
+    const size_t h_token_offset;
+    const bool h_sink_is_target;
+    const bool h_sink_write;
+    const bool fa_assist;
+    const bool mtp_kv_only;
+    ggml_tensor * const t_draft_ring;
+    const bool draft_ring_ptop;
+
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
@@ -1206,6 +1346,13 @@ struct llm_graph_context {
               ggml_tensor * ids,
               ggml_tensor * slots  = nullptr,
                      bool   cached = true) const;
+
+    ggml_tensor * build_lora_mm_id_v100(
+              ggml_tensor * w,   // ggml_tensor * as
+              ggml_tensor * cur, // ggml_tensor * b
+              ggml_tensor * ids,
+              ggml_tensor * w_s   = nullptr,
+              ggml_tensor * slots = nullptr) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
@@ -1280,6 +1427,28 @@ struct llm_graph_context {
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
 
+    ggml_tensor * build_moe_ffn_v100(
+             ggml_tensor * cur,
+             ggml_tensor * gate_inp,
+             ggml_tensor * up_exps,
+             ggml_tensor * gate_exps,
+             ggml_tensor * down_exps,
+             ggml_tensor * exp_probs_b,
+                 int64_t   n_expert,
+                 int64_t   n_expert_used,
+         llm_ffn_op_type   type_op,
+                    bool   norm_w,
+                   float   w_scale,
+            llama_expert_gating_func_type gating_op,
+                     int   il,
+             ggml_tensor * probs_in = nullptr,
+             ggml_tensor * gate_up_exps = nullptr,
+             ggml_tensor * up_exps_s = nullptr,
+             ggml_tensor * gate_exps_s = nullptr,
+             ggml_tensor * down_exps_s = nullptr,
+             ggml_tensor * selected_experts_in = nullptr,
+             bool gate_up_swiglu = false) const;
+
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
              ggml_tensor * gate_inp,
@@ -1304,6 +1473,42 @@ struct llm_graph_context {
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
+
+    ggml_tensor * build_moe_ffn_v100(
+             ggml_tensor * cur,
+             ggml_tensor * gate_inp,
+             ggml_tensor * gate_inp_b,
+             ggml_tensor * up_exps,
+             ggml_tensor * up_exps_b,
+             ggml_tensor * gate_exps,
+             ggml_tensor * gate_exps_b,
+             ggml_tensor * down_exps,
+             ggml_tensor * down_exps_b,
+             ggml_tensor * exp_probs_b,
+                 int64_t   n_expert,
+                 int64_t   n_expert_used,
+         llm_ffn_op_type   type_op,
+                    bool   norm_w,
+                   float   w_scale,
+            llama_expert_gating_func_type gating_op,
+                     int   il,
+             ggml_tensor * probs_in = nullptr,
+             ggml_tensor * gate_up_exps = nullptr,
+             ggml_tensor * gate_up_exps_b = nullptr,
+             ggml_tensor * up_exps_s = nullptr,
+             ggml_tensor * gate_exps_s = nullptr,
+             ggml_tensor * down_exps_s = nullptr,
+             ggml_tensor * selected_experts_in = nullptr,
+             bool gate_up_swiglu = false) const;
+
+    // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
+    ggml_tensor * build_moe_cache_slots(
+             ggml_tensor * selected_experts,
+             ggml_tensor * up_exps,
+             ggml_tensor * gate_exps,
+             ggml_tensor * down_exps,
+             ggml_tensor * gate_up_exps,
+                     int   il) const;
 
     //
     // inputs
@@ -1367,7 +1572,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
-    llm_graph_input_attn_kv * build_attn_inp_kv() const;
+
+    llm_graph_input_attn_kv * build_attn_inp_kv(bool range_mask = false) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
@@ -1537,7 +1743,9 @@ struct llm_graph_context {
     // hybrid
     //
 
-    llm_graph_input_mem_hybrid * build_inp_mem_hybrid() const;
+
+
+    llm_graph_input_mem_hybrid * build_inp_mem_hybrid(bool range_mask = false) const;
     llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k() const;
 
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;
@@ -1589,6 +1797,7 @@ struct llm_graph_context {
 
     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;
+    void build_logits_topk() const;
 
     //
     // dense (out)
@@ -1598,6 +1807,20 @@ struct llm_graph_context {
             ggml_tensor * dense_2,
             ggml_tensor * dense_2_b,
             ggml_tensor * dense_3) const;
+
+
+
+
+
+
+    void build_layer_inp_sink() const;
+
+
+
+
+
+
+    void build_h_nextn_sink() const;
 };
 
 // TODO: better name

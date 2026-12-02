@@ -189,6 +189,48 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
     ((float *)(tensor->op_params))[i] = value;
 }
 
+
+
+
+static inline int ggml_expert_layer_of_name(const char * name) {
+    const char * p = name != NULL ? strstr(name, "blk.") : NULL;
+    if (p == NULL) {
+        return -1;
+    }
+    p += 4;
+    if (*p < '0' || *p > '9') {
+        return -1;
+    }
+    int layer = 0;
+    while (*p >= '0' && *p <= '9') {
+        layer = layer * 10 + (*p - '0');
+        p++;
+    }
+    return layer;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+GGML_API const int16_t * ggml_expert_store_node_lut(const struct ggml_tensor * node);
+
+
+
+
+GGML_API int32_t ggml_expert_assignment_of_weight(const struct ggml_tensor * weight);
+
 struct ggml_map_custom1_op_params {
     ggml_custom1_op_t  fun;
     int                n_tasks;
@@ -363,6 +405,11 @@ struct ggml_cgraph {
     // an optional identifier that can be utilized to recognize same graphs if two non-zero values match
     // a value of 0 means it is not set and should be ignored
     uint64_t uid;
+
+
+
+
+    uint64_t uid_prev;
 };
 
 // returns a slice of cgraph with nodes [i0, i1)

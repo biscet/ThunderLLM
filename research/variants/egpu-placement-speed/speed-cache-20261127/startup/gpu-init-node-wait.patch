@@ -1,0 +1,31 @@
+--- a/qwen-gpu-init.py
++++ b/qwen-gpu-init.py
+@@ -201,6 +201,18 @@
+             except (FileNotFoundError, ProcessLookupError):
+                 continue
+ 
++def wait_nvidia_nodes(paths, timeout=5.0):
++    """The driver is loaded, but udev can still be creating the control nodes."""
++    deadline = time.monotonic() + timeout
++    while True:
++        missing = [path for path in paths if not path.is_char_device()]
++        if not missing:
++            return
++        remaining = deadline - time.monotonic()
++        require(remaining > 0, f'NVIDIA loaded but device nodes are missing: {missing}')
++        time.sleep(min(0.05, remaining))
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('--apply', action='store_true', help='Allow one resize and driver initialization')
+@@ -310,8 +322,7 @@
+         command(['udevadm', 'settle', '--timeout=20'], timeout=25)
+         if not Path('/dev/nvidia-uvm').is_char_device():
+             command(['nvidia-modprobe', '-u', '-c', '0'])
+-        require(Path('/dev/nvidiactl').is_char_device(), 'NVIDIA loaded but /dev/nvidiactl missing; inspect Ubuntu udev device creation')
+-        require(Path('/dev/nvidia-uvm').is_char_device(), 'NVIDIA UVM loaded but /dev/nvidia-uvm missing')
++        wait_nvidia_nodes((Path('/dev/nvidiactl'), Path('/dev/nvidia-uvm')))
+         gpu_csv = command(['nvidia-smi', '--query-gpu=uuid,pci.bus_id,name,memory.total,driver_version',
+                            '--format=csv,noheader,nounits'])
+         rows = [list(map(str.strip, x)) for x in csv.reader(io.StringIO(gpu_csv)) if x]

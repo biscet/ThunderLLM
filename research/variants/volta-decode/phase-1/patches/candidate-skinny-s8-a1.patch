@@ -1,0 +1,127 @@
+diff --git a/ggml/src/ggml-cuda/q4k-skinny.cu b/ggml/src/ggml-cuda/q4k-skinny.cu
+index 5477238..aa1bc49 100644
+--- a/ggml/src/ggml-cuda/q4k-skinny.cu
++++ b/ggml/src/ggml-cuda/q4k-skinny.cu
+@@ -1271,6 +1271,36 @@ static void q4k_skinny_launch(const uint8_t * codes, const half * input, float *
+ template <ggml_type T>
+ static void q4k_skinny_mul_mat_launch_t(const uint8_t * codes, const half * input, float * output,
+                                         int n, int k, int m, cudaStream_t stream) {
++    // ThunderLLM Phase 1: measured tuning of the existing repacked decode kernel.
++// The existing quantization codecs and repacking bytes are unchanged.
++    if constexpr (T == GGML_TYPE_Q6_K) {
++        if (m == 1 && k == 17408) {
++            q4k_skinny_launch<T, 8, 2, true, 1>(codes, input, output, n, k, m, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
++    if constexpr (T == GGML_TYPE_Q6_K) {
++        if (m == 1 && k == 6144) {
++            q4k_skinny_launch<T, 8, 1, true, 1>(codes, input, output, n, k, m, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
++    if constexpr (T == GGML_TYPE_Q5_K) {
++        if (m == 1 && k == 5120) {
++            q4k_skinny_launch<T, 16, 1, true, 1>(codes, input, output, n, k, m, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
++    if constexpr (T == GGML_TYPE_Q5_K) {
++        if (m == 1 && k == 17408) {
++            q4k_skinny_launch<T, 8, 2, true, 1>(codes, input, output, n, k, m, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
+     const q4k_skinny_config config = q4k_skinny_config_for(k);
+     if (config.n_acc == 2) {
+         if (m == 1) { Q4K_SKINNY_LAUNCH(2, true, 1); } else if (m <= 8) { Q4K_SKINNY_LAUNCH(2, false, 1); }
+@@ -1308,6 +1338,36 @@ static void q4k_skinny_multi_launch(const q4k_skinny_multi_params & p, cudaStrea
+ // the launch table is instantiated per codec type
+ template <ggml_type T>
+ static void q4k_skinny_multi_mul_mat_launch_t(const q4k_skinny_multi_params & p, cudaStream_t stream) {
++    // ThunderLLM Phase 1: measured tuning of the existing repacked decode kernel.
++// The existing quantization codecs and repacking bytes are unchanged.
++    if constexpr (T == GGML_TYPE_Q6_K) {
++        if (p.m == 1 && p.k == 17408) {
++            q4k_skinny_multi_launch<T, 8, 2, true, 1>(p, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
++    if constexpr (T == GGML_TYPE_Q6_K) {
++        if (p.m == 1 && p.k == 6144) {
++            q4k_skinny_multi_launch<T, 8, 1, true, 1>(p, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
++    if constexpr (T == GGML_TYPE_Q5_K) {
++        if (p.m == 1 && p.k == 5120) {
++            q4k_skinny_multi_launch<T, 16, 1, true, 1>(p, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
++    if constexpr (T == GGML_TYPE_Q5_K) {
++        if (p.m == 1 && p.k == 17408) {
++            q4k_skinny_multi_launch<T, 8, 2, true, 1>(p, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
+     const q4k_skinny_config config = q4k_skinny_config_for(p.k);
+     if (config.n_acc == 2) {
+         if (p.m == 1) { Q4K_SKINNY_MULTI_LAUNCH(2, true, 1); } else if (p.m <= 8) { Q4K_SKINNY_MULTI_LAUNCH(2, false, 1); }
+@@ -1358,6 +1418,36 @@ template <ggml_type T>
+ static void q4k_skinny_gated_mul_mat_launch_t(const uint8_t * gate_codes, const uint8_t * up_codes,
+                                               const half * input, float * output, int n, int k, int m,
+                                               cudaStream_t stream) {
++    // ThunderLLM Phase 1: measured tuning of the existing repacked decode kernel.
++// The existing quantization codecs and repacking bytes are unchanged.
++    if constexpr (T == GGML_TYPE_Q6_K) {
++        if (m == 1 && k == 17408) {
++            q4k_skinny_gated_launch<T, 8, 2, true, 1>(gate_codes, up_codes, input, output, n, k, m, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
++    if constexpr (T == GGML_TYPE_Q6_K) {
++        if (m == 1 && k == 6144) {
++            q4k_skinny_gated_launch<T, 8, 1, true, 1>(gate_codes, up_codes, input, output, n, k, m, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
++    if constexpr (T == GGML_TYPE_Q5_K) {
++        if (m == 1 && k == 5120) {
++            q4k_skinny_gated_launch<T, 16, 1, true, 1>(gate_codes, up_codes, input, output, n, k, m, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
++    if constexpr (T == GGML_TYPE_Q5_K) {
++        if (m == 1 && k == 17408) {
++            q4k_skinny_gated_launch<T, 8, 2, true, 1>(gate_codes, up_codes, input, output, n, k, m, stream);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
+     const q4k_skinny_config config = q4k_skinny_config_for(k);
+     if (config.n_acc == 2) {
+         if (m == 1) { Q4K_SKINNY_GATED_LAUNCH(2, true, 1); } else if (m <= 8) { Q4K_SKINNY_GATED_LAUNCH(2, false, 1); }
+diff --git a/volta-phase1/candidate-skinny-s8-a1.json b/volta-phase1/candidate-skinny-s8-a1.json
+new file mode 100644
+index 0000000..0c2d417
+--- /dev/null
++++ b/volta-phase1/candidate-skinny-s8-a1.json
+@@ -0,0 +1,6 @@
++[
++  {"type":"GGML_TYPE_Q6_K","k":17408,"split_k":8,"n_acc":2},
++  {"type":"GGML_TYPE_Q6_K","k":6144,"split_k":8,"n_acc":1},
++  {"type":"GGML_TYPE_Q5_K","k":5120,"split_k":16,"n_acc":1},
++  {"type":"GGML_TYPE_Q5_K","k":17408,"split_k":8,"n_acc":2}
++]

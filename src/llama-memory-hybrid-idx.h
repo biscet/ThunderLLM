@@ -5,14 +5,19 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 //
 // llama_memory_hybrid_idx
 //
 
-// llama_memory_hybrid plus a third cache with one indexer key per token, for block-sparse attention (qwen4exp QSA)
-// the indexer is a side buffer over the attention cells: same size, padding, streams and slots, so cell j is one token in both
+
+
+
+
+
+
 
 class llama_memory_hybrid_idx : public llama_memory_hybrid {
 public:
@@ -34,6 +39,7 @@ public:
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
                      bool   rs_replay,
+                 uint32_t   n_ubatch,
                      bool   offload,
                      bool   unified,
                             /* layer filters */
@@ -42,7 +48,7 @@ public:
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx);
 
-    // Defined out of line because kpool_layout is incomplete here.
+    // Defined out of line because kpool_layout and kpool_store are incomplete here.
     ~llama_memory_hybrid_idx();
 
     //
@@ -60,6 +66,9 @@ public:
 
     void clear(bool data) override;
 
+
+    void set_kq_range_allowed(bool allowed) override;
+
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
@@ -67,6 +76,8 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    void collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const override;
 
     // state write/load
 
@@ -77,7 +88,17 @@ public:
     // llama_memory_hybrid_idx specific API
     //
 
-    llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+    llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer, or keeps it compact
+
+
+    bool has_idx() const;
+
+
+    struct kpool_store;
+    const kpool_store * get_kstore() const { return kstore.get(); }
+
+
+    const llama_kv_cache * get_idx_cells() const;
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -93,6 +114,34 @@ public:
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
+
+
+
+
+
+    uint32_t kpool_n_pool(uint32_t n_pool_real, bool full = false) const;
+
+
+    uint32_t kpool_n_pool_layout() const;
+
+
+
+    std::string kpool_n_pool_check() const;
+
+
+
+    std::string kpool_layout_diff() const;
+
+
+
+
+
+    std::string kpool_pad_check() const;
+
+
+
+
+    std::string kpool_store_check() const;
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -120,8 +169,45 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
+    // unique_ptr because kpool_store is incomplete here
+    std::unique_ptr<kpool_store> kstore;
+
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    // whether the current layout has cells shared between sequences (kpool_layout is incomplete here, so out of line)
+    bool kpool_layout_shared() const;
+
+
+
+
+    void kpool_layout_build(kpool_layout & lay, const stale_pos_t & stale, std::vector<std::pair<int32_t, int64_t>> * dropped) const;
+
+
+
+
+
+
+    bool kstore_sync(const stale_pos_t & stale, std::vector<std::pair<llama_seq_id, uint32_t>> & fresh);
+
+    void kstore_sync_edit(const stale_pos_t & stale, const char * what);
+
+
+    bool kstore_seq_rm_ok(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+
+
+    bool kstore_apply(const llama_kv_cache::slot_info & sinfo, std::vector<std::pair<llama_seq_id, uint32_t>> & fresh);
+    void kstore_clear(bool data);
+
+    bool kstore_has_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+
+    void kstore_drop_seq(llama_seq_id s);
+
+    void kstore_forget(llama_seq_id seq_id);
+
+    void kstore_copy_stream(llama_seq_id src, llama_seq_id dst);
+    void kstore_state_write(llama_io_write_i & io, llama_seq_id seq_id, bool partial) const;
+    void kstore_state_read (llama_io_read_i  & io, llama_seq_id seq_id, bool partial);
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -130,24 +216,37 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+
+    friend class llama_memory_hybrid_idx_context;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
 public:
     class kpool_access {
     public:
+
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
 
+        ggml_tensor * pooled_table() const { return pooled_rows; }
+
+        ggml_tensor * store_raw(ggml_tensor * values, ggml_tensor * idxs) const;
+
     private:
         friend class llama_memory_hybrid_idx_context;
 
+
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+
+        kpool_access(ggml_context * ctx, ggml_tensor * ring, ggml_tensor * pooled, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
+        ggml_tensor  * pooled_rows;
+        bool           compact = false;
     };
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
@@ -184,21 +283,28 @@ public:
     // llama_memory_hybrid_idx_context specific API
     //
 
-    // nullptr with no indexer
+
     const llama_kv_cache_context * get_idx() const;
+
+
+    bool has_idx() const;
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
-    uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
+    uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused, see kpool_n_pool.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // pool_rng (I32 [2, n_tokens]): the pools [lo, hi) each token sees, for ggml_qsa_select; with it pool_mask may be
+    // null and the padded member and tail cells are -1 instead of the n_kv sentinel
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
-                         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         ggml_tensor * sel_mask, bool gather, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, ggml_tensor * pool_rng = nullptr) const;
+
+    void set_input_kring(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

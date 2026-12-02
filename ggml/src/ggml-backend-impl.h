@@ -114,6 +114,8 @@ extern "C" {
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 
+
+
     //
     // Backend (stream)
     //
@@ -127,6 +129,12 @@ extern "C" {
         void (*add_alloc_dep)(void * user_data, struct ggml_tensor * tensor, struct ggml_tensor * until);
         void * user_data;
     };
+
+
+
+
+
+    typedef void (*ggml_backend_graph_optimize_fusion_deps_t)(struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
 
     struct ggml_backend_i {
         const char * (*get_name)(ggml_backend_t backend);

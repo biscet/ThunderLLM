@@ -154,7 +154,11 @@ bool llama_batch_allocr::init(
             }
         }
     } else if (has_embd) {
-        embd_vec = batch_inp.embd;
+        embd_on_device = batch_inp.embd_on_device;
+
+        if (!embd_on_device) {
+            embd_vec = batch_inp.embd;
+        }
     }
 
     if (has_state) {
@@ -271,7 +275,7 @@ bool llama_batch_allocr::init(
 
     batch.n_tokens = n_tok;
     batch.token    = has_token ? token_vec.data() : nullptr;
-    batch.embd     = has_embd  ? embd_vec.data()  : nullptr;
+    batch.embd     = has_embd  ? (embd_on_device ? &embd_on_device_tag : embd_vec.data()) : nullptr;
     batch.pos      = pos.data();
     batch.n_seq_id = n_seq_id.data();
     batch.seq_id   = seq_id.data();
@@ -539,18 +543,19 @@ bool llama_batch_allocr::init(
     return true;
 }
 
-llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs) {
+llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs, uint32_t n_embd) {
     const uint32_t n_tokens = n_seq_tokens*n_seqs;
 
     clear();
     split_reset();
 
-    const int64_t n_pos_all = (int64_t) n_tokens*n_pos_per_embd;
+    const int64_t n_pos_all  = (int64_t) n_tokens*n_pos_per_embd;
+    const int64_t n_embd_all = (int64_t) n_tokens*n_embd;
 
     auto udata = std::make_shared<llama_ubatch::data_t>();
 
-    udata->token     .resize(n_tokens);
-    udata->embd      .clear();
+    udata->token     .resize(n_embd == 0 ? n_tokens : 0);
+    udata->embd      .resize(n_embd_all);
     udata->embd_state.clear();
     udata->pos       .resize(n_pos_all);
     udata->n_seq_id  .resize(n_tokens);
@@ -572,8 +577,8 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.n_seqs_unq   =*/ n_seqs,
         /*.n_pos        =*/ n_pos_per_embd,
 
-        /*.token        =*/ udata->token.data(),
-        /*.embd         =*/ nullptr,
+        /*.token        =*/ n_embd == 0 ? udata->token.data() : nullptr,
+        /*.embd         =*/ n_embd != 0 ? udata->embd.data()  : nullptr,
         /*.embd_state   =*/ nullptr,
         /*.embd_row     =*/ nullptr,
         /*.pos          =*/ udata->pos.data(),
@@ -883,6 +888,7 @@ void llama_batch_allocr::clear() {
     token_vec   .clear();
     embd_vec    .clear();
     is_embd_vec .clear();
+    embd_on_device = false;
     state_vec   .clear();
     embd_row_vec.clear();
     state_row_vec.clear();
@@ -933,9 +939,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool has_row   = !embd_row_vec.empty();
     const bool has_srow  = !state_row_vec.empty();
 
-    const int64_t n_embd_all  = use_embd  ? (int64_t) n_tokens*n_embd       : 0;
+    const int64_t n_embd_all  = use_embd && !embd_on_device ? (int64_t) n_tokens*n_embd       : 0;
     const int64_t n_state_all = has_state ? (int64_t) n_tokens*n_embd_state : 0;
-    const int64_t n_pos_all   =             (int64_t) n_tokens*n_pos_per_embd;
+    const int64_t n_pos_all   =              (int64_t) n_tokens*n_pos_per_embd;
 
     udata->token     .resize(n_tokens);
     udata->embd      .resize(n_embd_all);
@@ -962,7 +968,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->token[i] = batch.token[idxs[i]];
         }
 
-        if (use_embd) {
+        if (use_embd && !embd_on_device) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
 
@@ -1030,7 +1036,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.n_pos        =*/ n_pos_per_embd,
 
         /*.token        =*/ use_token ? udata->token.data() : nullptr,
-        /*.embd         =*/ use_embd  ? udata->embd.data()  : nullptr,
+        /*.embd         =*/ use_embd  ? (embd_on_device ? &embd_on_device_tag : udata->embd.data()) : nullptr,
         /*.embd_state   =*/ has_state ? udata->embd_state.data() : nullptr,
         /*.embd_row     =*/ has_row   ? udata->embd_row.data()   : nullptr,
         /*.pos          =*/ udata->pos.data(),
@@ -1211,8 +1217,14 @@ size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch a
     return hparams.n_embd_inp();
 }
 
-size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const llama_hparams & hparams) {
+size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, bool h_nextn_sink_ok, const llama_hparams & hparams) {
     if (ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+
+
+
+        if (h_nextn_sink_ok) {
+            return 0;
+        }
         return hparams.n_embd_out();
     }
     // TODO: this probably should become a function of `llm_arch`
@@ -1230,7 +1242,7 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         n_tokens_max(llama_n_batch(ctx)),
         n_embd_inp(llama_batch_ext_select_n_embd_inp(ctx->get_cparams().ctx_type, llama_get_model(ctx)->arch, llama_get_model(ctx)->hparams)),
         n_embd_inp_enc(llama_get_model(ctx)->hparams.n_embd_inp_enc()),
-        n_embd_state(llama_batch_ext_select_n_embd_state(ctx->get_cparams().ctx_type, llama_get_model(ctx)->hparams)),
+        n_embd_state(llama_batch_ext_select_n_embd_state(ctx->get_cparams().ctx_type, llama_get_model(ctx)->h_nextn_sink_ok, llama_get_model(ctx)->hparams)),
         n_seq_max(llama_n_seq_max(ctx)),
         mem(llama_get_memory(ctx)),
         n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)))),
@@ -1262,6 +1274,7 @@ void llama_batch_ext::clear() {
     embd  .clear();
     state .clear();
     n_embd = 0;
+    embd_on_device = false;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1543,7 +1556,7 @@ bool llama_batch_ext_set_decision_group(llama_batch_ext * batch, int32_t idx, in
 
 // llama_batch_compat
 
-void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_inp, size_t n_embd_row) {
+void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_inp, size_t n_embd_row, bool embd_on_device) {
     llama_batch_ext * batch_ext = &dst;
 
     if (n_embd_row == 0) {
@@ -1553,6 +1566,10 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
     // a batch can carry both, for example the MTP hook batches
     const bool has_token = batch_inp.token != nullptr;
     const bool has_embd  = batch_inp.embd  != nullptr;
+
+    if (has_embd && !embd_on_device) {
+        batch_ext->embd.reserve((size_t) batch_inp.n_tokens * n_embd_row);
+    }
 
     static const llama_seq_id default_seq_id    = 0;
     static const int32_t      default_n_seq_id  = 1;
@@ -1603,10 +1620,14 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
             batch_ext->state.insert(batch_ext->state.end(), src, src + batch_ext->n_embd_state);
         } else if (has_embd) {
             t.has_embd = true;
-            t.embd_off = batch_ext->embd.size();
-            const float * src = batch_inp.embd + (size_t) i * n_embd_row;
-            batch_ext->embd.insert(batch_ext->embd.end(), src, src + n_embd_row);
-            batch_ext->n_embd = n_embd_row;
+
+            if (embd_on_device) {
+                t.embd_off = 0;
+            } else {
+                t.embd_off = batch_ext->embd.size();
+                const float * src = batch_inp.embd + (size_t) i * n_embd_row;
+                batch_ext->embd.insert(batch_ext->embd.end(), src, src + n_embd_row);
+            }
         }
 
         // output flag
@@ -1617,11 +1638,16 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
 
         batch_ext->tokens.push_back(t);
     }
+
+    if (has_embd) {
+        batch_ext->n_embd = n_embd_row;
+        batch_ext->embd_on_device = embd_on_device;
+    }
 }
 
-llama_batch_compat::llama_batch_compat(llama_context * ctx, const llama_batch & batch_inp, size_t n_embd_row) {
+llama_batch_compat::llama_batch_compat(llama_context * ctx, const llama_batch & batch_inp, size_t n_embd_row, bool embd_on_device) {
     batch_ext = new llama_batch_ext(ctx);
-    init(*batch_ext, batch_inp, n_embd_row);
+    init(*batch_ext, batch_inp, n_embd_row, embd_on_device);
 }
 
 llama_batch_compat::~llama_batch_compat() {

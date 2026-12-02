@@ -1,0 +1,118 @@
+--- a/ggml/src/ggml-cuda/fattn-sm70-d256.cu
++++ b/ggml/src/ggml-cuda/fattn-sm70-d256.cu
+@@ -17,6 +17,8 @@
+ #include "fattn-sm70-d256-kernel.cuh"
+ 
+ #include <climits>
++#include <cstdlib>
++#include <cstring>
+ 
+ // NOTE: no anonymous namespace in this file. The CuTe vendor headers
+ // (cute/atom/mma_traits_sm70.hpp) open their own anonymous namespaces; a second
+@@ -381,6 +383,7 @@
+     size_t rows;
+     int q_pad;
+     int n_q_blocks;
++    int dense_splits;
+     bool windowed;
+     bool partial;
+     bool need_f16_k;
+@@ -423,6 +426,15 @@
+     sm70_d256_scratch s = {};
+     s.windowed = windowed;
+     s.partial = partial;
++    static const bool split5 = []() {
++        const char * value = std::getenv("QWEN38_LONG_PREFILL_SPLIT5");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    // 48 or 96 query tiles x five splits form three or six waves of 80 CTAs.
++    // Keep the original two splits for other layouts and for the windowed path.
++    s.dense_splits = split5 && split_dense && kv_len > 32768 && Q->ne[3] == 1 &&
++        Q->ne[2] == 24 && K->ne[2] == 4 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
++        (Q->ne[1] == 128 || Q->ne[1] == 256) ? 5 : SM70_D256_KV_SPLITS;
+     s.need_f16_k = need_f16_k;
+     s.need_f16_v = need_f16_v;
+     s.v_is_k_view = v_is_k_view;
+@@ -464,9 +476,9 @@
+     s.kv_limit_offset = GGML_PAD(s.bounds_offset + (size_t) Q->ne[3] * s.n_q_blocks * sizeof(int2), 128);
+     if (partial) {
+         s.p_out_offset   = GGML_PAD(s.kv_limit_offset + sizeof(int), 128);
+-        s.p_max_offset   = GGML_PAD(s.p_out_offset + SM70_D256_KV_SPLITS * s.n_q * sizeof(float), 128);
+-        s.p_sum_offset   = GGML_PAD(s.p_max_offset + SM70_D256_KV_SPLITS * s.rows * sizeof(float), 128);
+-        s.acc_max_offset = GGML_PAD(s.p_sum_offset + SM70_D256_KV_SPLITS * s.rows * sizeof(float), 128);
++        s.p_max_offset   = GGML_PAD(s.p_out_offset + s.dense_splits * s.n_q * sizeof(float), 128);
++        s.p_sum_offset   = GGML_PAD(s.p_max_offset + s.dense_splits * s.rows * sizeof(float), 128);
++        s.acc_max_offset = GGML_PAD(s.p_sum_offset + s.dense_splits * s.rows * sizeof(float), 128);
+         s.acc_sum_offset = GGML_PAD(s.acc_max_offset + s.rows * sizeof(float), 128);
+         s.total = ggml_nbytes(dst) + GGML_PAD(s.acc_sum_offset + s.rows * sizeof(float), 128);
+     } else {
+@@ -719,7 +731,7 @@
+ 
+ 
+ 
+-template <bool Partial>
++template <bool Partial, int split_count = SM70_D256_KV_SPLITS>
+ static void sm70_d256_launch_dense(
+         const void * q, const void * k, const void * v, void * out,
+         const void * mask, const int2 * mask_bounds,
+@@ -740,7 +752,7 @@
+     GGML_ASSERT(kv_len - kv_offset >= 1 && kv_len - kv_offset <= q_pad);
+     if constexpr (Partial) {
+         GGML_ASSERT(win_block_lo % Traits::kBlockN == 0);
+-        GGML_ASSERT(kv_splits >= 1 && kv_splits <= SM70_D256_KV_SPLITS);
++        GGML_ASSERT(kv_splits == 1 || kv_splits == split_count);
+         GGML_ASSERT(partial_out != nullptr && partial_max != nullptr && partial_sum != nullptr);
+     } else {
+         GGML_ASSERT(kv_splits == 1);
+@@ -752,7 +764,7 @@
+ 
+ 
+     if (kv_splits > 1) {
+-        auto kernel_split = FLASH_NAMESPACE::sm70_d256_splitd_dense_kernel<Traits, El, float, false, Partial, SM70_D256_KV_SPLITS>;
++        auto kernel_split = FLASH_NAMESPACE::sm70_d256_splitd_dense_kernel<Traits, El, float, false, Partial, split_count>;
+         CUDA_SET_SHARED_MEMORY_LIMIT((const void *) kernel_split, Traits::kSmemBytes);
+         kernel_split<<<grid, block, Traits::kSmemBytes, stream>>>(
+             (const El *) q, (const El *) k, (const El *) v, (float *) out,
+@@ -1485,7 +1497,15 @@
+             float * const acc_max = (float *) (base + scratch.acc_max_offset);
+             float * const acc_sum = (float *) (base + scratch.acc_sum_offset);
+ 
+-            sm70_d256_launch_dense<true>(
++            if (scratch.dense_splits == 5) {
++                static const bool announced = []() {
++                    GGML_LOG_INFO("SM70 D256 long prefill enabled: five KV splits\n");
++                    return true;
++                }();
++                GGML_UNUSED(announced);
++            }
++            auto launch = scratch.dense_splits == 5 ? sm70_d256_launch_dense<true, 5> : sm70_d256_launch_dense<true>;
++            launch(
+                 Qs, K_h2, V_h2, Os, mask->data, mask_bounds,
+                 (int64_t) heads_q * q_pad * SM70_D256_D,
+                 SM70_D256_D,
+@@ -1498,7 +1518,7 @@
+                 q_pad, kv_len, heads_q, hkv, batch, kv_offset,
+                 scale, 1.0f / scale,
+                 0, INT_MAX,
+-                SM70_D256_KV_SPLITS,
++                scratch.dense_splits,
+                 p_out, p_max, p_sum,
+                 nullptr, nullptr,
+                 stream);
+@@ -1510,10 +1530,12 @@
+             FLASH_NAMESPACE::sm70_d256_window_merge_kernel<<<n_merge, 256, 0, stream>>>(
+                 Os, acc_max, acc_sum, p_out, p_max, p_sum,
+                 (int64_t) scratch.rows, true, scale * float(M_LOG2E));
+-            FLASH_NAMESPACE::sm70_d256_window_merge_kernel<<<n_merge, 256, 0, stream>>>(
+-                Os, acc_max, acc_sum,
+-                p_out + slice_out, p_max + scratch.rows, p_sum + scratch.rows,
+-                (int64_t) scratch.rows, false, scale * float(M_LOG2E));
++            for (int part = 1; part < scratch.dense_splits; ++part) {
++                FLASH_NAMESPACE::sm70_d256_window_merge_kernel<<<n_merge, 256, 0, stream>>>(
++                    Os, acc_max, acc_sum,
++                    p_out + part*slice_out, p_max + part*scratch.rows, p_sum + part*scratch.rows,
++                    (int64_t) scratch.rows, false, scale * float(M_LOG2E));
++            }
+             CUDA_CHECK(cudaGetLastError());
+         } else {
+             ggml_cuda_sm70_d256_launch_raw(

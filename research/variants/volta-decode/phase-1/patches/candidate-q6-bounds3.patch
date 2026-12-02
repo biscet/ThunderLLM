@@ -1,0 +1,349 @@
+diff --git a/ggml/src/ggml-cuda/q4k-skinny.cu b/ggml/src/ggml-cuda/q4k-skinny.cu
+index 5477238..ee90710 100644
+--- a/ggml/src/ggml-cuda/q4k-skinny.cu
++++ b/ggml/src/ggml-cuda/q4k-skinny.cu
+@@ -872,6 +872,164 @@ __global__ void q4k_skinny_kernel(
+ #endif
+ }
+ 
++// ThunderLLM Phase 1: identical arithmetic, targeted launch bound to test occupancy.
++template <ggml_type T, int SplitK, int NAcc, bool M1Only = false, int RowTiles = 1>
++__launch_bounds__(32 * SplitK, 3)
++__global__ void q4k_skinny_phase1_bounds3_kernel(
++    const uint8_t * __restrict__ codes, const half * __restrict__ input,
++    float * __restrict__ output, int n, int k, int m) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
++    using codec = qskinny_codec<T>;
++    static_assert(RowTiles == 1 || RowTiles == 2,
++                  "Q4_K skinny supports one or two 8-row tiles");
++    static_assert(!M1Only || RowTiles == 1,
++                  "Q4_K skinny M=1 specialization uses one row tile");
++    __shared__ float partials[SplitK][M1Only ? 32 : RowTiles * 256];
++
++    const int lane = threadIdx.x & 31;
++    const int warp = threadIdx.x >> 5;
++    const int tile = blockIdx.x;
++    const int quadpair = (lane >> 2) & 3;
++    const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
++    const int groups_k16 = k >> 4;
++    // one iteration per 32-value sub-block; SplitK divides the sub-block count, the meta is
++    // reloaded whenever the 256-value super-block index changes
++    const int sub_blocks = k >> 5;
++    const int sub_blocks_per_warp = sub_blocks / SplitK;
++    const int sub_block_begin = warp * sub_blocks_per_warp;
++    const typename codec::record_t * code_ptr = reinterpret_cast<const typename codec::record_t *>(codes) +
++                                                (size_t) tile * groups_k16 * 32 + lane;
++    // meta stride and offset are per codec type
++    const uint8_t * meta_ptr = codes + codec::codes_bytes(n, k) +
++                               (size_t) codec::meta_bytes * (tile * 32 + lane);
++
++    float accum[RowTiles][NAcc][8];
++#pragma unroll
++    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
++#pragma unroll
++        for (int chain = 0; chain < NAcc; ++chain) {
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                accum[row_tile][chain][i] = 0.0f;
++            }
++        }
++    }
++    int loaded_meta_kb = -1;
++    typename codec::meta_t meta = {};
++
++#pragma unroll 2
++    for (int sub_block = sub_block_begin; sub_block < sub_block_begin + sub_blocks_per_warp; ++sub_block) {
++        const int kb = sub_block >> 3;
++        if (kb != loaded_meta_kb) {
++            // one meta per 256 values; shared by the 8 sub-blocks that follow
++            meta = codec::load_meta(meta_ptr + (size_t) kb * n * codec::meta_bytes);
++            loaded_meta_kb = kb;
++        }
++
++        const int group = sub_block << 1;
++        const qskinny_code records[2] = { // record load per codec type
++            codec::load_record(code_ptr + (size_t) (group + 0) * 32),
++            codec::load_record(code_ptr + (size_t) (group + 1) * 32),
++        };
++        half2 weights[codec::values_per_sub_block / 2];
++        codec::decode(records, meta, sub_block & 7, weights);
++
++        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
++#pragma unroll
++        for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
++            uint4 input01 = make_uint4(0, 0, 0, 0);
++            uint4 input23 = make_uint4(0, 0, 0, 0);
++            uint4 input45 = make_uint4(0, 0, 0, 0);
++            uint4 input67 = make_uint4(0, 0, 0, 0);
++            const int input_row_idx = row_tile * 8 + row;
++            if (input_row_idx < m) {
++                const half * input_row = input + (size_t) input_row_idx * k;
++                input01 = *reinterpret_cast<const uint4 *>(input_row + group * 16);
++                input23 = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 8);
++                input45 = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 16);
++                input67 = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 24);
++            }
++
++            const unsigned * a0 = reinterpret_cast<const unsigned *>(&input01);
++            const unsigned * a1 = reinterpret_cast<const unsigned *>(&input23);
++            const unsigned * a2 = reinterpret_cast<const unsigned *>(&input45);
++            const unsigned * a3 = reinterpret_cast<const unsigned *>(&input67);
++            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][0], a0[0], a0[1], b[0], b[1]);
++            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][1 % NAcc], a0[2], a0[3], b[2], b[3]);
++            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][2 % NAcc], a1[0], a1[1], b[4], b[5]);
++            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][3 % NAcc], a1[2], a1[3], b[6], b[7]);
++            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][0], a2[0], a2[1], b[8], b[9]);
++            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][1 % NAcc], a2[2], a2[3], b[10], b[11]);
++            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][2 % NAcc], a3[0], a3[1], b[12], b[13]);
++            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][3 % NAcc], a3[2], a3[3], b[14], b[15]);
++        }
++    }
++
++#pragma unroll
++    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
++#pragma unroll
++        for (int chain = 1; chain < NAcc; ++chain) {
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                accum[row_tile][0][i] += accum[row_tile][chain][i];
++            }
++        }
++    }
++
++    if constexpr (M1Only) {
++        if ((lane & 17) == 0) {
++#pragma unroll
++            for (int pair = 0; pair < 2; ++pair) {
++#pragma unroll
++                for (int offset = 0; offset < 2; ++offset) {
++                    const int i = pair * 4 + offset;
++                    const int output_col =
++                        offset | (((lane >> 1) & 1) << 1) | (pair << 2);
++                    partials[warp][quadpair * 8 + output_col] = accum[0][0][i];
++                }
++            }
++        }
++    } else {
++#pragma unroll
++        for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                const int output_row =
++                    row_tile * 8 + (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
++                const int output_col =
++                    (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
++                partials[warp][output_row * 32 + quadpair * 8 + output_col] =
++                    accum[row_tile][0][i];
++            }
++        }
++    }
++    __syncthreads();
++
++    // fixed reduction order over the split-K warps keeps the result reproducible
++    constexpr int kOutputElements = M1Only ? 32 : RowTiles * 256;
++    for (int element = threadIdx.x; element < kOutputElements;
++         element += blockDim.x) {
++        float value = 0.0f;
++#pragma unroll
++        for (int k_warp = 0; k_warp < SplitK; ++k_warp) {
++            value += partials[k_warp][element];
++        }
++        if constexpr (M1Only) {
++            output[tile * 32 + element] = value;
++        } else {
++            const int output_row = element >> 5;
++            const int output_col = element & 31;
++            if (output_row < m) {
++                output[(size_t) output_row * n + tile * 32 + output_col] = value;
++            }
++        }
++    }
++#else
++    NO_DEVICE_CODE;
++    GGML_UNUSED_VARS(codes, input, output, n, k, m);
++#endif
++}
++
+ // ---- multiple projections of one input in one launch ----
+ 
+ // One segment is a repacked weight (N is a multiple of 32) plus its output tile range.
+@@ -1253,6 +1411,15 @@ static q4k_skinny_config q4k_skinny_config_for(const int64_t k) {
+ template <ggml_type T, int SplitK, int NAcc, bool M1Only, int RowTiles>
+ static void q4k_skinny_launch(const uint8_t * codes, const half * input, float * output,
+                               int n, int k, int m, cudaStream_t stream) {
++    // The original kernel and every arithmetic/reduction expression are unchanged.
++    // Only sufficiently wide batch-one Q6 projections test three resident CTAs.
++    if constexpr (T == GGML_TYPE_Q6_K && SplitK == 16 && NAcc == 2 && M1Only && RowTiles == 1) {
++        if (n >= 8192) {
++            q4k_skinny_phase1_bounds3_kernel<T, SplitK, NAcc, M1Only, RowTiles>
++                <<<n / 32, 32 * SplitK, 0, stream>>>(codes, input, output, n, k, m);
++            return;
++        }
++    }
+     q4k_skinny_kernel<T, SplitK, NAcc, M1Only, RowTiles><<<n / 32, 32 * SplitK, 0, stream>>>(
+         codes, input, output, n, k, m);
+ }
+diff --git a/volta-phase1/candidate-q6-bounds3.json b/volta-phase1/candidate-q6-bounds3.json
+new file mode 100644
+index 0000000..c0b67c4
+--- /dev/null
++++ b/volta-phase1/candidate-q6-bounds3.json
+@@ -0,0 +1,6 @@
++{
++  "original_kernel_body_sha256": "b329c5b023991e5f47623bbb20156e6237db007f439d97b363088643bb908f6c",
++  "copied_body_identical_after_name_attribute_removal": true,
++  "scope": "Original single-weight Q6_K SplitK16 NAcc2 batch1 RowTiles1, N>=8192; other paths unchanged",
++  "arithmetic_order_change": false
++}
+diff --git a/volta-phase1/make-bounds.py b/volta-phase1/make-bounds.py
+new file mode 100644
+index 0000000..31ecfe5
+--- /dev/null
++++ b/volta-phase1/make-bounds.py
+@@ -0,0 +1,27 @@
++#!/usr/bin/env python3
++"""Copy the original arithmetic verbatim; constrain only an isolated SM70 decode variant."""
++from pathlib import Path
++import argparse,hashlib,json
++p=argparse.ArgumentParser();p.add_argument('--input',required=True);p.add_argument('--output',required=True);p.add_argument('--manifest',required=True);a=p.parse_args()
++s=Path(a.input).read_text(encoding='utf-8-sig')
++start=s.index('template <ggml_type T, int SplitK, int NAcc, bool M1Only = false, int RowTiles = 1>\n__global__ void q4k_skinny_kernel(')
++end=s.index('// ---- multiple projections of one input in one launch ----',start)
++original=s[start:end]
++copied=original.replace('__global__ void q4k_skinny_kernel(', '__launch_bounds__(32 * SplitK, 3)\n__global__ void q4k_skinny_phase1_bounds3_kernel(',1)
++assert copied.replace('__launch_bounds__(32 * SplitK, 3)\n','').replace('q4k_skinny_phase1_bounds3_kernel(','q4k_skinny_kernel(')==original
++s=s[:end]+'// ThunderLLM Phase 1: identical arithmetic, targeted launch bound to test occupancy.\n'+copied+s[end:]
++needle='    q4k_skinny_kernel<T, SplitK, NAcc, M1Only, RowTiles><<<n / 32, 32 * SplitK, 0, stream>>>(\n        codes, input, output, n, k, m);'
++assert s.count(needle)==1
++guard='''    // The original kernel and every arithmetic/reduction expression are unchanged.
++    // Only sufficiently wide batch-one Q6 projections test three resident CTAs.
++    if constexpr (T == GGML_TYPE_Q6_K && SplitK == 16 && NAcc == 2 && M1Only && RowTiles == 1) {
++        if (n >= 8192) {
++            q4k_skinny_phase1_bounds3_kernel<T, SplitK, NAcc, M1Only, RowTiles>
++                <<<n / 32, 32 * SplitK, 0, stream>>>(codes, input, output, n, k, m);
++            return;
++        }
++    }
++'''
++s=s.replace(needle,guard+needle)
++Path(a.output).write_text('\ufeff'+s,encoding='utf-8')
++Path(a.manifest).write_text(json.dumps(dict(original_kernel_body_sha256=hashlib.sha256(original.encode()).hexdigest(),copied_body_identical_after_name_attribute_removal=True,scope='Original single-weight Q6_K SplitK16 NAcc2 batch1 RowTiles1, N>=8192; other paths unchanged',arithmetic_order_change=False),indent=2)+'\n')
+diff --git a/volta-phase1/microbench.cu b/volta-phase1/microbench.cu
+new file mode 100644
+index 0000000..97e4a4b
+--- /dev/null
++++ b/volta-phase1/microbench.cu
+@@ -0,0 +1,113 @@
++// ThunderLLM Phase 1: exact imported skinny kernel and original vec-dot MMVQ arithmetic.
++// Measurement is standalone; neither the model nor its GGUF is loaded by llama.cpp.
++#include "skinny-kernels.cuh"
++#include "vecdotq.cuh"
++#include <cstdio>
++#include <cstdlib>
++#include <cmath>
++#include <vector>
++#include <algorithm>
++#include <cstring>
++#include <random>
++#include <chrono>
++#include <fstream>
++
++extern "C" {
++void quantize_row_q6_K_ref(const float *, block_q6_K *, int64_t);
++void quantize_row_q5_K_ref(const float *, block_q5_K *, int64_t);
++void quantize_row_q8_0_ref(const float *, block_q8_0 *, int64_t);
++void quantize_row_q8_1_ref(const float *, block_q8_1 *, int64_t);
++void dequantize_row_q6_K(const block_q6_K *, float *, int64_t);
++void dequantize_row_q5_K(const block_q5_K *, float *, int64_t);
++void dequantize_row_q8_0(const block_q8_0 *, float *, int64_t);
++}
++#define CK(x) do { cudaError_t e=(x); if(e!=cudaSuccess){std::fprintf(stderr,"CUDA %s at %d\n",cudaGetErrorString(e),__LINE__);std::exit(2);} }while(0)
++
++template<ggml_type T> struct trait;
++template<> struct trait<GGML_TYPE_Q6_K> {using block=block_q6_K;static constexpr int qk=256,qi=QI6_K,vdr=VDR_Q6_K_Q8_1_MMVQ;static constexpr const char*name="Q6_K";};
++template<> struct trait<GGML_TYPE_Q5_K> {using block=block_q5_K;static constexpr int qk=256,qi=QI5_K,vdr=VDR_Q5_K_Q8_1_MMVQ;static constexpr const char*name="Q5_K";};
++template<> struct trait<GGML_TYPE_Q8_0> {using block=block_q8_0;static constexpr int qk=32,qi=QI8_0,vdr=VDR_Q8_0_Q8_1_MMVQ;static constexpr const char*name="Q8_0";};
++template<ggml_type T> __device__ float dotq(const void*x,const block_q8_1*y,int kb,int qs){if constexpr(T==GGML_TYPE_Q6_K)return vec_dot_q6_K_q8_1(x,y,kb,qs);if constexpr(T==GGML_TYPE_Q5_K)return vec_dot_q5_K_q8_1(x,y,kb,qs);return vec_dot_q8_0_q8_1(x,y,kb,qs);}
++
++// The no-fusion, batch=1 subset of mul_mat_vec_q in integrated mmvq.cu.
++// Its K assignment, vecdot, inter-warp reduction order and warp reduction are unchanged.
++template<ggml_type T,int W,int R> __global__ void mv(const void*x,const block_q8_1*y,float*out,int n,int k){
++ const int lane=threadIdx.x,warp=threadIdx.y,tid=warp*32+lane,row0=blockIdx.x*R;
++ constexpr int qi=trait<T>::qi,vdr=trait<T>::vdr,qk=trait<T>::qk;
++ float sum[R]={};
++ for(int kb=tid/(qi/vdr);kb<k/qk;kb+=vdr*W*32/qi){
++  const int qs=vdr*(tid%(qi/vdr));
++  #pragma unroll
++  for(int r=0;r<R;r++)sum[r]+=dotq<T>(x,y+kb*(qk/32),(row0+r)*(k/qk)+kb,qs);
++ }
++ __shared__ float sh[W>1?W-1:1][R][32];
++ if(warp>0){
++  #pragma unroll
++  for(int r=0;r<R;r++)sh[warp-1][r][lane]=sum[r];
++ }
++ __syncthreads();
++ if(warp>0)return;
++ #pragma unroll
++ for(int r=0;r<R;r++){
++  #pragma unroll
++  for(int w=0;w<W-1;w++)sum[r]+=sh[w][r][lane];
++  sum[r]=warp_reduce_sum<32>(sum[r]);
++  if(lane==r&&row0+r<n)out[row0+r]=sum[r];
++ }
++}
++
++__global__ void hbm_copy(const uint4*in,uint4*out,size_t n){for(size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x;i<n;i+=(size_t)gridDim.x*blockDim.x)out[i]=in[i];}
++
++struct check {double abs=0,rel=0,rmse=0;bool finite=true,pass=true;};
++check compare(const std::vector<float>&a,const std::vector<float>&b,double atol,double rtol){check c;double d2=0,b2=0;for(size_t i=0;i<a.size();i++){c.finite &= std::isfinite(a[i])&&std::isfinite(b[i]);double d=std::abs(double(a[i])-b[i]);c.abs=std::max(c.abs,d);c.rel=std::max(c.rel,d/std::max(1e-9,std::abs(double(b[i]))));d2+=d*d;b2+=double(b[i])*b[i];if(d>atol+rtol*std::abs(double(b[i])))c.pass=false;}c.rmse=std::sqrt(d2/std::max(b2,1e-30));c.pass &= c.finite;return c;}
++
++template<class F>float timed(F f,int reps){cudaEvent_t a,b;CK(cudaEventCreate(&a));CK(cudaEventCreate(&b));for(int i=0;i<8;i++)f();CK(cudaEventRecord(a));for(int i=0;i<reps;i++)f();CK(cudaEventRecord(b));CK(cudaEventSynchronize(b));float ms;CK(cudaEventElapsedTime(&ms,a,b));CK(cudaEventDestroy(a));CK(cudaEventDestroy(b));return ms/reps;}
++
++template<ggml_type T>void quant(const float*x,void*y,int k){if constexpr(T==GGML_TYPE_Q6_K)quantize_row_q6_K_ref(x,(block_q6_K*)y,k);if constexpr(T==GGML_TYPE_Q5_K)quantize_row_q5_K_ref(x,(block_q5_K*)y,k);if constexpr(T==GGML_TYPE_Q8_0)quantize_row_q8_0_ref(x,(block_q8_0*)y,k);}
++template<ggml_type T>void dequant(const void*x,float*y,int k){if constexpr(T==GGML_TYPE_Q6_K)dequantize_row_q6_K((const block_q6_K*)x,y,k);if constexpr(T==GGML_TYPE_Q5_K)dequantize_row_q5_K((const block_q5_K*)x,y,k);if constexpr(T==GGML_TYPE_Q8_0)dequantize_row_q8_0((const block_q8_0*)x,y,k);}
++
++template<ggml_type T,int W,int R>void measure_mv(const void*x,const block_q8_1*y,float*out,int n,int k,const std::vector<float>&reference,int reps){
++ auto launch=[&](){mv<T,W,R><<<(n+R-1)/R,dim3(32,W)>>>(x,y,out,n,k);};
++ launch();CK(cudaGetLastError());std::vector<float>v(n);CK(cudaMemcpy(v.data(),out,n*4,cudaMemcpyDeviceToHost));
++ const check c=compare(v,reference,0.001,0.0002);cudaFuncAttributes at;CK(cudaFuncGetAttributes(&at,mv<T,W,R>));int active;CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active,mv<T,W,R>,W*32,0));
++ for(int sample=0;sample<3;sample++){float ms=timed(launch,reps);std::printf("{\"kind\":\"mmvq\",\"type\":\"%s\",\"k\":%d,\"n\":%d,\"warps\":%d,\"rows\":%d,\"sample\":%d,\"ms\":%.8f,\"registers\":%d,\"active_blocks_per_sm\":%d,\"max_abs\":%.9g,\"nrmse\":%.9g,\"finite\":%s,\"correct\":%s}\n",trait<T>::name,k,n,W,R,sample,ms,at.numRegs,active,c.abs,c.rmse,c.finite?"true":"false",c.pass?"true":"false");std::fflush(stdout);}
++}
++
++template<ggml_type T,int S,int A>void measure_skinny(const uint8_t*x,const half*y,float*out,int n,int k,const std::vector<float>&reference,int reps){
++ auto launch=[&](){q4k_skinny_kernel<T,S,A,true,1><<<n/32,S*32>>>(x,y,out,n,k,1);};
++ launch();CK(cudaGetLastError());std::vector<float>v(n);CK(cudaMemcpy(v.data(),out,n*4,cudaMemcpyDeviceToHost));
++ const check c=compare(v,reference,0.001,0.0002);cudaFuncAttributes at;CK(cudaFuncGetAttributes(&at,q4k_skinny_kernel<T,S,A,true,1>));int active;CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active,q4k_skinny_kernel<T,S,A,true,1>,S*32,0));
++ for(int sample=0;sample<3;sample++){float ms=timed(launch,reps);std::printf("{\"kind\":\"skinny\",\"type\":\"%s\",\"k\":%d,\"n\":%d,\"split_k\":%d,\"n_acc\":%d,\"sample\":%d,\"ms\":%.8f,\"registers\":%d,\"active_blocks_per_sm\":%d,\"max_abs\":%.9g,\"nrmse\":%.9g,\"finite\":%s,\"correct\":%s}\n",trait<T>::name,k,n,S,A,sample,ms,at.numRegs,active,c.abs,c.rmse,c.finite?"true":"false",c.pass?"true":"false");std::fflush(stdout);}
++}
++
++template<ggml_type T>void run(int n,int k,const char*model,uint64_t offset,int reps){
++ using B=typename trait<T>::block;const size_t bytes=size_t(n)*k/trait<T>::qk*sizeof(B);
++ std::vector<uint8_t>weights(bytes);std::vector<float>row(k),input(k),refcpu(32),refgpu(n);std::vector<half>hin(k);std::vector<block_q8_1>qinput(k/32);
++ std::mt19937 rng(42);std::uniform_real_distribution<float>d(-0.25f,0.25f);
++ if(model&&*model){std::ifstream f(model,std::ios::binary);f.seekg(offset);f.read((char*)weights.data(),bytes);if(size_t(f.gcount())!=bytes){fprintf(stderr,"short model read\n");exit(3);}}
++ else for(int r=0;r<n;r++){for(auto&v:row)v=d(rng);quant<T>(row.data(),weights.data()+size_t(r)*bytes/n,k);}
++ for(auto&v:input)v=d(rng);for(int i=0;i<k;i++)hin[i]=__float2half(input[i]);quantize_row_q8_1_ref(input.data(),qinput.data(),k);
++ // Integrated SM70 vecdot expects unscaled integer sum in q8_1.s.
++ for(auto&b:qinput){int sum=0;for(int8_t q:b.qs)sum+=q;b.data.s=__float2half(float(sum));}
++ // Independent double CPU dequantized reference, 32 spread rows; not timed.
++ for(int r=0;r<32;r++){int ix=(int)((int64_t)r*(n-1)/31);dequant<T>(weights.data()+size_t(ix)*bytes/n,row.data(),k);double s=0;for(int i=0;i<k;i++)s+=double(row[i])*(__half2float(qinput[i/32].data.d)*qinput[i/32].qs[i%32]);refcpu[r]=s;}
++ void*dx;block_q8_1*dy;half*dh;float*out;CK(cudaMalloc(&dx,bytes));CK(cudaMalloc(&dy,k/32*sizeof(block_q8_1)));CK(cudaMalloc(&dh,k*2));CK(cudaMalloc(&out,n*4));CK(cudaMemcpy(dx,weights.data(),bytes,cudaMemcpyHostToDevice));CK(cudaMemcpy(dy,qinput.data(),k/32*sizeof(block_q8_1),cudaMemcpyHostToDevice));CK(cudaMemcpy(dh,hin.data(),k*2,cudaMemcpyHostToDevice));
++ constexpr int BW=T==GGML_TYPE_Q8_0?4:2;mv<T,BW,1><<<n,dim3(32,BW)>>>(dx,dy,out,n,k);CK(cudaGetLastError());CK(cudaMemcpy(refgpu.data(),out,n*4,cudaMemcpyDeviceToHost));std::vector<float>picked(32);for(int r=0;r<32;r++)picked[r]=refgpu[(int)((int64_t)r*(n-1)/31)];auto cpucheck=compare(picked,refcpu,0.001,0.0002);std::printf("{\"kind\":\"cpu_reference_mmvq\",\"type\":\"%s\",\"k\":%d,\"n\":%d,\"rows_checked\":32,\"max_abs\":%.9g,\"nrmse\":%.9g,\"correct\":%s}\n",trait<T>::name,k,n,cpucheck.abs,cpucheck.rmse,cpucheck.pass?"true":"false");
++ #define MV(W) measure_mv<T,W,1>(dx,dy,out,n,k,refgpu,reps);measure_mv<T,W,2>(dx,dy,out,n,k,refgpu,reps);measure_mv<T,W,4>(dx,dy,out,n,k,refgpu,reps);
++ MV(1) MV(2) MV(4) MV(8)
++ #undef MV
++ if constexpr(T!=GGML_TYPE_Q8_0){
++  uint8_t*packed;CK(cudaMalloc(&packed,bytes));uint8_t*meta=packed+qskinny_codec<T>::codes_bytes(n,k);qskinny_repack_kernel<T><<<n/32,256>>>((const uint8_t*)dx,packed,meta,n,k,0);CK(cudaGetLastError());
++  q4k_skinny_kernel<T,16,2,true,1><<<n/32,512>>>(packed,dh,out,n,k,1);CK(cudaGetLastError());CK(cudaMemcpy(refgpu.data(),out,n*4,cudaMemcpyDeviceToHost));
++  for(int r=0;r<32;r++){int ix=(int)((int64_t)r*(n-1)/31);dequant<T>(weights.data()+size_t(ix)*bytes/n,row.data(),k);double s=0;for(int i=0;i<k;i++)s+=double(__half2float(__float2half(row[i])))*__half2float(hin[i]);refcpu[r]=s;picked[r]=refgpu[ix];}cpucheck=compare(picked,refcpu,0.01,0.01);std::printf("{\"kind\":\"cpu_reference_skinny\",\"type\":\"%s\",\"k\":%d,\"n\":%d,\"rows_checked\":32,\"max_abs\":%.9g,\"nrmse\":%.9g,\"correct\":%s}\n",trait<T>::name,k,n,cpucheck.abs,cpucheck.rmse,cpucheck.pass?"true":"false");
++  #define SK(S) measure_skinny<T,S,1>(packed,dh,out,n,k,refgpu,reps);measure_skinny<T,S,2>(packed,dh,out,n,k,refgpu,reps);measure_skinny<T,S,4>(packed,dh,out,n,k,refgpu,reps);
++  SK(1) SK(2) SK(4) SK(8) SK(16)
++  #undef SK
++  CK(cudaFree(packed));
++ }
++ CK(cudaFree(dx));CK(cudaFree(dy));CK(cudaFree(dh));CK(cudaFree(out));
++}
++
++void hbm(){size_t bytes=256ull*1024*1024,n=bytes/sizeof(uint4);uint4*a,*b;CK(cudaMalloc(&a,bytes));CK(cudaMalloc(&b,bytes));CK(cudaMemset(a,1,bytes));CK(cudaMemset(b,0,bytes));for(int i=0;i<7;i++){float ms=timed([&](){hbm_copy<<<1024,256>>>(a,b,n);},100);std::printf("{\"kind\":\"hbm_copy\",\"bytes_read\":%zu,\"bytes_written\":%zu,\"sample\":%d,\"ms\":%.8f,\"GBps\":%.6f}\n",bytes,bytes,i,ms,2.0*bytes/(ms*1e6));std::fflush(stdout);}uint4 v;CK(cudaMemcpy(&v,b,sizeof(v),cudaMemcpyDeviceToHost));if(v.x!=0x01010101){fprintf(stderr,"copy verification failed\n");exit(4);}CK(cudaFree(a));CK(cudaFree(b));}
++
++int main(int argc,char**argv){cudaDeviceProp props;CK(cudaGetDeviceProperties(&props,0));if(props.major!=7||props.minor!=0){fprintf(stderr,"SM70 required: q8_1 host activations use integrated Volta sum representation\n");return 5;}if(argc==2&&!strcmp(argv[1],"hbm")){hbm();return 0;}if(argc<4){fprintf(stderr,"usage: microbench hbm | TYPE K N [MODEL OFFSET] [REPS]\n");return 1;}int type=atoi(argv[1]),k=atoi(argv[2]),n=atoi(argv[3]),reps=argc>6?atoi(argv[6]):24;const char*model=argc>4?argv[4]:nullptr;uint64_t off=argc>5?strtoull(argv[5],nullptr,10):0;if(type==14)run<GGML_TYPE_Q6_K>(n,k,model,off,reps);else if(type==13)run<GGML_TYPE_Q5_K>(n,k,model,off,reps);else if(type==8)run<GGML_TYPE_Q8_0>(n,k,model,off,reps);else return 1;return 0;}

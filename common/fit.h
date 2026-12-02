@@ -4,7 +4,27 @@
 #include "llama.h"
 
 #include <string>
+#include <cstddef>
 #include <vector>
+
+
+inline constexpr size_t COMMON_FIT_TARGET_DEFAULT = 1024ull*1024*1024;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+inline constexpr size_t COMMON_FIT_EP_MARGIN_DEFAULT = 800ull*1024*1024;
 
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
@@ -20,6 +40,12 @@ struct common_fit_extra_model {
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
+
+
+
+
+    bool     dflash_sink = false;
+    uint32_t h_sink_rows = 0;
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
@@ -33,9 +59,15 @@ common_params_fit_status common_fit_params(
                llama_context_params * cparams,
                               float * tensor_split,          // writable buffer for tensor split, needs at least llama_max_devices elements
    llama_model_tensor_buft_override * tensor_buft_overrides, // writable buffer for overrides, needs at least llama_max_tensor_buft_overrides elements
-                             size_t * margins,               // margins of memory to leave per device in bytes
+                             size_t * margins,               // margins of memory to leave per device in bytes, see margins_set
+                               bool   margins_set,
+
+
+
+
                            uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
-       const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
+                           int32_t    cache_ram_mib,
+      const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
 // print estimated memory to stdout
@@ -43,6 +75,27 @@ void common_fit_print(
      const std::vector<std::string> & paths_model,
                  llama_model_params * mparams,
                llama_context_params * cparams);
+
+
+
+
+
+
+void common_fit_log_memory_stage(
+        const struct llama_model * model,
+                                  const char * stage);
+
+
+void common_fit_log_memory_stage_devs(
+        struct ggml_backend_device ** devs,
+                                       int   nd,
+                                const char * stage);
+
+
+
+
+
+void common_fit_log_host_resident_pools(const struct llama_model * model);
 
 void common_memory_breakdown_print(const llama_context * ctx);
 

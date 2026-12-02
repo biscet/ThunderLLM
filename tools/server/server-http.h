@@ -89,7 +89,7 @@ struct server_http_context {
     using ws_handler_t = std::function<void(const server_http_req & req, ws_conn & conn)>;
 
     std::string path_prefix;
-    int port    = 9931;
+    int port    = 8080;
     bool is_ssl = false;
 
     server_http_context();

@@ -1089,6 +1089,13 @@ uint32_t llama_dsv4_comp_state::get_n_rows() const {
     return state_size*n_stream;
 }
 
+void llama_dsv4_comp_state::collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const {
+    for (const auto & layer : layers) {
+        out.push_back({ layer.kv->name, layer.kv });
+        out.push_back({ layer.score->name, layer.score });
+    }
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_dsv4_comp_state::memory_breakdown() const {
     return ctxs_bufs.memory_breakdown();
 }
@@ -1689,6 +1696,16 @@ llama_pos llama_kv_cache_dsv4::seq_pos_max(llama_seq_id seq_id) const {
     return kv_raw->seq_pos_max(seq_id);
 }
 
+void llama_kv_cache_dsv4::collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const {
+    kv_raw->collect_tensors(out);
+    kv_csa->collect_tensors(out);
+    kv_hca->collect_tensors(out);
+    kv_lid->collect_tensors(out);
+    csa_state->collect_tensors(out);
+    hca_state->collect_tensors(out);
+    lid_state->collect_tensors(out);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsv4::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_raw->memory_breakdown();
     for (const auto & buft_size : kv_csa->memory_breakdown()) {
@@ -2088,6 +2105,10 @@ std::vector<ggml_tensor *> llama_kv_cache_dsv4_raw_context::get_k_rot() const {
     return kv_swa->get_k_rot();
 }
 
+ggml_tensor * llama_kv_cache_dsv4_raw_context::build_input_k_rot(int32_t il) const {
+    return kv_swa->build_input_k_rot(il);
+}
+
 void llama_kv_cache_dsv4_raw_context::set_input_k_idxs(ggml_tensor * dst) const {
     kv_swa->set_input_k_idxs(dst, &ubatches_write[i_next], sinfos_write[i_next]);
 }
@@ -2154,6 +2175,10 @@ ggml_tensor * llama_kv_cache_dsv4_comp_context::cpy_k(ggml_context * ctx, ggml_t
 
 std::vector<ggml_tensor *> llama_kv_cache_dsv4_comp_context::get_k_rot() const {
     return kv->get_k_rot();
+}
+
+ggml_tensor * llama_kv_cache_dsv4_comp_context::build_input_k_rot(int32_t il) const {
+    return kv->build_input_k_rot(il);
 }
 
 //

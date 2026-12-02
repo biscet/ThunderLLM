@@ -1,6 +1,10 @@
+#include <cstdlib>
+#include <cstring>
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-sm70-d256.cuh"
+#include "fattn-sm70-grouped.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -125,6 +129,45 @@ void ggml_cuda_flash_attn_ext_compact_mask(
         (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
     CUDA_CHECK(cudaGetLastError());
 #endif // !defined(GGML_USE_MUSA)
+}
+
+
+
+
+static __global__ void flash_attn_range_to_dense_mask(
+        const char * __restrict__ range, half * __restrict__ dst, const int64_t n_kv,
+        const int64_t ne1, const int64_t ne2, const int64_t ne3,
+        const size_t nb1, const size_t nb2, const size_t nb3) {
+    const int64_t col = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (col >= n_kv) {
+        return;
+    }
+
+    for (int64_t i23 = blockIdx.z; i23 < ne2*ne3; i23 += gridDim.z) {
+        const int64_t i2 = i23 % ne2;
+        const int64_t i3 = i23 / ne2;
+        const char * range_plane = range + i2*nb2 + i3*nb3;
+        half * dst_plane = dst + i23*ne1*n_kv + col;
+
+        for (int64_t i1 = (int64_t) blockIdx.y*blockDim.y + threadIdx.y; i1 < ne1; i1 += (int64_t) gridDim.y*blockDim.y) {
+            const int32_t * rp = (const int32_t *)(range_plane + i1*nb1);
+            const bool visible =
+                (col >= rp[0] && col < rp[1]) || (col >= rp[2] && col < rp[3]);
+            dst_plane[i1*n_kv] = visible ? __float2half(0.0f) : __float2half(-INFINITY);
+        }
+    }
+}
+
+
+static ggml_tensor ggml_cuda_fattn_dense_mask_desc(const ggml_tensor * mask, int64_t n_kv) {
+    ggml_tensor m = *mask;
+    m.type  = GGML_TYPE_F16;
+    m.ne[0] = n_kv;
+    m.nb[0] = sizeof(half);
+    m.nb[1] = m.nb[0]*m.ne[0];
+    m.nb[2] = m.nb[1]*m.ne[1];
+    m.nb[3] = m.nb[2]*m.ne[2];
+    return m;
 }
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
@@ -530,7 +573,45 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     return nullptr;
 }
 
+static void ggml_cuda_flash_attn_head_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+static bool try_sm70_long_head_row(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    static const bool enabled = []() {
+        const char * mode = std::getenv("QWEN38_LONG_HEAD_ROWS");
+        const char * canonical = std::getenv("QWEN38_CANONICAL_VERIFY_ATTN");
+        return mode && canonical && std::strcmp(mode, "1") == 0 && std::strcmp(canonical, "1") == 0;
+    }();
+    if (!enabled || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VOLTA) {
+        return false;
+    }
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * v = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        q->ne[0] != 256 || q->ne[1] != 1 || q->ne[2] != 24 || q->ne[3] != 1 ||
+        k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+        k->ne[0] != 256 || v->ne[0] != 256 || k->ne[1] < 16384 || k->ne[1] != v->ne[1] ||
+        k->ne[2] != 4 || v->ne[2] != 4 || k->ne[3] != 1 || v->ne[3] != 1 ||
+        !mask || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        dst->ne[0] != 256 || dst->ne[1] != 24 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+        dst->src[4] || dst->src[5] || ggml_flash_attn_ext_get_q_head_boundary(dst) != 0) {
+        return false;
+    }
+    float max_bias, logit_softcap;
+    std::memcpy(&max_bias, dst->op_params + 1, sizeof(max_bias));
+    std::memcpy(&logit_softcap, dst->op_params + 2, sizeof(logit_softcap));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+    ggml_cuda_flash_attn_head_rows(ctx, dst);
+    return true;
+}
+
 static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (try_sm70_long_head_row(ctx, dst)) {
+        return;
+    }
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -552,10 +633,12 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
 
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
-    BEST_FATTN_KERNEL_NONE    =   0,
-    BEST_FATTN_KERNEL_TILE    = 200,
-    BEST_FATTN_KERNEL_VEC     = 100,
-    BEST_FATTN_KERNEL_MMA_F16 = 400,
+    BEST_FATTN_KERNEL_NONE          =   0,
+    BEST_FATTN_KERNEL_TILE          = 200,
+    BEST_FATTN_KERNEL_VEC           = 100,
+    BEST_FATTN_KERNEL_MMA_F16       = 400,
+    BEST_FATTN_KERNEL_SM70_GROUPED  = 500,
+    BEST_FATTN_KERNEL_SM70_D256     = 501,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -576,6 +659,76 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
+
+
+
+static bool ggml_cuda_flash_attn_ext_mma_f16_volta_fits(const int device, const ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int cc  = ggml_cuda_info().devices[device].cc;
+    const int DKQ = (int) K->ne[0];
+    const int DV  = (int) V->ne[0];
+
+    GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
+    const int gqa_ratio = Q->ne[2] / K->ne[2];
+
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+
+
+
+    int ncols2;
+    if (DKQ == 192) {
+        ncols2 = gqa_ratio % 16 == 0 ? 16 : 8;
+    } else if (DKQ == 320) {
+        ncols2 = 32;
+    } else if (DKQ == 576) {
+        ncols2 = gqa_ratio == 20 ? 4 : (gqa_ratio % 16 == 0 ? 16 : 4);
+    } else {
+        bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+        for (const ggml_tensor * t : {Q, K, V, mask}) {
+            if (t == nullptr || ggml_is_quantized(t->type)) {
+                continue;
+            }
+            for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+                if (t->nb[i] % 16 != 0) {
+                    use_gqa_opt = false;
+                    break;
+                }
+            }
+        }
+        if (use_gqa_opt && gqa_ratio % 8 == 0) {
+            ncols2 = 8;
+        } else if (use_gqa_opt && gqa_ratio % 4 == 0) {
+            ncols2 = 4;
+        } else if (DKQ <= 256) {
+            ncols2 = use_gqa_opt && gqa_ratio % 2 == 0 ? 2 : 1;
+        } else {
+            return false;
+        }
+    }
+
+
+    int ncols1;
+    if (ncols2 <= 16 && Q->ne[1] <= 16/ncols2) {
+        ncols1 = 16/ncols2;
+    } else if (Q->ne[1] <= 32/ncols2) {
+        ncols1 = 32/ncols2;
+    } else {
+        ncols1 = 64/ncols2;
+    }
+
+    if (ncols1*ncols2 < 32) {
+        return false;
+    }
+
+    return ggml_cuda_fattn_mma_get_nbytes_shared(DKQ, DV, ncols1, ncols2, cc, 32) <=
+        ggml_cuda_info().devices[device].smpbo;
+}
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -584,6 +737,45 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
         return BEST_FATTN_KERNEL_NONE;
+    }
+
+    const int cc = ggml_cuda_info().devices[device].cc;
+
+
+
+    if (ggml_flash_attn_ext_get_q_head_boundary(dst) != 0 && !ggml_cuda_flash_attn_ext_sm70_grouped_supported(dst, cc)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    if (dst->src[3] && dst->src[3]->type == GGML_TYPE_I32) {
+
+
+
+        if (ggml_cuda_flash_attn_ext_sm70_grouped_supported(dst, cc)) {
+            return BEST_FATTN_KERNEL_SM70_GROUPED;
+        }
+        if constexpr (GGML_CUDA_SM70_D256_COMPILED) {
+            if (ggml_cuda_sm70_d256_supported(cc, dst)) {
+                return BEST_FATTN_KERNEL_SM70_D256;
+            }
+        }
+        ggml_tensor d = *dst;
+        ggml_tensor m = ggml_cuda_fattn_dense_mask_desc(dst->src[3], dst->src[1]->ne[1]);
+        d.src[3] = &m;
+        return ggml_cuda_get_best_fattn_kernel(device, &d);
+    }
+
+    if (ggml_cuda_flash_attn_ext_sm70_grouped_supported(dst, cc)) {
+        return BEST_FATTN_KERNEL_SM70_GROUPED;
+    }
+
+
+
+
+    if constexpr (GGML_CUDA_SM70_D256_COMPILED) {
+        if (ggml_cuda_sm70_d256_supported(cc, dst)) {
+            return BEST_FATTN_KERNEL_SM70_D256;
+        }
     }
 
     const ggml_tensor * KQV   = dst;
@@ -617,8 +809,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             }
         }
     }
-
-    const int cc = ggml_cuda_info().devices[device].cc;
 
     switch (K->ne[0]) {
         case  40:
@@ -736,8 +926,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (can_use_vector_kernel && Q->ne[1] * gqa_ratio_eff <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        if (Q->ne[1] * gqa_ratio_eff <= 16) {
-            return BEST_FATTN_KERNEL_TILE; // On Volta tensor cores are only faster for sufficiently large matrices.
+        // On Volta tensor cores are only faster for sufficiently large matrices, and the variants
+        // that are too narrow or need too much shared memory are not usable on Volta
+        // (see ggml_cuda_flash_attn_ext_mma_f16_volta_fits).
+        if (Q->ne[1] * gqa_ratio_eff <= 16 || !ggml_cuda_flash_attn_ext_mma_f16_volta_fits(device, dst)) {
+
+            if (K->ne[0] == 576 && gqa_ratio % 4 != 0) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+            return BEST_FATTN_KERNEL_TILE;
         }
         return BEST_FATTN_KERNEL_MMA_F16;
     }
@@ -812,6 +1009,13 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
+        case BEST_FATTN_KERNEL_SM70_GROUPED:
+            break;
+        case BEST_FATTN_KERNEL_SM70_D256:
+            if constexpr (GGML_CUDA_SM70_D256_COMPILED) {
+                return ggml_cuda_sm70_d256_alloc_size(dst);
+            }
+            break;
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -822,10 +1026,129 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+static void ggml_cuda_flash_attn_ext_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// The canonical per-row path and batched verifier use exactly the same mask expansion.
+using dense_fattn_fn = void (*)(ggml_backend_cuda_context &, ggml_tensor *);
+static void ggml_cuda_flash_attn_with_dense_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst, dense_fattn_fn run) {
+    const ggml_tensor * mask = dst->src[3];
+    if (!mask || mask->type != GGML_TYPE_I32) {
+        run(ctx, dst);
+        return;
+    }
+    const int64_t n_kv = dst->src[1]->ne[1];
+
+    ggml_cuda_pool_alloc<half> mask_f16(ctx.pool(), n_kv*mask->ne[1]*mask->ne[2]*mask->ne[3]);
+
+    const dim3 block(256, 1, 1);
+    const dim3 grid(
+        (unsigned) ((n_kv + block.x - 1)/block.x),
+        (unsigned) std::min<int64_t>(mask->ne[1], 65535),
+        (unsigned) std::min<int64_t>(mask->ne[2]*mask->ne[3], 65535));
+    flash_attn_range_to_dense_mask<<<grid, block, 0, ctx.stream()>>>(
+        (const char *) mask->data, mask_f16.get(), n_kv,
+        mask->ne[1], mask->ne[2], mask->ne[3],
+        mask->nb[1], mask->nb[2], mask->nb[3]);
+    CUDA_CHECK(cudaGetLastError());
+
+    ggml_tensor m = ggml_cuda_fattn_dense_mask_desc(mask, n_kv);
+    m.data = mask_f16.get();
+
+    ggml_tensor d = *dst;
+    d.src[3] = &m;
+    run(ctx, &d);
+}
+
+static void ggml_cuda_flash_attn_head_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    constexpr int heads = 2;
+    constexpr auto packed = flash_attn_ext_vec<256, 1, GGML_TYPE_F16, GGML_TYPE_F16, false, heads>;
+    constexpr auto scalar = flash_attn_ext_vec<256, 1, GGML_TYPE_F16, GGML_TYPE_F16, false>;
+    const int warps = ggml_cuda_fattn_vec_get_nthreads_host(GGML_CUDA_CC_VOLTA) / WARP_SIZE;
+    static const bool announced = []() {
+        GGML_LOG_INFO("SM70 long-context VEC enabled: paired Q heads and batched verifier grid\n");
+        return true;
+    }();
+    GGML_UNUSED(announced);
+    launch_fattn<256, 1, heads>(ctx, dst, packed, warps, 0, 256, true, true,
+                                 false, false, WARP_SIZE, false, heads, scalar);
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_set_device(ctx.device);
+
+    // On SM70 the short grouped verifier and one-query vector path can round
+    // a nearly tied target decision differently. Preserve the single-query
+    // reduction for each row of this target's small verification graph.
+    static const bool canonical_verify = []() {
+        const char * value = std::getenv("QWEN38_CANONICAL_VERIFY_ATTN");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    static const int max_canonical_rows = []() {
+        const char * value = std::getenv("QWEN38_CANONICAL_WIDE");
+        return value && std::strcmp(value, "1") == 0 ? 8 : 4;
+    }();
+    if (canonical_verify && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
+        const ggml_tensor * q = dst->src[0];
+        const ggml_tensor * k = dst->src[1];
+        const ggml_tensor * v = dst->src[2];
+        const ggml_tensor * m = dst->src[3];
+        if (q->ne[0] == 256 && q->ne[2] == 24 && k->ne[2] == 4 &&
+            q->ne[3] == 1 && k->ne[3] == 1 && q->ne[1] >= 2 && q->ne[1] <= max_canonical_rows &&
+            k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+            !dst->src[5] && m && m->ne[1] >= q->ne[1] &&
+            dst->ne[1] == q->ne[2] && dst->ne[2] == q->ne[1] &&
+            ggml_cuda_flash_attn_ext_sm70_grouped_supported(dst, GGML_CUDA_CC_VOLTA) &&
+            ggml_flash_attn_ext_get_q_head_boundary(dst) == 0) {
+            static const bool pack_rows = []() {
+                const char * value = std::getenv("QWEN38_LONG_HEAD_ROWS");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            float max_bias, logit_softcap;
+            std::memcpy(&max_bias, dst->op_params + 1, sizeof(max_bias));
+            std::memcpy(&logit_softcap, dst->op_params + 2, sizeof(logit_softcap));
+            if (pack_rows && q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                    k->ne[0] == 256 && v->ne[0] == 256 && k->ne[1] >= 16384 &&
+                    k->ne[1] % FATTN_KQ_STRIDE == 0 && k->ne[1] == v->ne[1] &&
+                    v->ne[2] == 4 && v->ne[3] == 1 && dst->ne[0] == 256 &&
+                    dst->ne[3] == 1 && ggml_is_contiguous(dst) &&
+                    (m->type == GGML_TYPE_I32 || m->type == GGML_TYPE_F16) &&
+                    m->ne[2] == 1 && m->ne[3] == 1 && !dst->src[4] &&
+                    max_bias == 0.0f && logit_softcap == 0.0f) {
+                ggml_cuda_flash_attn_with_dense_mask(ctx, dst, ggml_cuda_flash_attn_head_rows);
+                return;
+            }
+            for (int64_t i = 0; i < q->ne[1]; ++i) {
+                ggml_tensor qr = *q, mr = *m, row = *dst;
+                qr.ne[1] = mr.ne[1] = row.ne[2] = 1;
+                qr.data  = static_cast<char *>(q->data) + i*q->nb[1];
+                mr.data  = static_cast<char *>(m->data) + i*m->nb[1];
+                row.data = static_cast<char *>(dst->data) + i*dst->nb[2];
+                row.src[0] = &qr;
+                row.src[3] = &mr;
+                ggml_cuda_flash_attn_ext(ctx, &row);
+            }
+            return;
+        }
+    }
+
+    const ggml_tensor * mask = dst->src[3];
+    if (mask && mask->type == GGML_TYPE_I32) {
+        const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+        if (kernel != BEST_FATTN_KERNEL_SM70_GROUPED && kernel != BEST_FATTN_KERNEL_SM70_D256) {
+            ggml_cuda_flash_attn_with_dense_mask(ctx, dst, ggml_cuda_flash_attn_ext_impl);
+            return;
+        }
+    }
+    ggml_cuda_flash_attn_ext_impl(ctx, dst);
+}
+
+static void ggml_cuda_flash_attn_ext_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
+            if (ggml_flash_attn_ext_get_q_head_boundary(dst) != 0) {
+                GGML_ABORT("non-uniform flash attention head mapping requires the sm70 grouped kernel\n");
+            }
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
@@ -835,6 +1158,16 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_SM70_GROUPED:
+            ggml_cuda_flash_attn_ext_sm70_grouped(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_SM70_D256:
+            if constexpr (GGML_CUDA_SM70_D256_COMPILED) {
+                ggml_cuda_flash_attn_ext_sm70_d256(ctx, dst);
+            } else {
+                GGML_ABORT("sm70 D256 kernel not compiled for this build");
+            }
             break;
     }
 }

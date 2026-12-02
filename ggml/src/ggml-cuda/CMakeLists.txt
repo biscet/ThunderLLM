@@ -128,12 +128,61 @@ if (CUDAToolkit_FOUND)
     ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
+
+
+
+    list(REMOVE_ITEM GGML_SOURCES_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/fattn-sm70-d256.cu")
+    list(REMOVE_ITEM GGML_SOURCES_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/gdn-chunk-sm70.cu")
+
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}
                             )
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
+
+
+
+
+
+
+
+    set(GGML_CUDA_SM70_D256_ENABLE OFF)
+    foreach(ARCH IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        if (ARCH MATCHES "^70(-real|-virtual)?$")
+            set(GGML_CUDA_SM70_D256_ENABLE ON)
+        endif()
+    endforeach()
+
+    if (GGML_CUDA_SM70_D256_ENABLE)
+        add_library(ggml-cuda-sm70d256 OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/fattn-sm70-d256.cu")
+        target_link_libraries(ggml-cuda-sm70d256 PRIVATE ggml-base)
+        target_include_directories(ggml-cuda-sm70d256 PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/.."
+            "${CMAKE_CURRENT_SOURCE_DIR}/sm70-vendor")
+        target_compile_options(ggml-cuda-sm70d256 PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;--expt-extended-lambda>")
+
+        set_target_properties(ggml-cuda-sm70d256 PROPERTIES CUDA_ARCHITECTURES "70" POSITION_INDEPENDENT_CODE ON)
+        target_link_libraries(ggml-cuda PRIVATE $<TARGET_OBJECTS:ggml-cuda-sm70d256>)
+
+
+
+
+
+        add_library(ggml-cuda-gdnchunk OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/gdn-chunk-sm70.cu")
+        target_link_libraries(ggml-cuda-gdnchunk PRIVATE ggml-base)
+        target_include_directories(ggml-cuda-gdnchunk PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/.."
+            "${CMAKE_CURRENT_SOURCE_DIR}/gdn-chunk-sm70"
+            "${CMAKE_CURRENT_SOURCE_DIR}/sm70-vendor")
+        target_compile_options(ggml-cuda-gdnchunk PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;--expt-extended-lambda>")
+        set_target_properties(ggml-cuda-gdnchunk PROPERTIES CUDA_ARCHITECTURES "70" POSITION_INDEPENDENT_CODE ON)
+        target_link_libraries(ggml-cuda PRIVATE $<TARGET_OBJECTS:ggml-cuda-gdnchunk>)
+    endif()
 
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
@@ -189,6 +238,14 @@ if (CUDAToolkit_FOUND)
         if (NCCL_FOUND)
             add_compile_definitions(GGML_USE_NCCL)
             target_link_libraries(ggml-cuda PRIVATE NCCL::NCCL)
+            if (TARGET ggml-cuda-sm70d256)
+
+                target_link_libraries(ggml-cuda-sm70d256 PRIVATE NCCL::NCCL)
+            endif()
+            if (TARGET ggml-cuda-gdnchunk)
+
+                target_link_libraries(ggml-cuda-gdnchunk PRIVATE NCCL::NCCL)
+            endif()
         else()
             message(STATUS "Warning: NCCL not found, performance for multiple CUDA GPUs will be suboptimal")
         endif()

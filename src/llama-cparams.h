@@ -6,10 +6,12 @@
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
+#define LLAMA_MAX_DEVICES 16
 
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
+    uint32_t n_swa_mtp = 0;
     uint32_t n_batch;
     uint32_t n_ubatch;
     uint32_t n_seq_max;
@@ -59,8 +61,23 @@ struct llama_cparams {
     float  moe_cache_cpu_share;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    bool qwen4exp_eagle3_features;
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+
+    int32_t logits_topk        = 0;
+    int32_t logits_topk_shards = 1;
+
+
+
+    int32_t logits_topk_shard_max = 0;
+    int32_t logits_topk_shard_off[LLAMA_MAX_DEVICES] = {0};
+
+    bool    logits_topk_active = false;
+
+
+
+    bool    logits_topk_only   = false;
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;
@@ -73,4 +90,6 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    const llama_model * model_tgt = nullptr;
 };

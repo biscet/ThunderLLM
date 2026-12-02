@@ -210,6 +210,8 @@ extern "C" {
 
     typedef struct { uint8_t bits; } ggml_fp8_e4m3_t;
 
+    GGML_API int64_t     ggml_bf16_to_fp16_row(const ggml_bf16_t *, ggml_fp16_t *, int64_t);
+
     struct ggml_object;
     struct ggml_context;
     struct ggml_cgraph;
@@ -411,10 +413,15 @@ extern "C" {
         GGML_OP_SOLVE_TRI,
         GGML_OP_GATED_DELTA_NET,
         GGML_OP_LIGHTNING_INDEXER,
+        GGML_OP_QSA_SELECT,
+        GGML_OP_QSA_ATTN,
+        GGML_OP_QSA_EXPAND,
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_SEQ_SCATTER,
+        GGML_OP_SEQ_GATHER,
 
         GGML_OP_UNARY,
 
@@ -499,6 +506,12 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+
+        GGML_TENSOR_FLAG_EXPERT_PARALLEL_PARTIAL = 32,
+
+
+
+        GGML_TENSOR_FLAG_EXPERT = 64,
     };
 
     enum ggml_tri_type {
@@ -1334,6 +1347,60 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+
+    enum ggml_mul_mat_id_epilogue {
+        GGML_MUL_MAT_ID_EPILOGUE_NONE   = 0,
+        GGML_MUL_MAT_ID_EPILOGUE_SWIGLU = 1,
+    };
+
+
+
+
+
+
+
+
+
+
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_swiglu(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids);
+
+
+    GGML_API int32_t ggml_mul_mat_id_get_epilogue(const struct ggml_tensor * a);
+
+
+
+
+
+    GGML_API void    ggml_mul_mat_id_set_expert_parallel(struct ggml_tensor * a, bool enabled);
+    GGML_API bool    ggml_mul_mat_id_is_expert_parallel(const struct ggml_tensor * a);
+    GGML_API void    ggml_mul_mat_id_set_expert_offset(struct ggml_tensor * a, int32_t expert_offset);
+    GGML_API int32_t ggml_mul_mat_id_get_expert_offset(const struct ggml_tensor * a);
+
+
+
+    GGML_API void    ggml_mul_mat_id_set_n_expert_total(struct ggml_tensor * a, int32_t n_expert_total);
+    GGML_API int32_t ggml_mul_mat_id_get_n_expert_total(const struct ggml_tensor * a);
+
+
+
+
+
+    GGML_API void    ggml_mul_mat_id_set_layer(struct ggml_tensor * a, int32_t layer);
+    GGML_API int32_t ggml_mul_mat_id_get_layer(const struct ggml_tensor * a);
+    GGML_API void    ggml_mul_mat_id_set_device(struct ggml_tensor * a, int32_t device);
+    GGML_API int32_t ggml_mul_mat_id_get_device(const struct ggml_tensor * a);
+
+
+
+
+
+    GGML_API void    ggml_mul_mat_id_set_assignment(struct ggml_tensor * a, int32_t assignment);
+    GGML_API int32_t ggml_mul_mat_id_get_assignment(const struct ggml_tensor * a);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
@@ -2243,7 +2310,9 @@ extern "C" {
     // q:    [n_embd_k, n_batch, n_head,    ne3 ]
     // k:    [n_embd_k, n_kv,    n_head_kv, ne3 ]
     // v:    [n_embd_v, n_kv,    n_head_kv, ne3 ] !! not transposed !!
-    // mask: [n_kv,     n_batch, ne32,      ne33]
+    // mask: [n_kv,     n_batch, ne32,      ne33] (F16, added to KQ)
+    //   or  [2,        n_batch, ne32,      ne33] (I32 range mask: row i holds [lo, hi), KV column j is visible iff lo <= j < hi, all other columns are -INF;
+    //                                             requires max_bias == 0 and no n_kv_max)
     // res:  [n_embd_v, n_head,  n_batch,   ne3 ] !! permuted !!
     //
     // broadcast:
@@ -2287,6 +2356,27 @@ extern "C" {
     GGML_API void ggml_flash_attn_ext_set_n_kv_max(
             struct ggml_tensor * a,
             int32_t              n_kv_max);
+
+
+
+
+
+
+    GGML_API void ggml_flash_attn_ext_set_q_head_boundary(
+            struct ggml_tensor * a,
+            int32_t              boundary);
+
+    GGML_API int32_t ggml_flash_attn_ext_get_q_head_boundary(
+            const struct ggml_tensor * a);
+
+
+
+    GGML_API void ggml_flash_attn_ext_set_assist_capable(
+            struct ggml_tensor * a,
+            bool                 capable);
+
+    GGML_API bool ggml_flash_attn_ext_get_assist_capable(
+            const struct ggml_tensor * a);
 
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
@@ -2491,6 +2581,82 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    GGML_API struct ggml_tensor * ggml_qsa_select(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * pool_cells,
+        struct ggml_tensor  * pool_idxs,
+        struct ggml_tensor  * tail_idxs,
+        struct ggml_tensor  * pool_rng,
+        float                 head_scale,
+        int32_t               n_top_pool,
+        int32_t               sentinel);
+
+
+
+
+
+
+
+
+    GGML_API struct ggml_tensor * ggml_qsa_select_pool(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * pool_cells,
+        struct ggml_tensor  * pool_rng,
+        float                 head_scale,
+        int32_t               n_top_pool,
+        int32_t               sentinel);
+
+
+
+
+
+
+
+
+    GGML_API struct ggml_tensor * ggml_qsa_expand(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids_pool,
+        struct ggml_tensor  * pool_idxs,
+        struct ggml_tensor  * tail_idxs,
+        int32_t               sentinel);
+
+    // QSA attention: each token attends to the cells that ids lists for it.
+    //
+    // q   [n_embd_k, n_head,    n_tokens]          F32
+    // k   [n_embd_k, n_head_kv, n_kv, n_stream]    K cache (F16 or Q8_0)
+    // v   [n_embd_v, n_head_kv, n_kv, n_stream]    V cache, not transposed
+    // ids [n_sel,    n_tokens]                     I32 cell ids into the token's stream, -1 to skip
+    // res [n_embd_v, n_head,    n_tokens]          F32
+    //
+    // The tokens are split evenly over the streams. Query head h reads KV head h/(n_head/n_head_kv).
+    GGML_API struct ggml_tensor * ggml_qsa_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * ids,
+        float                 scale);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.
@@ -2559,6 +2725,36 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+
+
+
+
+
+
+
+
+
+
+
+    GGML_API struct ggml_tensor * ggml_seq_scatter(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   axis,
+            int64_t               t0,
+            int64_t               n);
+
+    GGML_API struct ggml_tensor * ggml_seq_gather(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   axis,
+            enum ggml_type        type);
+
+
+
+
+
+    GGML_API void ggml_seq_token_share(int64_t T, int64_t n, int64_t j, int64_t * t0, int64_t * nj);
 
     // custom operators
 
@@ -2760,6 +2956,79 @@ extern "C" {
     // If this is not called, or NULL is supplied, everything is output on stderr.
     GGML_API void ggml_log_get(ggml_log_callback * log_callback, void ** user_data);
     GGML_API void ggml_log_set(ggml_log_callback   log_callback, void *  user_data);
+
+
+
+
+
+
+
+
+    GGML_API void ggml_expert_store_set_profile(const char * path);
+
+
+
+    GGML_API void ggml_expert_store_set_dump_path(const char * path);
+
+
+
+
+
+
+    GGML_API int ggml_expert_kind_of_name(const char * name);
+
+
+
+
+
+
+    GGML_API void ggml_expert_store_set_trace_path(const char * path, int size_mib);
+
+
+
+
+
+
+
+
+
+
+
+
+
+    GGML_API uint32_t ggml_expert_assignment_from_proposal(int n_dev, int n_layer, int n_expert);
+
+
+    GGML_API uint32_t ggml_expert_assignment_contiguous(int n_dev, int n_layer, int n_expert, const int64_t * caps);
+
+    GGML_API bool     ggml_expert_assignment_dims(uint32_t table, int * n_dev, int * n_layer, int * n_expert);
+
+    GGML_API int      ggml_expert_assignment_cap(uint32_t table, int dev);
+
+
+
+
+    GGML_API int64_t  ggml_expert_assignment_load_position(uint32_t table, int layer, int expert);
+
+
+
+    GGML_API void     ggml_expert_assignment_activate(uint32_t table, const struct ggml_tensor * const * weights, size_t n_weights);
+
+    GGML_API void     ggml_expert_assignment_release(uint32_t table);
+
+
+
+
+
+    GGML_API uint64_t ggml_expert_store_hash_expert(const void * data, size_t size);
+    GGML_API void     ggml_expert_store_set_source_hash(const char * tensor_name, int64_t expert, uint64_t hash);
+
+    GGML_API void     ggml_expert_store_clear_source_hashes(void);
+
+
+
+
+    GGML_API void ggml_expert_store_set_adaptive_window(int64_t window);
 
     GGML_API struct ggml_tensor * ggml_set_zero(struct ggml_tensor * tensor);
 

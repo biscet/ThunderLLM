@@ -107,6 +107,22 @@ public:
         return pos.size();
     }
 
+
+    const llama_pos * pos_data() const {
+        return pos.data();
+    }
+
+    const seq_set_t * seq_data() const {
+        return seq.data();
+    }
+
+
+    uint32_t seq_n_cells(llama_seq_id seq_id) const {
+        assert(seq_id >= 0 && seq_id < LLAMA_MAX_SEQ);
+
+        return seq_pos[seq_id].size();
+    }
+
     void resize(uint32_t n) {
         pos.resize(n);
         ext.resize(n);
@@ -435,12 +451,7 @@ public:
     }
 
     // number of cells that contain seq_id
-    uint32_t seq_n_cells(llama_seq_id seq_id) const {
-        assert(seq_id >= 0);
-        assert(seq_id < LLAMA_MAX_SEQ);
 
-        return seq_pos[seq_id].size();
-    }
 
     // number of cells that contain seq_id at a position >= p_min
     uint32_t seq_n_cells(llama_seq_id seq_id, llama_pos p_min) const {
@@ -515,6 +526,23 @@ public:
         }
 
         return seq_pos[seq_id].rbegin()->first;
+    }
+
+
+
+    std::vector<uint32_t> seq_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        std::vector<uint32_t> res;
+
+        const auto & sp = seq_pos[seq_id];
+
+        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ++it) {
+            res.push_back(it->second);
+        }
+
+        return res;
     }
 
     // note: call only if the cell is not empty
@@ -696,5 +724,110 @@ private:
         }
     }
 };
+
+
+
+
+
+
+
+
+
+
+
+
+
+static inline bool llama_kv_cells_pos_run_ok(const llama_pos * pos, uint32_t j0, uint32_t j1) {
+    int32_t broken = 0;
+    for (uint32_t j = j0; j < j1; ++j) {
+        broken |= pos[j] != pos[j - 1] + 1;
+    }
+    return !broken;
+}
+
+
+static inline bool llama_kv_cells_pos_empty(const llama_pos * pos, uint32_t j0, uint32_t j1) {
+    int32_t used = 0;
+    for (uint32_t j = j0; j < j1; ++j) {
+        used |= pos[j] != -1;
+    }
+    return !used;
+}
+
+
+
+static inline int64_t llama_kv_cells_ring_oldest(const llama_kv_cells & cells, uint32_t head) {
+    const uint32_t size = cells.size();
+    const uint32_t used = cells.get_used();
+
+    if (size == 0 || used == 0) {
+        return -1;
+    }
+
+    const llama_pos * pos = cells.pos_data();
+
+    head %= size;
+
+
+    const uint32_t e_end = head + (size - used);
+    if (e_end <= size) {
+        if (!llama_kv_cells_pos_empty(pos, head, e_end)) {
+            return -1;
+        }
+    } else if (!llama_kv_cells_pos_empty(pos, head, size) || !llama_kv_cells_pos_empty(pos, 0, e_end - size)) {
+        return -1;
+    }
+
+    const uint32_t oldest = e_end % size;
+
+
+
+
+    if (pos[oldest] < 0) {
+        return -1;
+    }
+    const uint32_t u_end = oldest + used;
+    if (u_end <= size) {
+        if (!llama_kv_cells_pos_run_ok(pos, oldest + 1, u_end)) {
+            return -1;
+        }
+    } else if (!llama_kv_cells_pos_run_ok(pos, oldest + 1, size) || pos[0] != pos[size - 1] + 1 ||
+               !llama_kv_cells_pos_run_ok(pos, 1, u_end - size)) {
+        return -1;
+    }
+
+    return oldest;
+}
+
+
+
+
+
+static inline void llama_kv_cells_ring_window(uint32_t size, uint32_t oldest, uint32_t end, uint32_t n_swa, int32_t * row) {
+    const uint32_t avail = (end + size - oldest) % size + 1;
+    const uint32_t span  = n_swa < avail ? n_swa : avail;
+
+    if (span == 0) {
+        row[0] = 0;
+        row[1] = 0;
+        row[2] = 0;
+        row[3] = 0;
+        return;
+    }
+
+    const uint32_t start = (end + size - (span - 1)) % size;
+
+    if (start <= end) {
+        row[0] = (int32_t) start;
+        row[1] = (int32_t) end + 1;
+        row[2] = 0;
+        row[3] = 0;
+    } else {
+        row[0] = (int32_t) start;
+        row[1] = (int32_t) size;
+        row[2] = 0;
+        row[3] = (int32_t) end + 1;
+    }
+}
 
 using llama_kv_cells_vec = std::vector<llama_kv_cells>;

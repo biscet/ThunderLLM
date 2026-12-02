@@ -252,6 +252,10 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+
+
+    const llama_tokens * text_tokens_or_null() const;
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 

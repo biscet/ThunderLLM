@@ -1,0 +1,17 @@
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1017,8 +1017,12 @@
+ 
+ 
+     if (cparams.pipeline_parallel) {
+-        ggml_backend_sched_set_n_stages(sched.get(), count_layer_devices(model, cparams));
+-        gf_res_pipe.resize(ggml_backend_sched_get_n_stages(sched.get()));
++        const int n_stages = count_layer_devices(model, cparams);
++        // sched_new can retain an allocated scheduler. Initialize its pipeline once.
++        if (ggml_backend_sched_get_n_stages(sched.get()) != n_stages) {
++            ggml_backend_sched_set_n_stages(sched.get(), n_stages);
++        }
++        gf_res_pipe.resize(n_stages);
+     }
+ 
+ 

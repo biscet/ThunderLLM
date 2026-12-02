@@ -676,6 +676,32 @@ uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
 void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
 
+
+
+
+size_t llama_file::drop_page_cache(size_t first, size_t last) {
+#ifdef __linux__
+    const int fd = file_id();
+    if (fd < 0) {
+        return 0;
+    }
+    const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
+    first = first & ~(page_size - 1);
+    last  = std::min((last + page_size - 1) & ~(page_size - 1), size());
+    if (first >= last) {
+        return 0;
+    }
+    if (posix_fadvise(fd, first, last - first, POSIX_FADV_DONTNEED)) {
+        return 0;
+    }
+    return last - first;
+#else
+    GGML_UNUSED(first);
+    GGML_UNUSED(last);
+    return 0;
+#endif
+}
+
 // llama_mmap
 
 #if defined(_POSIX_MAPPED_FILES) || defined(_WIN32)
@@ -704,12 +730,25 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+#ifdef __linux__
+
+    int fd_own = -1;
+#endif
 
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
         int fd = file->file_id();
         int flags = MAP_SHARED;
-        if (numa) { prefetch = 0; }
+
+
+
+
+
+
+
+
+
+        (void) numa;
 #ifdef __linux__
         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
@@ -741,17 +780,29 @@ struct llama_mmap::impl {
                 advise(range.first, range.second, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
             }
         }
-        for (const auto & range : lazy_ranges) {
-            advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
-        }
         if (numa) {
-            if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
-                LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",
+
+
+
+
+
+            if (posix_madvise(addr, file->size(), POSIX_MADV_SEQUENTIAL)) {
+                LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_SEQUENTIAL) failed: %s\n",
                         strerror(errno));
             }
         }
+        for (const auto & range : lazy_ranges) {
+            advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
+        }
 
         mapped_fragments.emplace_back(0, file->size());
+
+#ifdef __linux__
+        fd_own = dup(fd);
+        if (fd_own == -1) {
+            LLAMA_LOG_DEBUG("warning: dup failed: %s, page cache of unmapped fragments will not be released\n", strerror(errno));
+        }
+#endif
     }
 
     static void align_range(size_t * first, size_t * last, size_t page_size) {
@@ -781,9 +832,16 @@ struct llama_mmap::impl {
 
         void * next_page_start = (uint8_t *) addr + first;
 
-        if (munmap(next_page_start, len)) {
+        const int munmap_ret = munmap(next_page_start, len);
+        if (munmap_ret) {
             LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
         }
+#ifdef __linux__
+
+        if (munmap_ret == 0 && fd_own != -1 && posix_fadvise(fd_own, first, len, POSIX_FADV_DONTNEED)) {
+            LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_DONTNEED) failed: %s\n", strerror(errno));
+        }
+#endif
 
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
@@ -802,12 +860,73 @@ struct llama_mmap::impl {
         mapped_fragments = std::move(new_mapped_fragments);
     }
 
+
+    void drop_page_cache(size_t first, size_t last) {
+#ifdef __linux__
+        if (fd_own == -1) {
+            return;
+        }
+        const size_t page_size = sysconf(_SC_PAGESIZE);
+        first = first & ~(page_size - 1);
+        last  = std::min((last + page_size - 1) & ~(page_size - 1), size);
+        if (first >= last) {
+            return;
+        }
+        if (posix_fadvise(fd_own, first, last - first, POSIX_FADV_DONTNEED)) {
+            LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_DONTNEED) failed: %s\n", strerror(errno));
+        }
+#else
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+#endif
+    }
+
+
+
+
+
+    size_t release_page_cache(size_t first, size_t last) {
+#ifdef __linux__
+        if (fd_own == -1) {
+            return 0;
+        }
+        const size_t page_size = sysconf(_SC_PAGESIZE);
+        first = first & ~(page_size - 1);
+        last  = std::min((last + page_size - 1) & ~(page_size - 1), size);
+        if (first >= last) {
+            return 0;
+        }
+
+
+        bool mapped_ok = true;
+        if (madvise((uint8_t *) addr + first, last - first, MADV_DONTNEED)) {
+
+            LLAMA_LOG_WARN("warning: madvise(.., MADV_DONTNEED) failed: %s\n", strerror(errno));
+            mapped_ok = false;
+        }
+        if (posix_fadvise(fd_own, first, last - first, POSIX_FADV_DONTNEED)) {
+            LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_DONTNEED) failed: %s\n", strerror(errno));
+            return 0;
+        }
+        return mapped_ok ? last - first : 0;
+#else
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return 0;
+#endif
+    }
+
     ~impl() {
         for (const auto & frag : mapped_fragments) {
             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
                 LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
             }
         }
+#ifdef __linux__
+        if (fd_own != -1) {
+            close(fd_own);
+        }
+#endif
     }
 #elif defined(_WIN32)
     HANDLE hMapping = nullptr;
@@ -866,6 +985,17 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
+    void drop_page_cache(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+    }
+
+    size_t release_page_cache(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return 0;
+    }
+
     ~impl() {
         if (hMapping) {
             if (addr) {
@@ -896,6 +1026,17 @@ struct llama_mmap::impl {
 
         throw std::runtime_error("mmap not supported");
     }
+
+    void drop_page_cache(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+    }
+
+    size_t release_page_cache(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        return 0;
+    }
 #endif
 
     void * addr;
@@ -908,6 +1049,10 @@ llama_mmap::~llama_mmap() = default;
 
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
+
+void llama_mmap::drop_page_cache(size_t first, size_t last) { pimpl->drop_page_cache(first, last); }
+
+size_t llama_mmap::release_page_cache(size_t first, size_t last) { return pimpl->release_page_cache(first, last); }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 

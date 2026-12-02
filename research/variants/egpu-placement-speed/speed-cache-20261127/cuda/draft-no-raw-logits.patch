@@ -1,0 +1,21 @@
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1673,6 +1673,18 @@
+             /* .dev_features     = */ true,
+             /* .nextn_masked     = */ false,
+         });
++
++        // A different speculative method can share this context and need raw logits.
++        const bool only_dflash2 = std::all_of(params.types.begin(), params.types.end(), [](common_speculative_type type) {
++            return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
++                   type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
++        });
++        // The lattice still reads logits on-device. Only the unused host transfer is omitted.
++        const char * value = std::getenv("QWEN38_DFLASH2_NO_RAW_COPY");
++        if (only_dflash2 && value && std::strcmp(value, "1") == 0) {
++            llama_set_logits_topk_only(this->params.ctx_dft, true);
++            LOG_INF("%s: DFlash2 draft host logits disabled; selector lattice remains active\n", __func__);
++        }
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {

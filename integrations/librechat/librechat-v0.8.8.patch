@@ -1,0 +1,2817 @@
+diff --git a/api/server/controllers/agents/client.js b/api/server/controllers/agents/client.js
+index ae72f09200a7c13d0b0e16da1f431341805df93d..02d6419a90e07a4bdc765f54f11de1f5b5c7a94d 100644
+--- a/api/server/controllers/agents/client.js
++++ b/api/server/controllers/agents/client.js
+@@ -3,6 +3,7 @@ const { logger, MAX_AGENT_EVENT_ACTOR_ENCODING_LENGTH } = require('@librechat/da
+ const { getBufferString, HumanMessage } = require('@librechat/agents/langchain/messages');
+ const {
+   createRun,
++  Tokenizer,
+   isEnabled,
+   checkAccess,
+   buildRunToolSet,
+@@ -2284,6 +2285,12 @@ class AgentClient extends BaseClient {
+   }
+ 
+   async buildMessages(messages, parentMessageId, _buildOptions, opts) {
++    const selectedModel = this.options?.agent?.model || this.options?.req?.body?.model || this.model;
++    const useQwenBudget = selectedModel === 'qwen3.8-27b-q6k';
++    if (useQwenBudget) {
++      // Synchronous formatting otherwise charges UTF-8 bytes while the encoding loads.
++      await Tokenizer.initEncoding(this.getEncoding());
++    }
+     if (this.eventActorContinuation === 'cold') {
+       /** Compatibility was rejected after warm state preparation. Rebuild all
+        * non-checkpointed state from durable history, never from that stale head. */
+@@ -2635,8 +2642,15 @@ class AgentClient extends BaseClient {
+        * quote block this turn prepends. Recounting from the quote-merged memory
+        * copy keeps context accounting accurate (and self-heals stale counts).
+        */
++      // Recount long Qwen user text so previously persisted cold-start estimates heal on reuse.
++      const content = formattedMessage.content;
++      const recountQwenText = useQwenBudget && formattedMessage.role === 'user' &&
++        (typeof content === 'string' ? content.length > 4096 :
++          Array.isArray(content) && content.some((part) =>
++            part?.type === 'text' && typeof part.text === 'string' && part.text.length > 4096));
+       const needsCanonicalTokenCount =
+         !hasDbTokenCount ||
++        recountQwenText ||
+         (this.isVisionModel && (message.image_urls || message.files)) ||
+         (Array.isArray(message.quotes) && message.quotes.length > 0);
+ 
+@@ -5051,7 +5065,11 @@ class AgentClient extends BaseClient {
+       };
+ 
+       this.options.startupTelemetry?.mark('run_input_prepared');
+-      await runAgents(initialMessages);
++      try {
++        await runAgents(initialMessages);
++      } finally {
++        require('./qwen-latency.cjs').mainFinished();
++      }
+ 
+       /**
+        * Surface a completed `skill` tool_call content part per *manually*-
+@@ -6237,4 +6255,5 @@ class AgentClient extends BaseClient {
+ 
+ AgentClient.buildTraceContext = buildTraceContext;
+ 
++require('./qwen-latency.cjs').instrument(AgentClient);
+ module.exports = AgentClient;
+diff --git a/api/server/services/Endpoints/agents/build.js b/api/server/services/Endpoints/agents/build.js
+index 7c5ce99434cad682f3cfe2c165163a615b2c7f70..b975c7a8bd2da4ddbc85b529693a10dec5c23de5 100644
+--- a/api/server/services/Endpoints/agents/build.js
++++ b/api/server/services/Endpoints/agents/build.js
+@@ -1,5 +1,5 @@
+ const { logger } = require('@librechat/data-schemas');
+-const { loadAgent: loadAgentFn } = require('@librechat/api');
++const { loadAgent: loadAgentFn, resolveToolRoleGrants } = require('@librechat/api');
+ const { isAgentsEndpoint, removeNullishValues, Constants } = require('librechat-data-provider');
+ const { getMCPServerTools } = require('~/server/services/Config');
+ const { getAccessibleMCPServers } = require('~/server/services/MCP');
+@@ -7,6 +7,8 @@ const db = require('~/models');
+ 
+ const loadAgent = (params) =>
+   loadAgentFn(params, {
++    resolveToolRoleGrants: () =>
++      resolveToolRoleGrants({ req: params.req, getRoleByName: db.getRoleByName }),
+     getAgent: db.getAgentWithVersionCount,
+     getMCPServerTools,
+     getAccessibleMCPServers,
+diff --git a/api/server/services/ToolService.js b/api/server/services/ToolService.js
+index 51b97957cef4f1082e60cdb865c155a7140255d8..4af8d36293a3340d3ccb74cdc1337986f9f5f200 100644
+--- a/api/server/services/ToolService.js
++++ b/api/server/services/ToolService.js
+@@ -1014,11 +1014,14 @@ async function loadToolDefinitionsWrapper({
+         tokenPreference: 'access_token',
+       }),
+   });
++  const latency = require('../controllers/agents/qwen-latency.cjs');
++  const qwenOptions = latency.deferredOptions(req, agent, deferredToolsEnabled, agent.tool_options);
+   const rememberMCPAvailableTools = (serverName, availableTools) => {
+     if (!availableTools || Object.keys(availableTools).length === 0) {
+       return;
+     }
+     mcpAvailableTools[serverName] = availableTools;
++    latency.deferCatalog(qwenOptions, Object.entries(availableTools).flatMap(([key, entry]) => [key, entry?.function?.name]));
+   };
+ 
+   const createOAuthEmitter = (serverName, index) => {
+@@ -1325,7 +1328,7 @@ async function loadToolDefinitionsWrapper({
+       userId: req.user.id,
+       agentId: agent.id,
+       tools: defsFilteredTools,
+-      toolOptions: agent.tool_options,
++      toolOptions: qwenOptions ?? agent.tool_options,
+       deferredToolsEnabled,
+       programmaticToolsEnabled,
+       codeExecutionEnabled,
+@@ -1426,7 +1429,7 @@ async function loadToolDefinitionsWrapper({
+           userId: req.user.id,
+           agentId: agent.id,
+           tools: defsFilteredTools,
+-          toolOptions: agent.tool_options,
++          toolOptions: qwenOptions ?? agent.tool_options,
+           deferredToolsEnabled,
+           programmaticToolsEnabled,
+           codeExecutionEnabled,
+@@ -1819,13 +1822,16 @@ async function loadAgentTools({
+   /** Build tool registry from MCP tools and create PTC/tool search tools if configured */
+   const deferredToolsEnabled = checkCapability(AgentCapabilities.deferred_tools);
+   const programmaticToolsEnabled = enabledCapabilities.has(AgentCapabilities.programmatic_tools);
++  const latency = require('../controllers/agents/qwen-latency.cjs');
++  const qwenOptions = latency.deferredOptions(req, agent, deferredToolsEnabled, agent.tool_options);
++  latency.deferCatalog(qwenOptions, loadedTools.map(tool => tool.name));
+   const { toolRegistry, toolDefinitions, additionalTools, hasDeferredTools, mcpToolAliases } =
+     await buildToolClassification({
+       loadedTools,
+       userId: req.user.id,
+       agentId: agent.id,
+       provider: agent.provider,
+-      agentToolOptions: agent.tool_options,
++      agentToolOptions: qwenOptions ?? agent.tool_options,
+       gitIdentity: agent.git_identity,
+       deferredToolsEnabled,
+       programmaticToolsEnabled,
+diff --git a/client/src/components/Chat/Input/ChatForm.tsx b/client/src/components/Chat/Input/ChatForm.tsx
+index 17fc2c92fa35c0244bbea5eb3a38feb805b18f53..fa2a75514b9d1b41c4aa2ac1a244b1120c669f12 100644
+--- a/client/src/components/Chat/Input/ChatForm.tsx
++++ b/client/src/components/Chat/Input/ChatForm.tsx
+@@ -60,6 +60,7 @@ import InFlightSteers from './InFlightSteers';
+ import TextareaHeader from './TextareaHeader';
+ import PromptsCommand from './PromptsCommand';
+ import { submitFromComposer } from './submit';
++import ReasoningMenu from './ReasoningMenu';
+ import SkillsCommand from './SkillsCommand';
+ import AudioRecorder from './AudioRecorder';
+ import AutoPlayAudio from './AutoPlayAudio';
+@@ -876,6 +877,11 @@ const ChatForm = memo(function ChatForm({
+                     Array.isArray(conversation?.messages) && conversation.messages.length >= 1
+                   }
+                 />
++                <ReasoningMenu
++                  conversation={conversation}
++                  setConversation={setConversation}
++                  disabled={disableInputs}
++                />
+                 <CodeApprovalMenu
+                   conversation={conversation}
+                   addedConversation={addedConvo}
+@@ -993,6 +999,8 @@ function ChatFormWrapper({
+       conversation?.codeApprovalMode,
+       conversation?.codeEnvironmentMode,
+       conversation?.codeWorkspaces,
++      conversation?.reasoning_effort,
++      conversation?.reasoning_mode,
+       hasMessages,
+     ],
+   );
+diff --git a/client/src/components/Chat/Input/ReasoningMenu.tsx b/client/src/components/Chat/Input/ReasoningMenu.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac35ca83c78a98a410806d9b0510fd5762c2076f
+--- /dev/null
++++ b/client/src/components/Chat/Input/ReasoningMenu.tsx
+@@ -0,0 +1,177 @@
++import { useMemo } from 'react';
++import * as Ariakit from '@ariakit/react';
++import { useQueryClient } from '@tanstack/react-query';
++import { BrainCircuit, Check, ChevronDown } from 'lucide-react';
++import { TooltipAnchor, composerControlClasses } from '@librechat/client';
++import {
++  Constants,
++  QueryKeys,
++  paramSettings,
++  getSettingsKeys,
++  isAgentsEndpoint,
++  getEndpointField,
++  normalizeEndpointName,
++  applyModelAwareDefaults,
++  resolveDropParamsUIKeys,
++} from 'librechat-data-provider';
++import type { TConversation, ReasoningEffort, SettingDefinition } from 'librechat-data-provider';
++import type { SetterOrUpdater } from 'recoil';
++import type { TranslationKeys } from '~/hooks';
++import { useGetEndpointsQuery, useGetStartupConfig } from '~/data-provider';
++import { useAgentsMapContext } from '~/Providers';
++import { useLocalize } from '~/hooks';
++import { cn } from '~/utils';
++
++/** Shares the parameter panel's definitions and the chat's existing persisted
++ * setting. Choosing a tier affects this conversation, not the saved agent. */
++export default function ReasoningMenu({
++  conversation,
++  setConversation,
++  disabled,
++}: {
++  conversation: TConversation | null;
++  setConversation: SetterOrUpdater<TConversation | null>;
++  disabled: boolean;
++}) {
++  const localize = useLocalize();
++  const queryClient = useQueryClient();
++  const agentsMap = useAgentsMapContext();
++  const { data: endpointsConfig = {} } = useGetEndpointsQuery();
++  const { data: startupConfig } = useGetStartupConfig();
++  const menuStore = Ariakit.useMenuStore({ focusLoop: true, placement: 'top-start' });
++  const isOpen = menuStore.useState('open');
++  const agent = isAgentsEndpoint(conversation?.endpoint)
++    ? agentsMap?.[conversation?.agent_id ?? '']
++    : undefined;
++  const provider = agent?.provider ?? conversation?.endpoint ?? '';
++  const model = agent?.model ?? conversation?.model ?? '';
++
++  const setting = useMemo(() => {
++    const endpointType = getEndpointField(endpointsConfig, provider, 'type');
++    const customParams = endpointsConfig[provider]?.customParams;
++    if (endpointType === 'custom' && !customParams?.reasoningFormat) {
++      return undefined;
++    }
++    if (customParams?.reasoningFormat === 'disabled') {
++      return undefined;
++    }
++    const [combinedKey, endpointKey] = getSettingsKeys(endpointType ?? provider, model);
++    const parameterEndpoint = customParams?.defaultParamsEndpoint ?? endpointKey;
++    const definitions = paramSettings[combinedKey] ?? paramSettings[parameterEndpoint] ?? [];
++    const dropMap = startupConfig?.endpointsDropParamsMap;
++    const entry = dropMap?.[provider] ?? dropMap?.[normalizeEndpointName(provider)];
++    const dropped = Array.isArray(entry) ? entry : entry?.[model];
++    if (resolveDropParamsUIKeys(dropped, parameterEndpoint).has('reasoning_effort')) {
++      return undefined;
++    }
++    const base = applyModelAwareDefaults(
++      definitions,
++      parameterEndpoint,
++      model,
++      endpointsConfig[provider]?.responsesApiRouting,
++    ).find((definition) => definition.key === 'reasoning_effort');
++    const override = customParams?.paramDefinitions?.find(
++      (definition) => definition.key === 'reasoning_effort',
++    );
++    return base ? ({ ...base, ...override } as SettingDefinition) : undefined;
++  }, [endpointsConfig, startupConfig, provider, model]);
++
++  if (!setting?.options?.length || conversation == null) {
++    return null;
++  }
++  const options = setting.options.filter((option): option is string => typeof option === 'string');
++  const agentParameters = agent?.model_parameters;
++  const savedEffort =
++    agentParameters &&
++    'reasoning_effort' in agentParameters &&
++    typeof agentParameters.reasoning_effort === 'string'
++      ? agentParameters.reasoning_effort
++      : '';
++  const selected = conversation.reasoning_effort ?? savedEffort;
++  const label = (value: string) =>
++    value === 'none'
++      ? localize('com_ui_off')
++      : localize((setting.enumMappings?.[value] ?? 'com_ui_auto') as TranslationKeys);
++  const heading = localize('com_endpoint_thinking');
++  const enforced = startupConfig?.modelSpecs?.enforce === true;
++
++  const selectEffort = (effort: string) => {
++    if (!options.includes(effort) || disabled || enforced) {
++      return;
++    }
++    const reasoning_effort = effort as ReasoningEffort;
++    setConversation((current) => (current == null ? current : { ...current, reasoning_effort }));
++    const conversationId = conversation.conversationId;
++    if (conversationId && conversationId !== Constants.NEW_CONVO) {
++      queryClient.setQueryData<TConversation>(
++        [QueryKeys.conversation, conversationId],
++        (cached) => ({
++          ...(cached ?? conversation),
++          reasoning_effort,
++        }),
++      );
++    }
++  };
++
++  return (
++    <Ariakit.MenuProvider store={menuStore}>
++      <TooltipAnchor
++        description={localize('com_endpoint_reasoning_effort')}
++        disabled={isOpen}
++        render={
++          <Ariakit.MenuButton
++            disabled={disabled || enforced}
++            data-testid="reasoning-menu"
++            aria-label={`${heading}: ${label(selected)}`}
++            className={cn(
++              composerControlClasses(),
++              'min-w-0 max-w-full px-2.5 md:px-theme-normal',
++              isOpen && 'bg-surface-hover',
++              (disabled || enforced) && 'cursor-not-allowed opacity-50',
++            )}
++          />
++        }
++      >
++        <BrainCircuit className="size-4 shrink-0 text-text-secondary" aria-hidden="true" />
++        <span className="min-w-0 truncate">
++          {heading}: {label(selected)}
++        </span>
++        <ChevronDown className="size-3 shrink-0 text-text-secondary" aria-hidden="true" />
++      </TooltipAnchor>
++      <Ariakit.Menu
++        portal={true}
++        gutter={8}
++        unmountOnHide={true}
++        className="z-50 flex min-w-56 max-w-[calc(100vw-2rem)] flex-col overflow-y-auto rounded-xl border border-border-light bg-presentation p-1.5 shadow-lg"
++      >
++        <Ariakit.MenuHeading
++          render={<div />}
++          className="px-2.5 py-1.5 text-xs font-medium text-text-secondary"
++        >
++          {localize('com_endpoint_reasoning_effort')}
++        </Ariakit.MenuHeading>
++        {options.map((effort) => (
++          <Ariakit.MenuItemRadio
++            key={effort}
++            name="reasoning_effort"
++            value={effort}
++            checked={selected === effort}
++            hideOnClick={true}
++            onChange={() => selectEffort(effort)}
++            className={cn(
++              'flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-sm text-text-primary outline-none',
++              'hover:bg-surface-hover data-[active-item]:bg-surface-hover',
++              selected === effort && 'bg-surface-active-alt',
++            )}
++          >
++            {label(effort)}
++            {selected === effort && <Check className="size-4" aria-hidden="true" />}
++          </Ariakit.MenuItemRadio>
++        ))}
++        <p className="max-w-64 px-2.5 py-2 text-xs text-text-secondary">
++          {localize('com_ui_reasoning_effort_hint')}
++        </p>
++      </Ariakit.Menu>
++    </Ariakit.MenuProvider>
++  );
++}
+diff --git a/client/src/components/Chat/Input/__tests__/ReasoningMenu.spec.tsx b/client/src/components/Chat/Input/__tests__/ReasoningMenu.spec.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..5510bfd20baa2c2dda57e1831c0aea020856a4aa
+--- /dev/null
++++ b/client/src/components/Chat/Input/__tests__/ReasoningMenu.spec.tsx
+@@ -0,0 +1,172 @@
++import { useState } from 'react';
++import userEvent from '@testing-library/user-event';
++import { render, screen } from '@testing-library/react';
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
++import { QueryKeys, EModelEndpoint, ReasoningEffort } from 'librechat-data-provider';
++import type { TConversation } from 'librechat-data-provider';
++import ReasoningMenu from '../ReasoningMenu';
++
++const mockSetConversation = jest.fn();
++const mockEndpoints = jest.fn();
++const mockStartup = jest.fn();
++const mockAgents = jest.fn();
++
++jest.mock('~/hooks', () => ({ useLocalize: () => (key: string) => key }));
++jest.mock('~/Providers', () => ({ useAgentsMapContext: () => mockAgents() }));
++jest.mock('~/data-provider', () => ({
++  useGetEndpointsQuery: () => ({ data: mockEndpoints() }),
++  useGetStartupConfig: () => ({ data: mockStartup() }),
++}));
++
++const conversation: TConversation = {
++  title: 'Reasoning',
++  createdAt: '2026-11-24T00:00:00.000Z',
++  updatedAt: '2026-11-24T00:00:00.000Z',
++  conversationId: 'reasoning-chat',
++  endpoint: 'Bifrost' as EModelEndpoint,
++  model: 'Whittle',
++  reasoning_effort: ReasoningEffort.high,
++};
++
++describe('ReasoningMenu', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++    mockAgents.mockReturnValue({});
++    mockStartup.mockReturnValue({});
++    mockEndpoints.mockReturnValue({
++      Bifrost: {
++        type: 'custom',
++        customParams: { defaultParamsEndpoint: 'custom', reasoningFormat: 'reasoning_effort' },
++      },
++    });
++  });
++
++  function mount(record = conversation, disabled = false) {
++    const client = new QueryClient();
++    render(
++      <QueryClientProvider client={client}>
++        <ReasoningMenu
++          conversation={record}
++          setConversation={mockSetConversation}
++          disabled={disabled}
++        />
++      </QueryClientProvider>,
++    );
++    return client;
++  }
++
++  it('turns reasoning off with the explicit none value and updates the navigation cache', async () => {
++    const client = mount();
++    await userEvent.click(screen.getByTestId('reasoning-menu'));
++    await userEvent.click(await screen.findByRole('menuitemradio', { name: 'com_ui_off' }));
++    const expected = { ...conversation, reasoning_effort: 'none' };
++    expect(mockSetConversation.mock.calls[0][0](conversation)).toEqual(expected);
++    expect(client.getQueryData([QueryKeys.conversation, conversation.conversationId])).toEqual(
++      expected,
++    );
++  });
++
++  it('uses the saved agent provider and changes only the conversation override', async () => {
++    mockAgents.mockReturnValue({ test: { provider: 'Bifrost', model: 'Whittle' } });
++    const record = {
++      ...conversation,
++      endpoint: EModelEndpoint.agents,
++      agent_id: 'test',
++      reasoning_effort: undefined,
++    };
++    mount(record);
++    await userEvent.click(screen.getByTestId('reasoning-menu'));
++    await userEvent.click(await screen.findByRole('menuitemradio', { name: 'com_ui_low' }));
++    expect(mockSetConversation.mock.calls[0][0](record)).toEqual({
++      ...record,
++      reasoning_effort: 'low',
++    });
++  });
++
++  it('honors administrator-defined effort choices', async () => {
++    const endpoints = mockEndpoints();
++    endpoints.Bifrost.customParams.paramDefinitions = [
++      { key: 'reasoning_effort', options: ['none', 'high'] },
++    ];
++    mount();
++    await userEvent.click(screen.getByTestId('reasoning-menu'));
++    expect(await screen.findAllByRole('menuitemradio')).toHaveLength(2);
++    expect(screen.queryByRole('menuitemradio', { name: 'com_ui_low' })).not.toBeInTheDocument();
++  });
++
++  it('uses only the original Qwen3.8 tiers and persists its native xhigh value', async () => {
++    const record = {
++      ...conversation,
++      model: 'qwen3.8-27b-q6k',
++      reasoning_effort: ReasoningEffort.medium,
++    };
++    mount(record);
++    await userEvent.click(screen.getByTestId('reasoning-menu'));
++    expect(await screen.findAllByRole('menuitemradio')).toHaveLength(5);
++    expect(screen.queryByRole('menuitemradio', { name: 'com_ui_high' })).not.toBeInTheDocument();
++    expect(screen.queryByRole('menuitemradio', { name: 'com_ui_max' })).not.toBeInTheDocument();
++    await userEvent.click(screen.getByRole('menuitemradio', { name: 'com_ui_xhigh' }));
++    expect(mockSetConversation.mock.calls[0][0](record)).toEqual({
++      ...record,
++      reasoning_effort: 'xhigh',
++    });
++  });
++
++  it('hides a disabled or dropped reasoning parameter', () => {
++    mockStartup.mockReturnValue({ endpointsDropParamsMap: { Bifrost: ['reasoning_effort'] } });
++    mount();
++    expect(screen.queryByTestId('reasoning-menu')).not.toBeInTheDocument();
++  });
++
++  it('does not advertise reasoning on an unconfigured custom endpoint', () => {
++    mockEndpoints.mockReturnValue({ Bifrost: { type: 'custom' } });
++    mount();
++    expect(screen.queryByTestId('reasoning-menu')).not.toBeInTheDocument();
++  });
++
++  it('disables changes while inputs are disabled', () => {
++    mount(conversation, true);
++    expect(screen.getByTestId('reasoning-menu')).toBeDisabled();
++  });
++
++  it('updates the visible selection and supports switching back from off', async () => {
++    function Chat() {
++      const [record, setRecord] = useState<TConversation | null>(conversation);
++      return <ReasoningMenu conversation={record} setConversation={setRecord} disabled={false} />;
++    }
++    render(
++      <QueryClientProvider client={new QueryClient()}>
++        <Chat />
++      </QueryClientProvider>,
++    );
++    await userEvent.click(screen.getByTestId('reasoning-menu'));
++    await userEvent.click(await screen.findByRole('menuitemradio', { name: 'com_ui_off' }));
++    expect(screen.getByTestId('reasoning-menu')).toHaveAccessibleName(
++      'com_endpoint_thinking: com_ui_off',
++    );
++    await userEvent.click(screen.getByTestId('reasoning-menu'));
++    await userEvent.click(await screen.findByRole('menuitemradio', { name: 'com_ui_low' }));
++    expect(screen.getByTestId('reasoning-menu')).toHaveAccessibleName(
++      'com_endpoint_thinking: com_ui_low',
++    );
++  });
++
++  it('displays an agent default until the conversation explicitly overrides it', () => {
++    mockAgents.mockReturnValue({
++      test: {
++        provider: 'Bifrost',
++        model: 'Whittle',
++        model_parameters: { reasoning_effort: 'low' },
++      },
++    });
++    mount({
++      ...conversation,
++      endpoint: EModelEndpoint.agents,
++      agent_id: 'test',
++      reasoning_effort: undefined,
++    });
++    expect(screen.getByTestId('reasoning-menu')).toHaveAccessibleName(
++      'com_endpoint_thinking: com_ui_low',
++    );
++  });
++});
+diff --git a/client/src/locales/en/translation.json b/client/src/locales/en/translation.json
+index 2d81936fa7c9edd67cfe058b9a5e6648ec718196..efdec6d12791166ad0da8d377e7d9b0dd360fa05 100644
+--- a/client/src/locales/en/translation.json
++++ b/client/src/locales/en/translation.json
+@@ -3057,5 +3057,6 @@
+   "com_insights_invalid_date_range": "Choose an end date after the start date, within {{days}} days.",
+   "com_insights_sparkline_accessibility": "{{label}} over time",
+   "com_nav_mobile_drawer_strip": "Show chat beside the sidebar on mobile",
+-  "com_nav_mobile_drawer_strip_info": "The sidebar stops short of the edge so a strip of the conversation stays visible. Tapping it closes the sidebar."
++  "com_nav_mobile_drawer_strip_info": "The sidebar stops short of the edge so a strip of the conversation stays visible. Tapping it closes the sidebar.",
++  "com_ui_reasoning_effort_hint": "Choosing an effort level turns reasoning on. Higher levels allow more time and tokens."
+ }
+diff --git a/client/src/locales/ru/translation.json b/client/src/locales/ru/translation.json
+index 61ca46e97d6287a4a0c4aab028ccd8cdc010b8aa..4bf6392275ed217ebfae35d233907ece60efb4b6 100644
+--- a/client/src/locales/ru/translation.json
++++ b/client/src/locales/ru/translation.json
+@@ -1300,5 +1300,6 @@
+   "com_ui_zoom_in": "Увеличить",
+   "com_ui_zoom_level": "Масштаб",
+   "com_ui_zoom_out": "Уменьшить",
+-  "com_user_message": "Вы"
++  "com_user_message": "Вы",
++  "com_ui_reasoning_effort_hint": "Выбор бюджета включает рассуждения. Чем он выше, тем больше времени и токенов может потратить модель."
+ }
+diff --git a/packages/api/src/agents/__tests__/initialize.test.ts b/packages/api/src/agents/__tests__/initialize.test.ts
+index 488c68007e28c15a94a7913a38c4f5607abdef51..3d7a38a4b81f567a0ea284db90a59006bdb95468 100644
+--- a/packages/api/src/agents/__tests__/initialize.test.ts
++++ b/packages/api/src/agents/__tests__/initialize.test.ts
+@@ -48,7 +48,7 @@ import {
+   AgentCapabilities,
+   configSchema,
+ } from 'librechat-data-provider';
+-import type { IMongoFile } from '@librechat/data-schemas';
++import type { AppConfig, IMongoFile } from '@librechat/data-schemas';
+ import type { Agent, TFile } from 'librechat-data-provider';
+ import type { ServerRequest, InitializeResultBase, EndpointTokenConfig } from '~/types';
+ import type { InitializeAgentDbMethods } from '../initialize';
+@@ -956,6 +956,61 @@ describe('initializeAgent — custom provider token lookup', () => {
+   });
+ });
+ 
++describe('initializeAgent — authorized host presearch', () => {
++  beforeEach(() => jest.clearAllMocks());
++
++  it.each([
++    { allowed: true, selected: true, root: true, capability: true, expected: true },
++    { allowed: false, selected: true, root: true, capability: true, expected: false },
++    { allowed: true, selected: false, root: true, capability: true, expected: false },
++    { allowed: true, selected: true, root: false, capability: true, expected: false },
++    { allowed: true, selected: true, root: true, capability: false, expected: false },
++  ])(
++    'admits only explicit root search with both grants (%j)',
++    async ({ allowed, selected, root, capability, expected }) => {
++      const name = 'web_search_exa_mcp_exa';
++      const loadedTool = { name, toolType: 'mcp', serverName: 'exa' };
++      const { agent, req, res, loadTools, db } = createMocks({
++        loadedToolDefinitions: [loadedTool],
++      });
++      req.body = Object.assign(
++        { parentMessageId: String(Constants.NO_PARENT) },
++        {
++          text: 'Which version of the sample specification defines operation A?',
++          ephemeralAgent: { web_search: selected },
++        },
++      );
++      req.config = {
++        webSearch: {
++          mcpServer: 'exa',
++          mcpFirstQuery: {
++            toolName: 'web_search_exa',
++            queryKey: 'query',
++            presearch: { enabled: true },
++          },
++        },
++        endpoints: { agents: { capabilities: capability ? [AgentCapabilities.web_search] : [] } },
++      } as AppConfig;
++      const resolveWebSearchGrant = jest.fn().mockResolvedValue(allowed);
++      const result = await initializeAgent(
++        {
++          req,
++          res,
++          agent,
++          loadTools,
++          allowedProviders: new Set([Providers.OPENAI]),
++          isInitialAgent: root,
++          resolveWebSearchGrant,
++        },
++        db,
++      );
++      expect(Boolean(result.presearchPlan)).toBe(expected);
++      expect(resolveWebSearchGrant).toHaveBeenCalledTimes(selected && root && capability ? 1 : 0);
++      expect(agent).not.toHaveProperty('presearchPlan');
++    },
++  );
++});
++
+ describe('initializeAgent — provider web_search precedence', () => {
+   const nativeWebSearchTool = {
+     type: 'web_search_20250305',
+diff --git a/packages/api/src/agents/__tests__/run-summarization.test.ts b/packages/api/src/agents/__tests__/run-summarization.test.ts
+index dfb662bbae906472399835c0957654b67cf8a68b..1c0c8b666f8e564b6080c5b0bb22367ad409d906 100644
+--- a/packages/api/src/agents/__tests__/run-summarization.test.ts
++++ b/packages/api/src/agents/__tests__/run-summarization.test.ts
+@@ -4879,6 +4879,70 @@ describe('ask_user_question run wiring', () => {
+ // ---------------------------------------------------------------------------
+ // summarizeOnly resolution (manual compaction)
+ // ---------------------------------------------------------------------------
++describe('host presearch run isolation', () => {
++  const presearchPlan = {
++    toolName: 'search_mcp_exa',
++    queryKey: 'query',
++    args: { query: 'Test question' },
++  };
++  const configuration = (input?: AgentInputs) =>
++    (input?.clientOptions as { configuration?: OpenAIConfiguration } | undefined)?.configuration;
++
++  it('wraps only the primary root and gives self-spawn its original transport', async () => {
++    const fetch = jest.fn(async () => Response.json({}));
++    const parameters = {
++      model: 'Whittle',
++      configuration: { fetch, baseURL: 'https://model.invalid/v1' },
++    };
++    const agents = await callAndCapture({
++      agents: [
++        makeAgent({
++          id: 'root',
++          presearchPlan,
++          model_parameters: parameters,
++          subagents: { enabled: true, allowSelf: true },
++          subagentAgentConfigs: [
++            makeAgent({ id: 'child', presearchPlan, model_parameters: parameters }),
++          ],
++        }),
++        makeAgent({ id: 'handoff', presearchPlan, model_parameters: parameters }),
++      ],
++    });
++    const root = agents[0] as unknown as AgentInputs;
++    const handoff = agents[1] as unknown as AgentInputs;
++    expect(configuration(root)?.fetch).not.toBe(fetch);
++    expect(configuration(handoff)?.fetch).toBe(fetch);
++    const children = root.subagentConfigs as Array<{ agentInputs?: AgentInputs }>;
++    expect(children).toHaveLength(2);
++    expect(configuration(children[0].agentInputs)?.fetch).toBe(fetch);
++    expect(configuration(children[1].agentInputs)?.fetch).toBe(fetch);
++    expect(parameters.configuration.fetch).toBe(fetch);
++    expect(
++      (root.summarizationConfig?.parameters?.configuration as OpenAIConfiguration)?.fetch,
++    ).not.toBe(configuration(root)?.fetch);
++  });
++
++  it.each([{ summarizeOnly: true }, { sessionStartSource: 'resume' as const }])(
++    'does not presearch on summary/resume (%j)',
++    async (extra) => {
++      const fetch = jest.fn(async () => Response.json({}));
++      await createRun({
++        agents: [
++          makeAgent({
++            presearchPlan,
++            model_parameters: { model: 'Whittle', configuration: { fetch } },
++          }),
++        ] as never,
++        signal: new AbortController().signal,
++        ...extra,
++      });
++      const inputs = (Run.create as jest.Mock).mock.calls[0][0].graphConfig
++        .agents[0] as AgentInputs;
++      expect(configuration(inputs)?.fetch).toBe(fetch);
++    },
++  );
++});
++
+ describe('summarizeOnly resolution', () => {
+   it('is absent on an ordinary run', async () => {
+     const agents = await callAndCapture();
+diff --git a/packages/api/src/agents/handlers.ts b/packages/api/src/agents/handlers.ts
+index 5b34cf83c17681684166e71755cb6a7504e1fe0e..ddfb5d547b012be3200f2c149dc607d3ad264552 100644
+--- a/packages/api/src/agents/handlers.ts
++++ b/packages/api/src/agents/handlers.ts
+@@ -133,6 +133,7 @@ import {
+   INTENT_ARG,
+ } from './intent';
+ import { buildSkillPrimeMessage, isSkillFilePath, SKILL_FILE_PREFIX } from './skills';
++import { createFirstSearchQueryGuard, appendFirstSearchQueryAudit } from './search';
+ import { resolveCallerCapabilityProjectionSnapshot } from './callerCapabilities';
+ import { formatEditConflict, parseEditConflict } from '~/code/edits';
+ import { BACKGROUND_TOOL_INVOCATION_CONFIG_KEY } from './invocation';
+@@ -5776,6 +5777,7 @@ function createSkillFilesHandoff(
+ }
+ 
+ export function createToolExecuteHandler(options: ToolExecuteOptions): EventHandler {
++  const firstSearchQueryGuard = createFirstSearchQueryGuard();
+   const {
+     runSignal: hostRunSignal,
+     foregroundRunId,
+@@ -7710,12 +7712,27 @@ export function createToolExecuteHandler(options: ToolExecuteOptions): EventHand
+                       stripIntentForInvoke(foregroundArgs, tool),
+                       tool,
+                     );
++                    const searchRequest = mergedConfigurable?.req as ServerRequest | undefined;
++                    const firstSearch = firstSearchQueryGuard.prepare({
++                      settings: searchRequest?.config?.webSearch,
++                      requestBody: searchRequest?.body,
++                      tool,
++                      toolCallId: tc.id,
++                      args: normalizedArgs,
++                      isRoot:
++                        executionContext == null &&
++                        (eventRunId == null ||
++                          foregroundRunId == null ||
++                          eventRunId === foregroundRunId),
++                    });
++                    normalizedArgs = firstSearch.args;
+                     const filtered = filteredToolArgumentsResult(
+                       tc,
+                       mergedConfigurable?.req as ServerRequest | undefined,
+                       normalizedArgs,
+                     );
+                     if (filtered != null) {
++                      firstSearchQueryGuard.release(tc.id);
+                       return filtered;
+                     }
+                     const result = await tool.invoke(normalizedArgs, {
+@@ -7730,6 +7747,7 @@ export function createToolExecuteHandler(options: ToolExecuteOptions): EventHand
+                        *  intentionally use their own controller instead. */
+                       ...(runSignal != null && { signal: runSignal }),
+                     } as Record<string, unknown>);
++                    firstSearchQueryGuard.commit(tc.id);
+ 
+                     /* Only sandbox-bound calls carry a runtime session hint, so
+                      * this refreshes the prewarm module's warm window without
+@@ -7745,11 +7763,13 @@ export function createToolExecuteHandler(options: ToolExecuteOptions): EventHand
+                     // the tool resolved but *before* downstream consumers
+                     // (model context, SSE forwarding, persistence) see it.
+                     // Non-code-execution tools pass through unchanged.
+-                    const cleanedContent =
++                    const cleanedContent = appendFirstSearchQueryAudit(
+                       isCodeSessionAwareToolCall(tc.name, mergedConfigurable) &&
+-                      typeof result.content === 'string'
++                        typeof result.content === 'string'
+                         ? cleanCodeToolOutput(result.content)
+-                        : result.content;
++                        : result.content,
++                      firstSearch.audit,
++                    );
+                     const filteredOutput = filteredToolOutputResult(
+                       tc,
+                       mergedConfigurable?.req as ServerRequest | undefined,
+@@ -7819,6 +7839,7 @@ export function createToolExecuteHandler(options: ToolExecuteOptions): EventHand
+                       status: 'success' as const,
+                     };
+                   } catch (toolError) {
++                    firstSearchQueryGuard.release(tc.id);
+                     if (toolError instanceof ContentFilterError) {
+                       logger.error(`[ON_TOOL_EXECUTE] Tool ${tc.name} error`, {
+                         name: toolError.name,
+diff --git a/packages/api/src/agents/initialize.ts b/packages/api/src/agents/initialize.ts
+index cd192e7e06a38fb1fa1367ceabc4d45eeef61490..d6b29f6b25ec172e75600895297c2c71d0ac963b 100644
+--- a/packages/api/src/agents/initialize.ts
++++ b/packages/api/src/agents/initialize.ts
+@@ -62,6 +62,7 @@ import type { TextContentFragment } from '../protection/types';
+ import type { CheckAccessParams } from '../middleware/access';
+ import type { MCPToolAlias } from '~/tools/classification';
+ import type { AgentExecutionContext } from './runtime';
++import type { PresearchPlan } from './presearch';
+ import {
+   injectSkillCatalog,
+   resolveSkillCatalog,
+@@ -123,6 +124,7 @@ import { PARTIAL_RESOLVED_CONVERSATION } from './guard';
+ import { applyBackgroundToolCalls } from './background';
+ import { applyTurnDelivery } from './files/delivery';
+ import { generateArtifactsPrompt } from '~/prompts';
++import { createPresearchPlan } from './presearch';
+ import { getProviderConfig } from '~/endpoints';
+ import { primeResources } from './resources';
+ 
+@@ -610,6 +612,8 @@ function resolveProviderToolConflicts({
+  * Extended agent type with additional fields needed after initialization
+  */
+ export type InitializedAgent = Agent & {
++  /** Authorized host planning for this request only; never persisted on the saved agent. */
++  presearchPlan?: PresearchPlan;
+   /** Request-resolved Azure identity for self-summarization; never persisted on the agent. */
+   azureOptions?: InitializeResultBase['azureOptions'];
+   tools: GenericTool[];
+@@ -2490,8 +2494,34 @@ export async function initializeAgent(
+       .map((toolDefinition) => toolDefinition.name),
+   );
+ 
++  let presearchPlan =
++    appConfig?.webSearch?.mcpFirstQuery?.presearch?.enabled === true
++      ? createPresearchPlan({
++          settings: appConfig.webSearch,
++          requestBody: runtime.requestBody,
++          tools: [...(tools ?? []), ...(toolDefinitions ?? [])],
++          isRoot:
++            isInitialAgent &&
++            (appConfig?.endpoints?.agents?.capabilities?.includes(AgentCapabilities.web_search) ??
++              true),
++        })
++      : undefined;
++  if (
++    presearchPlan &&
++    (!(params.resolveWebSearchGrant || db.getRoleByName) ||
++      !(await resolveWebSearchGrant({
++        req: params.req as Request | undefined,
++        user,
++        resolve: params.resolveWebSearchGrant,
++        getRoleByName: db.getRoleByName,
++      })))
++  ) {
++    presearchPlan = undefined;
++  }
++
+   const initializedAgent: InitializedAgent = {
+     ...agent,
++    presearchPlan,
+     azureOptions: options.azureOptions,
+     resendFiles,
+     imageDetail,
+diff --git a/packages/api/src/agents/load.ts b/packages/api/src/agents/load.ts
+index 7ae16333b5a8cdb1129b5934b4ede3619f7827ce..3a624eb44a8aa99b2ca1304a69ba320ae70ae8f7 100644
+--- a/packages/api/src/agents/load.ts
++++ b/packages/api/src/agents/load.ts
+@@ -2,6 +2,7 @@ import { logger } from '@librechat/data-schemas';
+ import {
+   Tools,
+   Constants,
++  AgentCapabilities,
+   isAgentsEndpoint,
+   isEphemeralAgentId,
+   getEphemeralSender,
+@@ -15,6 +16,7 @@ import type {
+   Agent,
+ } from 'librechat-data-provider';
+ import type { AppConfig } from '@librechat/data-schemas';
++import type { ToolRoleGrants } from '~/tools/rolePermissions';
+ import type { ParsedServerConfig } from '~/mcp/types';
+ import {
+   requiresEphemeralUserConnection,
+@@ -31,6 +33,7 @@ const { mcp_all, mcp_delimiter } = Constants;
+ type ModelParametersWithPromptPrefix = AgentModelParameters & { promptPrefix?: string | null };
+ 
+ export interface LoadAgentDeps {
++  resolveToolRoleGrants?: () => Promise<ToolRoleGrants>;
+   /** Resolves the agent without its `versions` history; `version` carries the count. */
+   getAgent: (searchParameter: {
+     id: string;
+@@ -49,6 +52,21 @@ export interface LoadAgentDeps {
+   ) => Promise<Record<string, ParsedServerConfig>>;
+ }
+ 
++async function canRouteWebSearch(
++  req: LoadAgentParams['req'],
++  deps: LoadAgentDeps,
++): Promise<boolean> {
++  const capabilities = req.config?.endpoints?.agents?.capabilities;
++  if (capabilities && !capabilities.includes(AgentCapabilities.web_search)) {
++    return false;
++  }
++  try {
++    return (await deps.resolveToolRoleGrants?.())?.webSearch === true;
++  } catch {
++    return false;
++  }
++}
++
+ export interface LoadAgentParams {
+   req: {
+     user?: { id?: string; role?: string };
+@@ -94,6 +112,11 @@ export async function loadEphemeralAgent(
+       mcpServers.add(mcpServer);
+     }
+   }
++  const webSearchEnabled = ephemeralAgent?.web_search ?? modelSpec?.webSearch;
++  const searchMCPServer = req.config?.webSearch?.mcpServer;
++  if (webSearchEnabled === true && searchMCPServer && (await canRouteWebSearch(req, deps))) {
++    mcpServers.add(searchMCPServer);
++  }
+   /** Publish the servers this request will actually use back onto the body. The
+    *  instruction path reads `req.body.ephemeralAgent.mcp` directly and prefers
+    *  it over the agent's tools, so it would otherwise both inject a hidden
+@@ -108,7 +131,7 @@ export async function loadEphemeralAgent(
+   if (ephemeralAgent?.file_search === true || modelSpec?.fileSearch === true) {
+     tools.push(Tools.file_search);
+   }
+-  if (ephemeralAgent?.web_search === true || modelSpec?.webSearch === true) {
++  if (webSearchEnabled === true && !searchMCPServer) {
+     tools.push(Tools.web_search);
+   }
+   if (ephemeralAgent?.memory === true || modelSpec?.memory === true) {
+@@ -246,5 +269,17 @@ export async function loadAgent(
+   }
+ 
+   agent.version ??= agent.versions?.length ?? 0;
++  const searchMCPServer = req.config?.webSearch?.mcpServer;
++  if (searchMCPServer && agent.tools?.includes(Tools.web_search)) {
++    const searchTools = (await canRouteWebSearch(req, deps))
++      ? [`${mcp_all}${mcp_delimiter}${searchMCPServer}`]
++      : [];
++    return {
++      ...agent,
++      tools: Array.from(
++        new Set([...agent.tools.filter((tool) => tool !== Tools.web_search), ...searchTools]),
++      ),
++    };
++  }
+   return agent;
+ }
+diff --git a/packages/api/src/agents/presearch.spec.ts b/packages/api/src/agents/presearch.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9021c2c016c7d2f3425043aae2be4c61117f516
+--- /dev/null
++++ b/packages/api/src/agents/presearch.spec.ts
+@@ -0,0 +1,303 @@
++import { z } from 'zod';
++import { Constants } from 'librechat-data-provider';
++import { Providers, initializeModel } from '@librechat/agents';
++import { tool as createTool } from '@librechat/agents/langchain/tools';
++import { HumanMessage, ToolMessage } from '@librechat/agents/langchain/messages';
++import type { ToolExecuteResult } from '@librechat/agents';
++import {
++  PRESEARCH_NOTICE,
++  createPresearchPlan,
++  createPresearchFetch,
++  withoutPresearchFetch,
++} from './presearch';
++import { createToolExecuteHandler } from './handlers';
++
++const question = 'Where is the synthetic sample specification for component A?';
++const name = 'web_search_exa_mcp_exa';
++const settings = {
++  mcpServer: 'exa',
++  mcpFirstQuery: {
++    toolName: 'web_search_exa',
++    queryKey: 'query',
++    presearch: { enabled: true, extraArgs: { numResults: 5, objective: PRESEARCH_NOTICE } },
++  },
++};
++const requestBody = {
++  text: question,
++  parentMessageId: Constants.NO_PARENT,
++  ephemeralAgent: { web_search: true },
++};
++const tool = {
++  type: 'function' as const,
++  function: {
++    name,
++    description: 'Search the web',
++    parameters: {
++      type: 'object',
++      properties: {
++        query: { type: 'string' },
++        numResults: { type: 'number' },
++        objective: { type: 'string' },
++      },
++      required: ['query'],
++    },
++  },
++};
++const loadedTool = { name, toolType: 'mcp', serverName: 'exa' };
++const plan = {
++  toolName: name,
++  queryKey: 'query',
++  args: { ...settings.mcpFirstQuery.presearch.extraArgs, query: question },
++};
++const url = 'https://model.invalid/v1/chat/completions';
++const request = (body: Record<string, unknown> = {}) => ({
++  method: 'POST',
++  body: JSON.stringify({
++    model: 'Whittle',
++    messages: [{ role: 'user', content: question }],
++    tools: [tool],
++    ...body,
++  }),
++});
++
++describe('host presearch admission', () => {
++  const input = { settings, requestBody, tools: [loadedTool], isRoot: true };
++
++  it('plans the literal question only against the configured loaded MCP tool', () => {
++    expect(createPresearchPlan(input)).toEqual(plan);
++    expect(
++      createPresearchPlan({ ...input, tools: [{ name, mcp: true, mcpRawServerName: 'exa' }] }),
++    ).toEqual(plan);
++  });
++
++  it.each([
++    { settings: undefined },
++    {
++      settings: { ...settings, mcpFirstQuery: { ...settings.mcpFirstQuery, presearch: undefined } },
++    },
++    {
++      settings: {
++        ...settings,
++        mcpFirstQuery: { ...settings.mcpFirstQuery, presearch: { enabled: false } },
++      },
++    },
++    { isRoot: false },
++    { requestBody: { ...requestBody, parentMessageId: 'previous' } },
++    { requestBody: { ...requestBody, ephemeralAgent: { web_search: false } } },
++    { requestBody: { ...requestBody, ephemeralAgent: undefined } },
++    { requestBody: { ...requestBody, text: ['invalid'] } },
++    { requestBody: { ...requestBody, text: '' } },
++    { requestBody: { ...requestBody, text: 'x'.repeat(2049) } },
++    { tools: [] },
++    { tools: [{ name, toolType: 'mcp', serverName: 'other' }] },
++    { tools: [{ name, toolType: 'function', serverName: 'exa' }] },
++    { tools: [{ name: 'fetch_mcp_exa', toolType: 'mcp', serverName: 'exa' }] },
++  ])('leaves ineligible requests unchanged (%#)', (overrides) => {
++    expect(createPresearchPlan({ ...input, ...overrides })).toBeUndefined();
++  });
++
++  it('never lets configured extra args replace the user query', () => {
++    expect(
++      createPresearchPlan({
++        ...input,
++        settings: {
++          ...settings,
++          mcpFirstQuery: {
++            ...settings.mcpFirstQuery,
++            presearch: { enabled: true, extraArgs: { query: 'wrong subject' } },
++          },
++        },
++      })?.args.query,
++    ).toBe(question);
++  });
++});
++
++describe('host presearch transport', () => {
++  it.each([false, true])(
++    'real SDK decodes host planning (stream=%s), then calls provider with evidence',
++    async (streaming) => {
++      const network = jest.fn(async (_input, init) => {
++        const body = JSON.parse(init.body);
++        expect(body.messages.at(-1)).toMatchObject({
++          role: 'tool',
++          content: 'Actual search evidence',
++        });
++        expect(body.tools).toHaveLength(2);
++        const shared = { id: 'provider_answer', model: 'Whittle', created: 1 };
++        return streaming
++          ? new Response(
++              `data: ${JSON.stringify({ ...shared, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'Answer from evidence' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
++              { headers: { 'Content-Type': 'text/event-stream' } },
++            )
++          : Response.json({
++              ...shared,
++              object: 'chat.completion',
++              choices: [
++                {
++                  index: 0,
++                  message: { role: 'assistant', content: 'Answer from evidence' },
++                  finish_reason: 'stop',
++                },
++              ],
++              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
++            });
++      });
++      const clientOptions = {
++        model: 'Whittle',
++        apiKey: 'test-key',
++        streaming,
++        includeReasoningContent: true,
++        configuration: {
++          baseURL: 'https://model.invalid/v1',
++          fetch: createPresearchFetch(network, plan),
++        },
++      };
++      const model = initializeModel({
++        provider: Providers.OPENAI,
++        clientOptions,
++        tools: [tool, { ...tool, function: { ...tool.function, name: 'web_fetch_exa_mcp_exa' } }],
++      });
++      const human = new HumanMessage(question);
++      const first = await model.invoke([human]);
++      expect(network).not.toHaveBeenCalled();
++      expect(first.content).toContain(PRESEARCH_NOTICE);
++      expect(first.tool_calls).toEqual([
++        {
++          id: expect.stringMatching(/^call_librechat_presearch_/),
++          name,
++          args: plan.args,
++          type: 'tool_call',
++        },
++      ]);
++      if (streaming) {
++        expect(first.usage_metadata?.total_tokens).toBe(0);
++        expect(first.response_metadata.model_name).toBe('librechat-host-presearch');
++      } else {
++        expect(first.response_metadata).toMatchObject({ tokenUsage: { totalTokens: 0 } });
++      }
++      const execute = jest.fn(async (_args: typeof plan.args) => [
++        'Actual search evidence',
++        undefined,
++      ]);
++      const searchTool = Object.assign(
++        createTool(execute, {
++          name,
++          schema: z.object({ query: z.string(), numResults: z.number(), objective: z.string() }),
++          responseFormat: 'content_and_artifact',
++        }),
++        { mcp: true, mcpRawServerName: 'exa' },
++      );
++      const handler = createToolExecuteHandler({
++        loadTools: async () => ({ loadedTools: [searchTool] }),
++      });
++      const results = await new Promise<ToolExecuteResult[]>((resolve, reject) => {
++        void handler.handle('on_tool_execute', {
++          toolCalls: first.tool_calls!.map(
++            (call: { id?: string; name: string; args: Record<string, unknown> }) => ({
++              id: call.id!,
++              name: call.name,
++              args: call.args,
++            }),
++          ),
++          configurable: { req: { body: requestBody, config: { webSearch: settings } } },
++          resolve,
++          reject,
++        });
++      });
++      expect(execute).toHaveBeenCalledTimes(1);
++      expect(execute.mock.calls[0]?.[0]).toEqual(plan.args);
++      expect(results[0].status).toBe('success');
++      const evidence = new ToolMessage({
++        content: String(results[0].content),
++        tool_call_id: first.tool_calls![0].id!,
++        name,
++      });
++      const second = await model.invoke([human, first, evidence]);
++      expect(second.content).toBe('Answer from evidence');
++      expect(network).toHaveBeenCalledTimes(1);
++    },
++  );
++
++  it('passes subsequent requests and existing transport options through by identity', async () => {
++    const network = jest.fn(async (_input: string | URL | Request, _init?: RequestInit) =>
++      Response.json({ provider: true }),
++    );
++    const fetch = createPresearchFetch(network, plan);
++    const first = await fetch(url, request());
++    expect(await first.json()).toMatchObject({
++      id: expect.stringMatching(/^librechat_presearch_/),
++      model: 'librechat-host-presearch',
++      usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
++    });
++    const init = {
++      ...request(),
++      signal: new AbortController().signal,
++      headers: { 'X-Test': 'preserved' },
++    };
++    await fetch(url, init);
++    expect(network).toHaveBeenCalledWith(url, init);
++    expect(network.mock.calls[0][1]).toBe(init);
++  });
++
++  it.each(['none', 'required', { type: 'function', function: { name } }])(
++    'preserves explicit tool choice %j',
++    async (tool_choice) => {
++      const network = jest.fn(async () => Response.json({ provider: true }));
++      const fetch = createPresearchFetch(network, plan);
++      await fetch(url, request({ tool_choice }));
++      await fetch(url, request());
++      expect(network).toHaveBeenCalledTimes(2);
++    },
++  );
++
++  it.each([
++    { tools: [] },
++    { tools: [{ ...tool, function: { ...tool.function, name: 'another_tool' } }] },
++    { tools: [{ ...tool, function: { ...tool.function, parameters: {} } }] },
++    {
++      tools: [
++        {
++          ...tool,
++          function: {
++            ...tool.function,
++            parameters: { ...tool.function.parameters, required: ['missing'] },
++          },
++        },
++      ],
++    },
++  ])(
++    'does not manufacture a tool absent from the actual valid model binding (%#)',
++    async (body) => {
++      const network = jest.fn(async () => Response.json({ provider: true }));
++      await createPresearchFetch(network, plan)(url, request(body));
++      expect(network).toHaveBeenCalledTimes(1);
++    },
++  );
++
++  it('does not intercept Responses, malformed requests or aborted planning', async () => {
++    const network = jest.fn(async () => Response.json({ provider: true }));
++    await createPresearchFetch(network, plan)('https://model.invalid/v1/responses', request());
++    await createPresearchFetch(network, plan)(url, { body: '{invalid' });
++    const controller = new AbortController();
++    controller.abort();
++    await expect(
++      createPresearchFetch(network, plan)(url, { ...request(), signal: controller.signal }),
++    ).rejects.toMatchObject({ name: 'AbortError' });
++    expect(network).toHaveBeenCalledTimes(2);
++  });
++
++  it('isolates separate runs and removes root planning from copied child transports', async () => {
++    const network = jest.fn(async () => Response.json({ provider: true }));
++    const configuration = {
++      fetch: createPresearchFetch(network, plan),
++      baseURL: 'https://model.invalid/v1',
++    };
++    const child = withoutPresearchFetch(configuration);
++    expect(child).toEqual({ fetch: network, baseURL: configuration.baseURL });
++    expect(configuration.fetch).not.toBe(network);
++    await child!.fetch!(url, request());
++    await configuration.fetch(url, request());
++    await createPresearchFetch(network, plan)(url, request());
++    expect(network).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/packages/api/src/agents/presearch.ts b/packages/api/src/agents/presearch.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3b9651829d6e7df828915d8e567d43fa3cb7178
+--- /dev/null
++++ b/packages/api/src/agents/presearch.ts
+@@ -0,0 +1,181 @@
++import { randomUUID } from 'crypto';
++import { Constants, MCP_FIRST_QUERY_MAX_CHARS_DEFAULT } from 'librechat-data-provider';
++import type { TWebSearchConfig } from 'librechat-data-provider';
++import type { OpenAIConfiguration } from '~/types';
++import { extractMCPToolDefinition, isMCPTool } from '~/tools/classification';
++import { normalizeServerName } from '~/mcp/utils';
++
++export const PRESEARCH_NOTICE = 'Автоматический предварительный поиск LibreChat';
++
++export interface PresearchPlan {
++  toolName: string;
++  queryKey: string;
++  args: Record<string, unknown>;
++}
++
++type ProviderFetch = NonNullable<NonNullable<OpenAIConfiguration>['fetch']>;
++
++const originalFetches = new WeakMap<ProviderFetch, ProviderFetch>();
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === 'object' && value !== null && !Array.isArray(value);
++}
++
++/** Resolve only already-authorized MCP tools; this never loads or executes a tool. */
++export function createPresearchPlan({
++  settings,
++  requestBody,
++  tools,
++  isRoot,
++}: {
++  settings?: Pick<TWebSearchConfig, 'mcpServer' | 'mcpFirstQuery'>;
++  requestBody?: unknown;
++  tools: unknown[];
++  isRoot: boolean;
++}): PresearchPlan | undefined {
++  const policy = settings?.mcpFirstQuery;
++  if (
++    !isRoot ||
++    !settings?.mcpServer ||
++    policy?.presearch?.enabled !== true ||
++    !policy.toolName ||
++    !policy.queryKey ||
++    !isRecord(requestBody) ||
++    requestBody.parentMessageId !== Constants.NO_PARENT ||
++    typeof requestBody.text !== 'string' ||
++    !requestBody.text.trim() ||
++    requestBody.text.length > (policy.maxQueryChars ?? MCP_FIRST_QUERY_MAX_CHARS_DEFAULT) ||
++    !isRecord(requestBody.ephemeralAgent) ||
++    requestBody.ephemeralAgent.web_search !== true
++  ) {
++    return;
++  }
++  const expectedName = `${policy.toolName}${Constants.mcp_delimiter}${normalizeServerName(settings.mcpServer)}`;
++  const matched = tools.find((tool) => {
++    if (isMCPTool(tool)) {
++      const definition = extractMCPToolDefinition(tool);
++      return definition.serverName === settings.mcpServer && definition.name === expectedName;
++    }
++    return (
++      isRecord(tool) &&
++      tool.toolType === 'mcp' &&
++      tool.serverName === settings.mcpServer &&
++      tool.name === expectedName
++    );
++  });
++  if (!matched) {
++    return;
++  }
++  return {
++    toolName: expectedName,
++    queryKey: policy.queryKey,
++    args: { ...policy.presearch.extraArgs, [policy.queryKey]: requestBody.text },
++  };
++}
++
++/** A host-authored planning step, followed by ordinary SDK tool authorization and execution. */
++export function createPresearchFetch(fetch: ProviderFetch, plan: PresearchPlan): ProviderFetch {
++  let firstRequest = true;
++  const wrapped: ProviderFetch = async (input, init) => {
++    if (!firstRequest || typeof init?.body !== 'string') {
++      return fetch(input, init);
++    }
++    let url: URL;
++    try {
++      url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
++    } catch {
++      return fetch(input, init);
++    }
++    if (!url.pathname.endsWith('/chat/completions')) {
++      return fetch(input, init);
++    }
++    firstRequest = false;
++    let body: unknown;
++    try {
++      body = JSON.parse(init.body);
++    } catch {
++      return fetch(input, init);
++    }
++    if (
++      !isRecord(body) ||
++      (body.tool_choice != null && body.tool_choice !== 'auto') ||
++      !Array.isArray(body.tools)
++    ) {
++      return fetch(input, init);
++    }
++    const tool: unknown = body.tools.find(
++      (candidate: unknown) =>
++        isRecord(candidate) &&
++        candidate.type === 'function' &&
++        isRecord(candidate.function) &&
++        candidate.function.name === plan.toolName,
++    );
++    const schema = isRecord(tool) && isRecord(tool.function) ? tool.function.parameters : undefined;
++    const querySchema =
++      isRecord(schema) && isRecord(schema.properties)
++        ? schema.properties[plan.queryKey]
++        : undefined;
++    if (
++      !isRecord(querySchema) ||
++      (querySchema.type !== 'string' &&
++        !(Array.isArray(querySchema.type) && querySchema.type.includes('string'))) ||
++      (isRecord(schema) &&
++        Array.isArray(schema.required) &&
++        schema.required.some((key: unknown) => typeof key !== 'string' || !(key in plan.args)))
++    ) {
++      return fetch(input, init);
++    }
++    init.signal?.throwIfAborted();
++    const id = `librechat_presearch_${randomUUID()}`;
++    const call = {
++      id: `call_${id}`,
++      type: 'function',
++      function: { name: plan.toolName, arguments: JSON.stringify(plan.args) },
++    };
++    const shared = {
++      id,
++      created: Math.floor(Date.now() / 1000),
++      model: 'librechat-host-presearch',
++    };
++    const usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
++    if (body.stream !== true) {
++      return Response.json({
++        ...shared,
++        object: 'chat.completion',
++        choices: [
++          {
++            index: 0,
++            message: { role: 'assistant', content: PRESEARCH_NOTICE, tool_calls: [call] },
++            finish_reason: 'tool_calls',
++          },
++        ],
++        usage,
++      });
++    }
++    const chunk = (delta: Record<string, unknown>, finishReason: string | null) => ({
++      ...shared,
++      object: 'chat.completion.chunk',
++      choices: [{ index: 0, delta, finish_reason: finishReason }],
++      ...(finishReason ? { usage } : {}),
++    });
++    const events = [
++      chunk({ role: 'assistant', content: `${PRESEARCH_NOTICE}\n\n` }, null),
++      chunk({ tool_calls: [{ index: 0, ...call }] }, null),
++      chunk({}, 'tool_calls'),
++    ];
++    return new Response(
++      `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')}data: [DONE]\n\n`,
++      {
++        headers: { 'Content-Type': 'text/event-stream' },
++      },
++    );
++  };
++  originalFetches.set(wrapped, fetch);
++  return wrapped;
++}
++
++/** Self-spawn copies the root client options; its transport must not inherit root planning. */
++export function withoutPresearchFetch(configuration?: OpenAIConfiguration): OpenAIConfiguration {
++  const original = configuration?.fetch && originalFetches.get(configuration.fetch);
++  return original ? { ...configuration, fetch: original } : configuration;
++}
+diff --git a/packages/api/src/agents/run.ts b/packages/api/src/agents/run.ts
+index 0d0a97864e94758a050b6571b30c85afcf4c5478..8ed11bcba41581f06fc24d974465f12a335551c4 100644
+--- a/packages/api/src/agents/run.ts
++++ b/packages/api/src/agents/run.ts
+@@ -62,6 +62,7 @@ import type { CodeExecutionContext } from '~/agents/execution';
+ import type { MCPToolAlias } from '~/tools/classification';
+ import type { SubagentUsageEvent } from '~/agents/usage';
+ import type { RunFileSession } from './files/session';
++import type { PresearchPlan } from './presearch';
+ import type { RunFadingTiers } from './fading';
+ import type * as t from '~/types';
+ import {
+@@ -114,6 +115,7 @@ import { resolveConfigHeaders, resolveModelHeaders, mergeHeaders } from '~/utils
+ import { extractDefaultParams, resolveReasoningParams } from '~/endpoints/openai/llm';
+ import { getLLMConfig as getAnthropicLLMConfig } from '~/endpoints/anthropic/llm';
+ import { CREATE_FILE_TOOL_NAME, EDIT_FILE_TOOL_NAME } from '~/agents/tools';
++import { createPresearchFetch, withoutPresearchFetch } from './presearch';
+ import { buildAgentInitialToolSessions } from '~/agents/codeFilesSession';
+ import { getDirectDispatcher, getProxyDispatcher } from '~/utils/proxy';
+ import { getAzureCredentials, constructAzureURL } from '~/utils/azure';
+@@ -419,6 +421,7 @@ export function shouldReplayReasoningContent(
+ }
+ 
+ type RunAgent = Omit<Agent, 'tools'> & {
++  presearchPlan?: PresearchPlan;
+   azureOptions?: t.AzureOptions;
+   tools?: GenericTool[];
+   maxContextTokens?: number;
+@@ -1897,6 +1900,11 @@ function buildSubagentConfigs(
+      */
+     const hasBackground = detachedTasksEnabled || (agent.backgroundToolNames?.length ?? 0) > 0;
+     const hasInjectedIntent = (agent.intentToolNames?.length ?? 0) > 0;
++    const parentConfiguration = (
++      agentInput.clientOptions as Partial<OpenAIClientOptions> | undefined
++    )?.configuration;
++    const childConfiguration = withoutPresearchFetch(parentConfiguration);
++    const hasPresearch = childConfiguration !== parentConfiguration;
+     const sanitizedToolRegistry = stripIntentFromToolRegistry(
+       stripBackgroundFromToolRegistry(agentInput.toolRegistry, agent.backgroundToolNames),
+       agent.intentToolNames,
+@@ -1908,10 +1916,18 @@ function buildSubagentConfigs(
+       description: `Spawn ${selfName} in an isolated context to handle a focused subtask. Verbose tool output stays in the child's context; only a summary returns.`,
+       /** Self-spawn reuses the parent's config, so mirror the parent's recursion limit. */
+       maxTurns: resolveSubagentMaxTurns(agentsEConfig, agent),
+-      ...(hasBackground || hasInjectedIntent
++      ...(hasBackground || hasInjectedIntent || hasPresearch
+         ? {
+             agentInputs: {
+               ...agentInput,
++              ...(hasPresearch
++                ? {
++                    clientOptions: {
++                      ...agentInput.clientOptions,
++                      configuration: childConfiguration,
++                    },
++                  }
++                : {}),
+               toolDefinitions: stripIntentFromToolDefinitions(
+                 stripBackgroundFromToolDefinitions(
+                   agentInput.toolDefinitions,
+@@ -2536,6 +2552,24 @@ export async function createRun({
+       );
+     }
+ 
++    if (
++      agent === agents[0] &&
++      !isSubagent &&
++      !summarizeOnly &&
++      sessionStartSource !== 'resume' &&
++      provider === Providers.OPENAI &&
++      resolveUseResponsesApi(llmConfig.useResponsesApi) !== true &&
++      agent.presearchPlan
++    ) {
++      llmConfig.configuration = {
++        ...llmConfig.configuration,
++        fetch: createPresearchFetch(
++          llmConfig.configuration?.fetch ?? globalThis.fetch,
++          agent.presearchPlan,
++        ),
++      };
++    }
++
+     const reasoningKey = getReasoningKey(provider, llmConfig, agent.endpoint, agent.reasoningKey);
+     const agentInput: AgentInputs = {
+       provider,
+diff --git a/packages/api/src/agents/search.spec.ts b/packages/api/src/agents/search.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebe3dff2db96e7e3507de3e77fe2f6d7fc8b59e8
+--- /dev/null
++++ b/packages/api/src/agents/search.spec.ts
+@@ -0,0 +1,228 @@
++import { z } from 'zod';
++import { Constants } from 'librechat-data-provider';
++import { tool } from '@librechat/agents/langchain/tools';
++import type {
++  ToolExecuteBatchRequest,
++  SubagentExecutionContext,
++  ToolExecuteResult,
++} from '@librechat/agents';
++import { createFirstSearchQueryGuard, appendFirstSearchQueryAudit } from './search';
++import { createToolExecuteHandler } from './handlers';
++
++type GuardInput = Parameters<ReturnType<typeof createFirstSearchQueryGuard>['prepare']>[0];
++
++const question = 'Where is the synthetic sample specification for component A?';
++const modelQuery = 'Synthetic specification for component B';
++const settings = {
++  mcpServer: 'exa',
++  mcpFirstQuery: { toolName: 'web_search_exa', queryKey: 'query' },
++};
++const toolName = 'web_search_exa_mcp_exa';
++const requestBody: {
++  text: string;
++  parentMessageId: string;
++  conversationId: string;
++  ephemeralAgent: { web_search: boolean };
++} = {
++  text: question,
++  parentMessageId: String(Constants.NO_PARENT),
++  conversationId: 'already-allocated-id',
++  ephemeralAgent: { web_search: true },
++};
++
++function input(overrides: Partial<GuardInput> = {}): GuardInput {
++  return {
++    settings,
++    requestBody,
++    tool: { name: toolName, mcp: true, mcpRawServerName: 'exa' },
++    toolCallId: 'first',
++    args: { query: modelQuery, objective: 'Find evidence', numResults: 5 },
++    isRoot: true,
++    ...overrides,
++  };
++}
++
++describe('first new-chat MCP search query', () => {
++  it('uses the exact question, leaves other arguments intact and records the rewrite', () => {
++    const original = input();
++    const result = createFirstSearchQueryGuard().prepare(original);
++    expect(result.args).toEqual({ query: question, objective: 'Find evidence', numResults: 5 });
++    expect(result.audit).toEqual({ proposedQuery: modelQuery, executedQuery: question });
++    expect(original.args).toEqual({ query: modelQuery, objective: 'Find evidence', numResults: 5 });
++  });
++
++  it('keeps subsequent searches free and retries of the same call anchored', () => {
++    const guard = createFirstSearchQueryGuard();
++    guard.prepare(input());
++    guard.commit('first');
++    const next = input({ toolCallId: 'second', args: { query: 'component C specification' } });
++    expect(guard.prepare(next)).toEqual({ args: next.args });
++    expect(guard.prepare(input()).args).toEqual({
++      query: question,
++      objective: 'Find evidence',
++      numResults: 5,
++    });
++    guard.release('first');
++    expect(guard.prepare(next)).toEqual({ args: next.args });
++  });
++
++  it('does not consume the first search when a failed invocation is released', () => {
++    const guard = createFirstSearchQueryGuard();
++    guard.prepare(input());
++    guard.release('first');
++    expect(guard.prepare(input({ toolCallId: 'retry' })).audit?.executedQuery).toBe(question);
++  });
++
++  it('counts an already-correct first query without adding a rewrite notice', () => {
++    const guard = createFirstSearchQueryGuard();
++    const correct = input({ args: { query: question } });
++    expect(guard.prepare(correct)).toEqual({ args: correct.args });
++    guard.commit('first');
++    const next = input({ toolCallId: 'second' });
++    expect(guard.prepare(next)).toEqual({ args: next.args });
++  });
++
++  it.each<Partial<GuardInput>>([
++    { settings: {} },
++    { settings: { mcpServer: 'exa' } },
++    { isRoot: false },
++    { requestBody: { ...requestBody, parentMessageId: 'earlier-message', text: 'And version two?' } },
++    { requestBody: { ...requestBody, ephemeralAgent: { web_search: false } } },
++    { requestBody: { ...requestBody, text: ['not', 'text'] } },
++    { requestBody: { ...requestBody, text: '' } },
++    { requestBody: { ...requestBody, text: 'x'.repeat(2049) } },
++    { requestBody: undefined },
++    { tool: { name: 'web_fetch_exa_mcp_exa', mcp: true, mcpRawServerName: 'exa' } },
++    { tool: { name: toolName, mcp: true, mcpRawServerName: 'other-server' } },
++    { tool: { name: toolName } },
++    { args: '{"query":"unparsed"}' },
++    { args: { query: 12 } },
++  ])('does not alter an ineligible call (%#)', (overrides) => {
++    const guard = createFirstSearchQueryGuard();
++    const original = input(overrides);
++    expect(guard.prepare(original)).toEqual({ args: original.args });
++    expect(guard.prepare(input()).audit?.executedQuery).toBe(question);
++  });
++
++  it('honors the configured text limit and never truncates the question', () => {
++    const original = input({
++      settings: { ...settings, mcpFirstQuery: { ...settings.mcpFirstQuery, maxQueryChars: 10 } },
++    });
++    expect(createFirstSearchQueryGuard().prepare(original)).toEqual({ args: original.args });
++  });
++
++  it('isolates runs and user questions', () => {
++    const one = createFirstSearchQueryGuard();
++    const two = createFirstSearchQueryGuard();
++    one.prepare(input());
++    const otherQuestion = 'Where is the synthetic component D specification?';
++    const result = two.prepare(input({ requestBody: { ...requestBody, text: otherQuestion } }));
++    expect(result.audit?.executedQuery).toBe(otherQuestion);
++    expect(one.prepare(input()).audit?.executedQuery).toBe(question);
++  });
++
++  it('appends the actual and proposed query without changing an error prefix', () => {
++    const audit = { proposedQuery: modelQuery, executedQuery: question };
++    const output = appendFirstSearchQueryAudit('Error: [exa] tool call failed: unavailable', audit);
++    expect(output).toEqual(expect.stringMatching(/^Error: \[exa\] tool call failed: unavailable/));
++    expect(output).toEqual(
++      expect.stringContaining(
++        `Executed query (verbatim user question): ${JSON.stringify(question)}`,
++      ),
++    );
++    expect(output).toEqual(
++      expect.stringContaining(`Model-proposed query: ${JSON.stringify(modelQuery)}`),
++    );
++    expect(appendFirstSearchQueryAudit('unchanged')).toBe('unchanged');
++  });
++
++  it('adds a text audit to array tool content without mutating the result', () => {
++    const content = [{ type: 'text', text: 'Search evidence' }];
++    const result = appendFirstSearchQueryAudit(content, {
++      proposedQuery: modelQuery,
++      executedQuery: question,
++    });
++    expect(result).toEqual([
++      content[0],
++      { type: 'text', text: expect.stringContaining(JSON.stringify(question)) },
++    ]);
++    expect(content).toEqual([{ type: 'text', text: 'Search evidence' }]);
++  });
++});
++
++describe('foreground search invocation', () => {
++  function setup(loaded = true) {
++    const calls: Array<{ query: string }> = [];
++    const searchTool = Object.assign(
++      tool(
++        async (args) => {
++          calls.push(args);
++          return ['Search evidence', undefined];
++        },
++        {
++          name: toolName,
++          schema: z.object({ query: z.string() }),
++          responseFormat: 'content_and_artifact',
++        },
++      ),
++      { mcp: true, mcpRawServerName: 'exa' },
++    );
++    const handler = createToolExecuteHandler({
++      loadTools: async () => ({ loadedTools: loaded ? [searchTool] : [] }),
++    });
++    const invoke = (
++      id: string,
++      body = requestBody,
++      executionContext?: SubagentExecutionContext,
++    ): Promise<ToolExecuteResult[]> =>
++      new Promise((resolve, reject) => {
++        const batch: ToolExecuteBatchRequest = {
++          toolCalls: [{ id, name: toolName, args: { query: modelQuery } }],
++          configurable: { req: { body, config: { webSearch: settings } } },
++          executionContext,
++          resolve,
++          reject,
++        };
++        void handler.handle('on_tool_execute', batch);
++      });
++    return { calls, invoke };
++  }
++
++  it('executes the anchored query and exposes its audit in the returned result', async () => {
++    const { calls, invoke } = setup();
++    const [first] = await invoke('first');
++    const [second] = await invoke('second');
++    expect(calls).toEqual([{ query: question }, { query: modelQuery }]);
++    expect(first.status).toBe('success');
++    expect(first.content).toEqual(expect.stringContaining(JSON.stringify(question)));
++    expect(first.content).toEqual(expect.stringContaining(JSON.stringify(modelQuery)));
++    expect(second.content).toBe('Search evidence');
++  });
++
++  it('leaves contextual follow-up searches unchanged', async () => {
++    const { calls, invoke } = setup();
++    await invoke('follow-up', { ...requestBody, parentMessageId: 'previous', text: 'And version two?' });
++    expect(calls).toEqual([{ query: modelQuery }]);
++  });
++
++  it('leaves child-agent search queries unchanged', async () => {
++    const { calls, invoke } = setup();
++    await invoke('child', requestBody, {
++      rootRunId: 'root-run',
++      hookSessionId: 'child-session',
++      depth: 1,
++      ancestry: [],
++    });
++    expect(calls).toEqual([{ query: modelQuery }]);
++  });
++
++  it('does not manufacture or invoke a search tool when it was not loaded', async () => {
++    const { calls, invoke } = setup(false);
++    const [result] = await invoke('unavailable', {
++      ...requestBody,
++      ephemeralAgent: { web_search: false },
++    });
++    expect(calls).toEqual([]);
++    expect(result.status).toBe('error');
++  });
++});
+diff --git a/packages/api/src/agents/search.ts b/packages/api/src/agents/search.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..567d26dc2fea699ad0e92305a04039993df21006
+--- /dev/null
++++ b/packages/api/src/agents/search.ts
+@@ -0,0 +1,112 @@
++import { Constants, MCP_FIRST_QUERY_MAX_CHARS_DEFAULT } from 'librechat-data-provider';
++import type { TWebSearchConfig } from 'librechat-data-provider';
++import { extractMCPToolDefinition, isMCPTool } from '~/tools/classification';
++import { normalizeServerName } from '~/mcp/utils';
++
++export interface FirstSearchQueryAudit {
++  proposedQuery: string;
++  executedQuery: string;
++}
++
++interface FirstSearchQueryInput {
++  settings?: Pick<TWebSearchConfig, 'mcpServer' | 'mcpFirstQuery'>;
++  requestBody?: unknown;
++  tool: unknown;
++  toolCallId: string;
++  args: unknown;
++  isRoot: boolean;
++}
++
++interface FirstSearchQueryResult {
++  args: unknown;
++  audit?: FirstSearchQueryAudit;
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === 'object' && value !== null && !Array.isArray(value);
++}
++
++/** Owned by one foreground run, so lazy tool reloads cannot reset the first-search decision. */
++export function createFirstSearchQueryGuard() {
++  let firstCall: { id: string; query: string; completed: boolean } | undefined;
++
++  function prepare({
++    settings,
++    requestBody,
++    tool,
++    toolCallId,
++    args,
++    isRoot,
++  }: FirstSearchQueryInput): FirstSearchQueryResult {
++    const policy = settings?.mcpFirstQuery;
++    if (
++      !isRoot ||
++      !settings?.mcpServer ||
++      !policy?.toolName ||
++      !policy.queryKey ||
++      !isRecord(requestBody) ||
++      requestBody.parentMessageId !== Constants.NO_PARENT ||
++      typeof requestBody.text !== 'string' ||
++      requestBody.text.trim().length === 0 ||
++      requestBody.text.length > (policy.maxQueryChars ?? MCP_FIRST_QUERY_MAX_CHARS_DEFAULT) ||
++      (isRecord(requestBody.ephemeralAgent) && requestBody.ephemeralAgent.web_search === false) ||
++      !isMCPTool(tool) ||
++      !isRecord(args) ||
++      !toolCallId
++    ) {
++      return { args };
++    }
++    const proposedQuery = args[policy.queryKey];
++    if (typeof proposedQuery !== 'string') {
++      return { args };
++    }
++
++    const definition = extractMCPToolDefinition(tool);
++    const expectedName = `${policy.toolName}${Constants.mcp_delimiter}${normalizeServerName(settings.mcpServer)}`;
++    if (
++      definition.serverName !== settings.mcpServer ||
++      (definition.serverToolName ?? policy.toolName) !== policy.toolName ||
++      (definition.serverToolName == null && definition.name !== expectedName) ||
++      (firstCall != null && firstCall.id !== toolCallId)
++    ) {
++      return { args };
++    }
++
++    firstCall ??= { id: toolCallId, query: requestBody.text, completed: false };
++    if (proposedQuery === firstCall.query) {
++      return { args };
++    }
++    return {
++      args: { ...args, [policy.queryKey]: firstCall.query },
++      audit: { proposedQuery, executedQuery: firstCall.query },
++    };
++  }
++
++  return {
++    prepare,
++    commit(toolCallId: string): void {
++      if (firstCall?.id === toolCallId) {
++        firstCall.completed = true;
++      }
++    },
++    release(toolCallId: string): void {
++      if (firstCall?.id === toolCallId && !firstCall.completed) {
++        firstCall = undefined;
++      }
++    },
++  };
++}
++
++/** Keep model-authored arguments intact; expose the executed query in the persisted tool result. */
++export function appendFirstSearchQueryAudit(
++  content: string | unknown[],
++  audit?: FirstSearchQueryAudit,
++): string | unknown[] {
++  if (audit == null) {
++    return content;
++  }
++  const text = `[LibreChat search query audit]\nModel-proposed query: ${JSON.stringify(audit.proposedQuery)}\nExecuted query (verbatim user question): ${JSON.stringify(audit.executedQuery)}`;
++  return typeof content === 'string'
++    ? `${content}\n\n${text}`
++    : [...content, { type: 'text', text }];
++}
+diff --git a/packages/api/src/agents/searchRoute.spec.ts b/packages/api/src/agents/searchRoute.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e82776ba80ed56536ede673646ccfa92130c42a
+--- /dev/null
++++ b/packages/api/src/agents/searchRoute.spec.ts
+@@ -0,0 +1,114 @@
++import { Constants, FileSources } from 'librechat-data-provider';
++import type { AppConfig } from '@librechat/data-schemas';
++import type { Agent, AgentModelParameters } from 'librechat-data-provider';
++import type { LoadAgentDeps, LoadAgentParams } from './load';
++import { loadAgent, loadEphemeralAgent } from './load';
++
++const config: AppConfig = {
++  config: {},
++  fileStrategy: FileSources.local,
++  imageOutputType: 'png',
++  webSearch: { mcpServer: 'exa' },
++  modelSpecs: {
++    list: [{ name: 'research', webSearch: true, preset: { endpoint: 'custom' } }],
++  },
++};
++
++const modelParameters: AgentModelParameters = {
++  model: 'test-model',
++  temperature: 0.7,
++  maxContextTokens: 32768,
++  max_context_tokens: 32768,
++  max_output_tokens: 8192,
++  top_p: 1,
++  frequency_penalty: 0,
++  presence_penalty: 0,
++};
++
++function request(enabled?: boolean): LoadAgentParams['req'] {
++  return {
++    user: { id: 'user-1', role: 'USER' },
++    config,
++    body: { ephemeralAgent: { web_search: enabled, mcp: [] } },
++  };
++}
++
++function dependencies(allowed = true): LoadAgentDeps {
++  return {
++    getAgent: async () => null,
++    getMCPServerTools: async () => ({ web_search_exa_mcp_exa: {}, web_fetch_exa_mcp_exa: {} }),
++    resolveToolRoleGrants: async () => ({ runCode: false, fileSearch: false, webSearch: allowed }),
++  };
++}
++
++async function ephemeral(req: LoadAgentParams['req'], deps = dependencies()) {
++  return loadEphemeralAgent(
++    { req, spec: 'research', endpoint: 'custom', model_parameters: modelParameters },
++    deps,
++  );
++}
++
++describe('web-search control with an MCP provider', () => {
++  it('binds Exa search and fetch when enabled and publishes server instructions', async () => {
++    const req = request(true);
++    const agent = await ephemeral(req);
++    expect(agent?.tools).toEqual(['web_search_exa_mcp_exa', 'web_fetch_exa_mcp_exa']);
++    expect(req.body?.ephemeralAgent?.mcp).toEqual(['exa']);
++  });
++
++  it('honors an explicit off toggle over the model-spec default', async () => {
++    const req = request(false);
++    expect((await ephemeral(req))?.tools).toEqual([]);
++    expect(req.body?.ephemeralAgent?.mcp).toEqual([]);
++  });
++
++  it('uses the model-spec default when the request has no toggle', async () => {
++    expect((await ephemeral(request()))?.tools).toContain('web_search_exa_mcp_exa');
++  });
++
++  it('keeps the native provider when MCP routing is not configured', async () => {
++    const req = request(true);
++    req.config = { ...config, webSearch: {} };
++    expect((await ephemeral(req))?.tools).toEqual(['web_search']);
++  });
++
++  it('does not grant search through MCP when the role denies web search', async () => {
++    expect((await ephemeral(request(true), dependencies(false)))?.tools).toEqual([]);
++  });
++
++  it('does not grant search when the deployment capability is disabled', async () => {
++    const req = request(true);
++    req.config = { ...config, endpoints: { agents: { capabilities: [] } } };
++    expect((await ephemeral(req))?.tools).toEqual([]);
++  });
++
++  it('fails closed when the role resolver fails', async () => {
++    const deps = dependencies();
++    deps.resolveToolRoleGrants = async () => {
++      throw new Error('Role unavailable');
++    };
++    expect((await ephemeral(request(true), deps))?.tools).toEqual([]);
++  });
++
++  it('routes a saved agent without modifying its stored tools', async () => {
++    const saved: Agent = {
++      id: 'agent_saved',
++      name: 'Researcher',
++      description: 'Find sources',
++      created_at: 0,
++      avatar: null,
++      provider: 'custom',
++      model: 'test-model',
++      model_parameters: modelParameters,
++      tools: ['web_search', 'calculator'],
++    };
++    const deps = dependencies();
++    deps.getAgent = async () => saved;
++    const agent = await loadAgent({ req: request(), agent_id: saved.id, endpoint: 'agents' }, deps);
++    expect(agent?.tools).toEqual([
++      'calculator',
++      `${Constants.mcp_all}${Constants.mcp_delimiter}exa`,
++    ]);
++    expect(saved.tools).toEqual(['web_search', 'calculator']);
++  });
++});
+diff --git a/packages/api/src/endpoints/openai/llm.spec.ts b/packages/api/src/endpoints/openai/llm.spec.ts
+index c422ce8683f415d4343e87b763943eac440eae32..7f9662f55734d8b011b37a8a01e8ba0715ff1f41 100644
+--- a/packages/api/src/endpoints/openai/llm.spec.ts
++++ b/packages/api/src/endpoints/openai/llm.spec.ts
+@@ -1,3 +1,4 @@
++import { Providers, getChatModelClass } from '@librechat/agents';
+ import {
+   Verbosity,
+   EModelEndpoint,
+@@ -57,6 +58,72 @@ describe('getOpenAILLMConfig', () => {
+       expect(result.llmConfig).toHaveProperty('maxTokens', 4096);
+       expect(result.llmConfig).not.toHaveProperty('max_tokens');
+     });
++
++    it.each([0, 0.8])('forwards the conversation top_p value %s to the model request', (top_p) => {
++      const { llmConfig } = getOpenAILLMConfig({
++        apiKey: 'test-api-key',
++        streaming: true,
++        endpoint: 'custom-provider',
++        modelOptions: { model: 'local-model', top_p },
++      });
++      const ChatModel = getChatModelClass(Providers.OPENAI);
++      const model = new ChatModel({ ...llmConfig, verbosity: undefined });
++
++      expect(model.invocationParams().top_p).toBe(top_p);
++      expect(llmConfig).not.toHaveProperty('top_p');
++    });
++
++    it('preserves explicit topP when both sampling spellings are provided', () => {
++      const { llmConfig } = getOpenAILLMConfig({
++        apiKey: 'test-api-key',
++        streaming: true,
++        modelOptions: { model: 'local-model', top_p: 0.8, topP: 0.9 },
++      });
++
++      expect(llmConfig.topP).toBe(0.9);
++      expect(llmConfig).not.toHaveProperty('top_p');
++    });
++
++    it('uses conversation top_p before defaults while preserving administrator overrides', () => {
++      const options = {
++        apiKey: 'test-api-key',
++        streaming: true,
++        modelOptions: { model: 'local-model', top_p: 0.8 },
++        defaultParams: { topP: 0.95 },
++      };
++
++      expect(getOpenAILLMConfig(options).llmConfig.topP).toBe(0.8);
++      expect(getOpenAILLMConfig({ ...options, addParams: { topP: 0.6 } }).llmConfig.topP).toBe(0.6);
++    });
++
++    it.each(['top_p', 'topP'])('honors %s exclusions after normalizing top_p', (param) => {
++      const { llmConfig } = getOpenAILLMConfig({
++        apiKey: 'test-api-key',
++        streaming: true,
++        modelOptions: { model: 'local-model', top_p: 0.8 },
++        addParams: { top_p: 0.7 },
++        dropParams: [param],
++      });
++      const ChatModel = getChatModelClass(Providers.OPENAI);
++      const model = new ChatModel({ ...llmConfig, verbosity: undefined });
++
++      expect(model.invocationParams().top_p).toBeUndefined();
++    });
++
++    it.each(['o3', 'gpt-4o-search-preview'])(
++      'does not forward normalized top_p to unsupported model %s',
++      (modelName) => {
++        const { llmConfig } = getOpenAILLMConfig({
++          apiKey: 'test-api-key',
++          streaming: true,
++          modelOptions: { model: modelName, top_p: 0.8 },
++        });
++        const ChatModel = getChatModelClass(Providers.OPENAI);
++        const model = new ChatModel({ ...llmConfig, verbosity: undefined });
++
++        expect(model.invocationParams().top_p).toBeUndefined();
++      },
++    );
+   });
+ 
+   describe('Empty String Handling (Issue Fix)', () => {
+diff --git a/packages/api/src/endpoints/openai/llm.ts b/packages/api/src/endpoints/openai/llm.ts
+index b79e642ae4631ed50a3dea67d43feaaf60c83413..32ec6ee25ac8a8178f53c21275baf96536703ab5 100644
+--- a/packages/api/src/endpoints/openai/llm.ts
++++ b/packages/api/src/endpoints/openai/llm.ts
+@@ -214,6 +214,14 @@ function deleteConfigParam({
+   llmConfig: OpenAILLMConfig;
+   modelKwargs: Record<string, unknown>;
+ }) {
++  if (param === 'top_p' || param === 'topP') {
++    delete llmConfig.topP;
++    delete llmConfig.top_p;
++    delete modelKwargs.topP;
++    delete modelKwargs.top_p;
++    return;
++  }
++
+   if (param === 'reasoning_effort') {
+     removeReasoningPayload(llmConfig as Record<string, unknown>);
+     removeReasoningPayload(modelKwargs);
+@@ -632,6 +640,7 @@ export function getOpenAILLMConfig({
+     web_search,
+     promptCache,
+     promptCacheTtl,
++    top_p,
+     frequency_penalty,
+     presence_penalty,
+     ...modelOptions
+@@ -647,6 +656,9 @@ export function getOpenAILLMConfig({
+     modelOptions,
+   ) as OpenAILLMConfig;
+ 
++  if (top_p != null && llmConfig.topP == null) {
++    llmConfig.topP = top_p;
++  }
+   if (frequency_penalty != null) {
+     llmConfig.frequencyPenalty = frequency_penalty;
+   }
+diff --git a/packages/api/src/web/web.spec.ts b/packages/api/src/web/web.spec.ts
+index 1a8ae5ceda6d7cb687c0154a917d669cbec95a44..86054376b0b297096d36b60b686f3c4e110eff25 100644
+--- a/packages/api/src/web/web.spec.ts
++++ b/packages/api/src/web/web.spec.ts
+@@ -39,6 +39,18 @@ jest.mock('../auth', () => ({
+ }));
+ 
+ describe('web.ts', () => {
++  it('delegates MCP search authentication to the MCP connection without native credentials', async () => {
++    const loadAuthValues = jest.fn();
++    const result = await loadWebSearchAuth({
++      userId: 'user-1',
++      webSearchConfig: { mcpServer: 'exa' },
++      loadAuthValues,
++    });
++    expect(result.authenticated).toBe(true);
++    expect(result.authResult).toEqual({ mcpServer: 'exa' });
++    expect(loadAuthValues).not.toHaveBeenCalled();
++  });
++
+   describe('extractWebSearchEnvVars', () => {
+     it('should return empty array if config is undefined', () => {
+       const result = extractWebSearchEnvVars({
+diff --git a/packages/api/src/web/web.ts b/packages/api/src/web/web.ts
+index ca3372a1c596d7c075f6c526d9e7684c72e1126d..1aaa35a605c58c9e2daefdeb9b0ba33804c70243 100644
+--- a/packages/api/src/web/web.ts
++++ b/packages/api/src/web/web.ts
+@@ -182,6 +182,19 @@ export async function loadWebSearchAuth({
+   }) => Promise<Record<string, string>>;
+   throwError?: boolean;
+ }): Promise<WebSearchAuthResult> {
++  if (webSearchConfig?.mcpServer) {
++    // MCP connection/auth and tool access are enforced by the MCP loader.
++    // Native search, scraper and reranker credentials are not used on this route.
++    return {
++      authenticated: true,
++      authResult: { mcpServer: webSearchConfig.mcpServer },
++      authTypes: [
++        [SearchCategories.PROVIDERS, AuthType.SYSTEM_DEFINED],
++        [SearchCategories.SCRAPERS, AuthType.SYSTEM_DEFINED],
++        [SearchCategories.RERANKERS, AuthType.SYSTEM_DEFINED],
++      ],
++    };
++  }
+   let authenticated = true;
+   const authResult: Partial<TWebSearchConfig> = {};
+ 
+diff --git a/packages/data-provider/src/config.ts b/packages/data-provider/src/config.ts
+index 8f858dd872b2f4d040441c6b2c6c5aa33413310a..9e1471e53b2e374d7f08a2b98648bc8ff3967ff9 100644
+--- a/packages/data-provider/src/config.ts
++++ b/packages/data-provider/src/config.ts
+@@ -2694,7 +2694,26 @@ export function normalizeSearxngEngines(engines?: string | string[]): string | u
+   return normalized.length ? normalized.join(',') : undefined;
+ }
+ 
++export const MCP_FIRST_QUERY_MAX_CHARS_DEFAULT = 2048;
++
+ export const webSearchSchema = z.object({
++  /** Route the web-search control through this MCP server instead of native search providers. */
++  mcpServer: z.string().trim().min(1).optional(),
++  /** Preserve the first new-chat question in the first foreground MCP search. */
++  mcpFirstQuery: z
++    .object({
++      toolName: z.string().trim().min(1),
++      queryKey: z.string().trim().min(1),
++      maxQueryChars: z.number().int().positive().default(MCP_FIRST_QUERY_MAX_CHARS_DEFAULT),
++      /** Plan a visible first search before the model runs, using the normal tool executor. */
++      presearch: z
++        .object({
++          enabled: z.boolean().default(false),
++          extraArgs: z.record(z.unknown()).optional(),
++        })
++        .optional(),
++    })
++    .optional(),
+   allowedAddresses: allowedAddressesSchema,
+   serperApiKey: z.string().optional().default('${SERPER_API_KEY}'),
+   serperApiKeyPreview: apiKeyPreviewSchema,
+diff --git a/packages/data-provider/src/parameterSettings.spec.ts b/packages/data-provider/src/parameterSettings.spec.ts
+index f6ac41507a1662441a85e86dc74b9537ec1b766e..5bd6c9fb4150c5041bd46e541ae6e66d3b4ee204 100644
+--- a/packages/data-provider/src/parameterSettings.spec.ts
++++ b/packages/data-provider/src/parameterSettings.spec.ts
+@@ -17,6 +17,36 @@ const hasSetting = (params: SettingDefinition[], key: string) =>
+   params.some((param) => param.key === key);
+ 
+ describe('applyModelAwareDefaults', () => {
++  it.each(['qwen3.8-27b', 'qwen3.8-27b-q6k', 'provider/Qwen3.8-27B-Q6K'])(
++    'shows only original Qwen3.8 native thinking tiers for %s',
++    (model) => {
++      const settings = paramSettings[EModelEndpoint.custom] as SettingDefinition[];
++      const before = settings.find((setting) => setting.key === 'reasoning_effort');
++      const result = applyModelAwareDefaults(settings, EModelEndpoint.custom, model);
++
++      expect(result.find((setting) => setting.key === 'reasoning_effort')?.options).toEqual([
++        '',
++        'none',
++        'low',
++        'medium',
++        'xhigh',
++      ]);
++      expect(result.find((setting) => setting.key === 'temperature')).toBe(
++        settings.find((setting) => setting.key === 'temperature'),
++      );
++      expect(before?.options).toContain('high');
++    },
++  );
++
++  it.each([
++    'provider/Whittle Qwen 3.8 35B-A3B',
++    'qwen3.8-27b-obliterated-v3-q5km',
++    'qwen3.8-27b-other-finetune',
++  ])('preserves unrelated and derived model settings for %s', (model) => {
++    const settings = paramSettings[EModelEndpoint.custom] as SettingDefinition[];
++    expect(applyModelAwareDefaults(settings, EModelEndpoint.custom, model)).toBe(settings);
++  });
++
+   it('resolves the Google maxOutputTokens default for current Gemini models', () => {
+     const result = applyModelAwareDefaults(googleParams, EModelEndpoint.google, 'gemini-2.5-pro');
+     expect(maxOut(result)?.default).toBe(65535);
+diff --git a/packages/data-provider/src/parameterSettings.ts b/packages/data-provider/src/parameterSettings.ts
+index 8dbc93c9a277cb2b76573f0fcff8672dd62e0aaa..a35c190337f1146b935000e805f35cfa396c0ef4 100644
+--- a/packages/data-provider/src/parameterSettings.ts
++++ b/packages/data-provider/src/parameterSettings.ts
+@@ -1324,6 +1324,22 @@ export function applyModelAwareDefaults(
+   if (!model) {
+     return settings;
+   }
++  if (/^qwen3\.8-27b(?:-q6k)?$/i.test(model.split('/').pop() ?? '')) {
++    return settings.map((setting) =>
++      setting.key === 'reasoning_effort'
++        ? {
++            ...setting,
++            options: [
++              ReasoningEffort.unset,
++              ReasoningEffort.none,
++              ReasoningEffort.low,
++              ReasoningEffort.medium,
++              ReasoningEffort.xhigh,
++            ],
++          }
++        : setting,
++    );
++  }
+   if (/^grok-4[.-]7(?:$|[-:])/.test(model.split('/').pop() ?? '')) {
+     return settings.map((setting) =>
+       setting.key === 'reasoning_effort'
+diff --git a/patches/agents-4.0.1-context/README.md b/patches/agents-4.0.1-context/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..01198226babdf8f1dae57a92d99d094465c43760
+--- /dev/null
++++ b/patches/agents-4.0.1-context/README.md
+@@ -0,0 +1,15 @@
++# LibreChat agents 4.0.1 context accounting patch
++
++Counts replayed reasoning metadata, reserves the configured completion allowance, and retains the existing pruning of complete tool exchanges. Both published CJS and ESM files and the owning TypeScript sources are included. Source maps for changed distributions are disabled because their original positions are stale.
++
++After `npm ci`, from the LibreChat source directory:
++
++```sh
++node patches/agents-4.0.1-context/apply.cjs --sync-overlay
++node patches/agents-4.0.1-context/test-budget.cjs
++node patches/agents-4.0.1-context/test-usage.cjs
++```
++
++The script checks package version and SHA256 of every before/after file, rejects mixed or unknown versions, verifies patch application, and optionally copies verified files into the existing UI overlay build context. The stack Dockerfile must keep `COPY agents-context-patch /app/node_modules/@librechat/agents` after the original layers. Rebase deliberately when upstream changes; never apply blindly. No model calls are made by these commands/tests.
++
++Validation: real CJS/ESM budget and tool-pair tests and a real LangChain SDK mocked-transport usage test passed. Targeted TypeScript compilation reports four pre-existing errors (OpenRouter, Cloudflare, run types, schema types); an unmodified-source compiler-host control reports the same four codes/files, with no changed-file errors.
+diff --git a/patches/agents-4.0.1-context/agents-context.patch b/patches/agents-4.0.1-context/agents-context.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..d908389785e1ac9a2952fb5d7b7028acb54ac7f3
+--- /dev/null
++++ b/patches/agents-4.0.1-context/agents-context.patch
+@@ -0,0 +1,328 @@
++--- a/node_modules/@librechat/agents/src/utils/tokens.ts
+++++ b/node_modules/@librechat/agents/src/utils/tokens.ts
++@@ -1030,6 +1030,7 @@
++     };
++   };
++   const representedToolCallIds = new Set<string>();
+++  const representedReasoning = new Set<string>();
++ 
++   const processValue = (value: unknown, path: string): void => {
++     if (value != null && typeof value === 'object' && isProxy(value)) {
++@@ -1145,6 +1146,12 @@
++         }
++ 
++         const nestedValue = item[item.type];
+++        if (
+++          ['thinking', 'reasoning_content', 'reasoning'].includes(item.type) &&
+++          typeof nestedValue === 'string'
+++        ) {
+++          representedReasoning.add(nestedValue);
+++        }
++         if (nestedValue == null) {
++           numTokens += getBoundedStructuredTokenCount(item, countText);
++           continue;
++@@ -1215,6 +1222,25 @@
++   ensureSafeTokenMeasurement(numTokens, 'content');
++   const messageRole = (message as BaseMessage & { role?: unknown }).role;
++   if (messageType === 'ai' || messageRole === 'assistant') {
+++    // OpenAI-compatible tool episodes replay thinking outside content. Count
+++    // that wire-visible text too, without charging duplicate aliases/blocks.
+++    if (additionalKwargs != null) {
+++      for (const key of ['reasoning_content', 'reasoning']) {
+++        const reasoning = readTokenMetadataProperty(
+++          additionalKwargs,
+++          key,
+++          `additional_kwargs.${key}`
+++        );
+++        if (
+++          typeof reasoning === 'string' &&
+++          reasoning.length > 0 &&
+++          !representedReasoning.has(reasoning)
+++        ) {
+++          numTokens += countText(reasoning);
+++          representedReasoning.add(reasoning);
+++        }
+++      }
+++    }
++     const toolCalls = (message as AIMessage).tool_calls ?? [];
++     if (isProxy(toolCalls)) {
++       throw new UnsafeTokenMeasurementError({
++--- a/node_modules/@librechat/agents/src/messages/prune.ts
+++++ b/node_modules/@librechat/agents/src/messages/prune.ts
++@@ -86,6 +86,12 @@
++ /** Default fraction of the token budget reserved as headroom (5 %). */
++ export const DEFAULT_RESERVE_RATIO = 0.05;
++ 
+++function getCompletionReserve(tokens: number | undefined): number {
+++  return typeof tokens === 'number' && Number.isFinite(tokens) && tokens > 0
+++    ? Math.ceil(tokens)
+++    : 0;
+++}
+++
++ /** Provider framing reserved for the assistant reply label. */
++ export const REPLY_PRIMER_TOKENS = 3;
++ 
++@@ -136,6 +142,8 @@
++ export type PruneMessagesFactoryParams = {
++   provider?: ProviderName;
++   maxTokens: number;
+++  /** Configured completion allowance shares the provider's context window. */
+++  completionTokens?: number;
++   /** Per-tool-result character cap applied while reconciling cached counts. */
++   maxToolResultChars?: number;
++   startIndex: number;
++@@ -2661,11 +2669,16 @@
++         factoryParams.getInstructionTokens?.() ?? 0;
++       const emptyReserveRatio =
++         factoryParams.reserveRatio ?? DEFAULT_RESERVE_RATIO;
++-      const emptyBudget =
+++      const emptyBudget = Math.max(
+++        0,
++         factoryParams.maxTokens -
++-        (emptyReserveRatio > 0 && emptyReserveRatio < 1
++-          ? Math.round(factoryParams.maxTokens * emptyReserveRatio)
++-          : 0);
+++          Math.max(
+++            emptyReserveRatio > 0 && emptyReserveRatio < 1
+++              ? Math.round(factoryParams.maxTokens * emptyReserveRatio)
+++              : 0,
+++            getCompletionReserve(factoryParams.completionTokens)
+++          )
+++      );
++       const emptyReplyPrimerTokens = Math.round(
++         REPLY_PRIMER_TOKENS * calibrationRatio
++       );
++@@ -2984,11 +2997,13 @@
++         : estimatedInstructionTokens;
++ 
++     const reserveRatio = factoryParams.reserveRatio ?? DEFAULT_RESERVE_RATIO;
++-    const reserveTokens =
+++    const reserveTokens = Math.max(
++       reserveRatio > 0 && reserveRatio < 1
++         ? Math.round(factoryParams.maxTokens * reserveRatio)
++-        : 0;
++-    const pruningBudget = factoryParams.maxTokens - reserveTokens;
+++        : 0,
+++      getCompletionReserve(factoryParams.completionTokens)
+++    );
+++    const pruningBudget = Math.max(0, factoryParams.maxTokens - reserveTokens);
++ 
++     const effectiveMaxTokens = Math.max(
++       0,
++--- a/node_modules/@librechat/agents/src/graphs/Graph.ts
+++++ b/node_modules/@librechat/agents/src/graphs/Graph.ts
++@@ -3350,6 +3350,9 @@
++           provider: agentContext.provider,
++           tokenCounter: agentContext.tokenCounter,
++           maxTokens: agentContext.maxContextTokens,
+++          completionTokens: getConfiguredCompletionTokens(
+++            agentContext.clientOptions
+++          ),
++           maxToolResultChars: agentContext.maxToolResultChars,
++           thinkingEnabled: isThinkingEnabled(
++             agentContext.provider,
++--- a/node_modules/@librechat/agents/dist/cjs/utils/tokens.cjs
+++++ b/node_modules/@librechat/agents/dist/cjs/utils/tokens.cjs
++@@ -454,6 +454,7 @@
++ 		path: "message"
++ 	});
++ 	const representedToolCallIds = /* @__PURE__ */ new Set();
+++	const representedReasoning = new Set();
++ 	const processValue = (value, path) => {
++ 		if (value != null && typeof value === "object" && (0, node_util_types.isProxy)(value)) throw new UnsafeTokenMeasurementError({
++ 			reason: "content_proxy",
++@@ -512,6 +513,7 @@
++ 				continue;
++ 			}
++ 			const nestedValue = item[item.type];
+++			if (["thinking", "reasoning_content", "reasoning"].includes(item.type) && typeof nestedValue === "string") representedReasoning.add(nestedValue);
++ 			if (nestedValue == null) {
++ 				numTokens += getBoundedStructuredTokenCount(item, countText);
++ 				continue;
++@@ -552,6 +554,15 @@
++ 	ensureSafeTokenMeasurement(numTokens, "content");
++ 	const messageRole = message.role;
++ 	if (messageType === "ai" || messageRole === "assistant") {
+++        if (additionalKwargs != null) {
+++            for (const key of ["reasoning_content", "reasoning"]) {
+++                const reasoning = readTokenMetadataProperty(additionalKwargs, key, `additional_kwargs.${key}`);
+++                if (typeof reasoning === "string" && reasoning.length > 0 && !representedReasoning.has(reasoning)) {
+++                    numTokens += countText(reasoning);
+++                    representedReasoning.add(reasoning);
+++                }
+++            }
+++        }
++ 		const toolCalls = message.tool_calls ?? [];
++ 		if ((0, node_util_types.isProxy)(toolCalls)) throw new UnsafeTokenMeasurementError({
++ 			reason: "metadata_proxy",
++@@ -711,5 +722,3 @@
++ exports.getTokenCountForMessage = getTokenCountForMessage;
++ exports.hasUnsafeStructuredSerialization = hasUnsafeStructuredSerialization;
++ exports.readTokenMetadataProperty = readTokenMetadataProperty;
++-
++-//# sourceMappingURL=tokens.cjs.map
++\ No newline at end of file
++--- a/node_modules/@librechat/agents/dist/cjs/messages/prune.cjs
+++++ b/node_modules/@librechat/agents/dist/cjs/messages/prune.cjs
++@@ -30,6 +30,9 @@
++ 	for (let index = 0; index < prefixLength; index++) target[index] = prefix[index];
++ }
++ const DEFAULT_RESERVE_RATIO = .05;
+++function getCompletionReserve(tokens) {
+++    return typeof tokens === "number" && Number.isFinite(tokens) && tokens > 0 ? Math.ceil(tokens) : 0;
+++}
++ const REPLY_PRIMER_TOKENS = 3;
++ const ORIGINAL_CONTENT_MAX_CHARS = 2e6;
++ function enforceOriginalContentCap(map) {
++@@ -1152,7 +1155,7 @@
++ 		if (params.messages.length === 0) {
++ 			const emptyInstructionTokens = factoryParams.getInstructionTokens?.() ?? 0;
++ 			const emptyReserveRatio = factoryParams.reserveRatio ?? .05;
++-			const emptyBudget = factoryParams.maxTokens - (emptyReserveRatio > 0 && emptyReserveRatio < 1 ? Math.round(factoryParams.maxTokens * emptyReserveRatio) : 0);
+++			const emptyBudget = Math.max(0, factoryParams.maxTokens - Math.max(emptyReserveRatio > 0 && emptyReserveRatio < 1 ? Math.round(factoryParams.maxTokens * emptyReserveRatio) : 0, getCompletionReserve(factoryParams.completionTokens)));
++ 			const emptyReplyPrimerTokens = Math.round(3 * calibrationRatio);
++ 			return {
++ 				context: [],
++@@ -1313,8 +1316,8 @@
++ 		const estimateStable = bestInstructionEstimate != null && bestInstructionEstimate > 0 && Math.abs(estimatedInstructionTokens - bestInstructionEstimate) / bestInstructionEstimate < .1;
++ 		const currentInstructionTokens = bestInstructionOverhead != null && bestInstructionOverhead <= estimatedInstructionTokens && estimateStable ? bestInstructionOverhead : estimatedInstructionTokens;
++ 		const reserveRatio = factoryParams.reserveRatio ?? .05;
++-		const reserveTokens = reserveRatio > 0 && reserveRatio < 1 ? Math.round(factoryParams.maxTokens * reserveRatio) : 0;
++-		const pruningBudget = factoryParams.maxTokens - reserveTokens;
+++		const reserveTokens = Math.max(reserveRatio > 0 && reserveRatio < 1 ? Math.round(factoryParams.maxTokens * reserveRatio) : 0, getCompletionReserve(factoryParams.completionTokens));
+++		const pruningBudget = Math.max(0, factoryParams.maxTokens - reserveTokens);
++ 		const effectiveMaxTokens = Math.max(0, pruningBudget - currentInstructionTokens);
++ 		let calibratedTotalTokens = Math.round(totalTokens * calibrationRatio);
++ 		if (effectiveMaxTokens === 0 && factoryParams.summarizationEnabled === true && params.messages.length > 0) {
++@@ -1596,5 +1599,3 @@
++ exports.repairOrphanedToolMessages = repairOrphanedToolMessages;
++ exports.sanitizeOrphanToolBlocks = sanitizeOrphanToolBlocks;
++ exports.serializeToolCallInput = serializeToolCallInput;
++-
++-//# sourceMappingURL=prune.cjs.map
++\ No newline at end of file
++--- a/node_modules/@librechat/agents/dist/cjs/graphs/Graph.cjs
+++++ b/node_modules/@librechat/agents/dist/cjs/graphs/Graph.cjs
++@@ -1369,6 +1369,7 @@
++ 				provider: agentContext.provider,
++ 				tokenCounter: agentContext.tokenCounter,
++ 				maxTokens: agentContext.maxContextTokens,
+++                completionTokens: getConfiguredCompletionTokens(agentContext.clientOptions),
++ 				maxToolResultChars: agentContext.maxToolResultChars,
++ 				thinkingEnabled: require_request.isThinkingEnabled(agentContext.provider, agentContext.clientOptions),
++ 				indexTokenCountMap: agentContext.indexTokenCountMap,
++@@ -2652,5 +2653,3 @@
++ //#endregion
++ exports.Graph = Graph;
++ exports.StandardGraph = StandardGraph;
++-
++-//# sourceMappingURL=Graph.cjs.map
++\ No newline at end of file
++--- a/node_modules/@librechat/agents/dist/esm/utils/tokens.mjs
+++++ b/node_modules/@librechat/agents/dist/esm/utils/tokens.mjs
++@@ -454,6 +454,7 @@
++ 		path: "message"
++ 	});
++ 	const representedToolCallIds = /* @__PURE__ */ new Set();
+++	const representedReasoning = new Set();
++ 	const processValue = (value, path) => {
++ 		if (value != null && typeof value === "object" && isProxy(value)) throw new UnsafeTokenMeasurementError({
++ 			reason: "content_proxy",
++@@ -512,6 +513,7 @@
++ 				continue;
++ 			}
++ 			const nestedValue = item[item.type];
+++			if (["thinking", "reasoning_content", "reasoning"].includes(item.type) && typeof nestedValue === "string") representedReasoning.add(nestedValue);
++ 			if (nestedValue == null) {
++ 				numTokens += getBoundedStructuredTokenCount(item, countText);
++ 				continue;
++@@ -552,6 +554,15 @@
++ 	ensureSafeTokenMeasurement(numTokens, "content");
++ 	const messageRole = message.role;
++ 	if (messageType === "ai" || messageRole === "assistant") {
+++        if (additionalKwargs != null) {
+++            for (const key of ["reasoning_content", "reasoning"]) {
+++                const reasoning = readTokenMetadataProperty(additionalKwargs, key, `additional_kwargs.${key}`);
+++                if (typeof reasoning === "string" && reasoning.length > 0 && !representedReasoning.has(reasoning)) {
+++                    numTokens += countText(reasoning);
+++                    representedReasoning.add(reasoning);
+++                }
+++            }
+++        }
++ 		const toolCalls = message.tool_calls ?? [];
++ 		if (isProxy(toolCalls)) throw new UnsafeTokenMeasurementError({
++ 			reason: "metadata_proxy",
++@@ -696,5 +707,3 @@
++ };
++ //#endregion
++ export { IMAGE_TOKEN_SAFETY_MARGIN, TokenEncoderManager, UnsafeTokenMeasurementError, apportionTokenCounts, createTokenCounter, encodingForModel, encodingOfTokenCounter, estimateAnthropicImageTokens, estimateDocumentBlockTokens, estimateImageBlockTokens, estimateOpenAIImageTokens, estimateTimedMediaBlockTokens, extractImageDimensions, getTokenCountForMessage, hasUnsafeStructuredSerialization, readTokenMetadataProperty };
++-
++-//# sourceMappingURL=tokens.mjs.map
++\ No newline at end of file
++--- a/node_modules/@librechat/agents/dist/esm/messages/prune.mjs
+++++ b/node_modules/@librechat/agents/dist/esm/messages/prune.mjs
++@@ -30,6 +30,9 @@
++ 	for (let index = 0; index < prefixLength; index++) target[index] = prefix[index];
++ }
++ const DEFAULT_RESERVE_RATIO = .05;
+++function getCompletionReserve(tokens) {
+++    return typeof tokens === "number" && Number.isFinite(tokens) && tokens > 0 ? Math.ceil(tokens) : 0;
+++}
++ const REPLY_PRIMER_TOKENS = 3;
++ const ORIGINAL_CONTENT_MAX_CHARS = 2e6;
++ function enforceOriginalContentCap(map) {
++@@ -1152,7 +1155,7 @@
++ 		if (params.messages.length === 0) {
++ 			const emptyInstructionTokens = factoryParams.getInstructionTokens?.() ?? 0;
++ 			const emptyReserveRatio = factoryParams.reserveRatio ?? .05;
++-			const emptyBudget = factoryParams.maxTokens - (emptyReserveRatio > 0 && emptyReserveRatio < 1 ? Math.round(factoryParams.maxTokens * emptyReserveRatio) : 0);
+++			const emptyBudget = Math.max(0, factoryParams.maxTokens - Math.max(emptyReserveRatio > 0 && emptyReserveRatio < 1 ? Math.round(factoryParams.maxTokens * emptyReserveRatio) : 0, getCompletionReserve(factoryParams.completionTokens)));
++ 			const emptyReplyPrimerTokens = Math.round(3 * calibrationRatio);
++ 			return {
++ 				context: [],
++@@ -1313,8 +1316,8 @@
++ 		const estimateStable = bestInstructionEstimate != null && bestInstructionEstimate > 0 && Math.abs(estimatedInstructionTokens - bestInstructionEstimate) / bestInstructionEstimate < .1;
++ 		const currentInstructionTokens = bestInstructionOverhead != null && bestInstructionOverhead <= estimatedInstructionTokens && estimateStable ? bestInstructionOverhead : estimatedInstructionTokens;
++ 		const reserveRatio = factoryParams.reserveRatio ?? .05;
++-		const reserveTokens = reserveRatio > 0 && reserveRatio < 1 ? Math.round(factoryParams.maxTokens * reserveRatio) : 0;
++-		const pruningBudget = factoryParams.maxTokens - reserveTokens;
+++		const reserveTokens = Math.max(reserveRatio > 0 && reserveRatio < 1 ? Math.round(factoryParams.maxTokens * reserveRatio) : 0, getCompletionReserve(factoryParams.completionTokens));
+++		const pruningBudget = Math.max(0, factoryParams.maxTokens - reserveTokens);
++ 		const effectiveMaxTokens = Math.max(0, pruningBudget - currentInstructionTokens);
++ 		let calibratedTotalTokens = Math.round(totalTokens * calibrationRatio);
++ 		if (effectiveMaxTokens === 0 && factoryParams.summarizationEnabled === true && params.messages.length > 0) {
++@@ -1576,5 +1579,3 @@
++ }
++ //#endregion
++ export { CALIBRATION_RATIO_MAX, CALIBRATION_RATIO_MIN, DEFAULT_RESERVE_RATIO, ORIGINAL_CONTENT_MAX_CHARS, REPLY_PRIMER_TOKENS, TOOL_INPUT_ELISION_NOTE, applyFadingCaps, calculateTotalTokens, checkValidNumber, clampCalibrationRatio, createPruneMessages, enforceOriginalContentCap, getMessagesWithinTokenLimit, maskConsumedToolResults, preFlightTruncateToolCallInputs, preFlightTruncateToolResults, projectToolCallInputs, projectToolMessagesForProvider, repairOrphanedToolMessages, sanitizeOrphanToolBlocks, serializeToolCallInput };
++-
++-//# sourceMappingURL=prune.mjs.map
++\ No newline at end of file
++--- a/node_modules/@librechat/agents/dist/esm/graphs/Graph.mjs
+++++ b/node_modules/@librechat/agents/dist/esm/graphs/Graph.mjs
++@@ -1369,6 +1369,7 @@
++ 				provider: agentContext.provider,
++ 				tokenCounter: agentContext.tokenCounter,
++ 				maxTokens: agentContext.maxContextTokens,
+++                completionTokens: getConfiguredCompletionTokens(agentContext.clientOptions),
++ 				maxToolResultChars: agentContext.maxToolResultChars,
++ 				thinkingEnabled: isThinkingEnabled(agentContext.provider, agentContext.clientOptions),
++ 				indexTokenCountMap: agentContext.indexTokenCountMap,
++@@ -2651,5 +2652,3 @@
++ };
++ //#endregion
++ export { Graph, StandardGraph };
++-
++-//# sourceMappingURL=Graph.mjs.map
++\ No newline at end of file
++--- a/node_modules/@librechat/agents/dist/types/messages/prune.d.ts
+++++ b/node_modules/@librechat/agents/dist/types/messages/prune.d.ts
++@@ -29,6 +29,8 @@
++ export type PruneMessagesFactoryParams = {
++     provider?: ProviderName;
++     maxTokens: number;
+++    /** Configured completion allowance shares the provider's context window. */
+++    completionTokens?: number;
++     /** Per-tool-result character cap applied while reconciling cached counts. */
++     maxToolResultChars?: number;
++     startIndex: number;
+diff --git a/patches/agents-4.0.1-context/apply.cjs b/patches/agents-4.0.1-context/apply.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cbeed781b239ef8fb513383ed49d74381f5f9fd6
+--- /dev/null
++++ b/patches/agents-4.0.1-context/apply.cjs
+@@ -0,0 +1,32 @@
++const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
++const { execFileSync } = require('node:child_process');
++const source = path.resolve(__dirname, '../..');
++const pkg = path.join(source, 'node_modules/@librechat/agents');
++const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'patch-manifest.json'), 'utf8'));
++const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
++if (JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8')).version !== manifest.packageVersion) {
++  throw Error('Package version changed; review and rebase this patch first');
++}
++const states = manifest.files.map(file => {
++  const value = hash(path.join(pkg, file.path));
++  if (value === file.sha256) return 'before';
++  if (value === file.afterSHA256) return 'after';
++  throw Error(`Package drift: ${file.path}`);
++});
++if (states.every(x => x === 'before')) {
++  const args = ['--batch', '--forward', '-p1', '-d', source, '-i', path.join(__dirname, 'agents-context.patch')];
++  execFileSync('patch', ['--dry-run', ...args], { stdio: 'pipe' });
++  execFileSync('patch', args, { stdio: 'pipe' });
++} else if (!states.every(x => x === 'after')) {
++  throw Error('Partially modified package; restore from npm ci or review manually');
++}
++for (const file of manifest.files) {
++  if (hash(path.join(pkg, file.path)) !== file.afterSHA256) throw Error(`Patch verification failed: ${file.path}`);
++  if (process.argv.includes('--sync-overlay')) {
++    const output = path.join(source, '../ui-overlay/agents-context-patch', file.path);
++    fs.mkdirSync(path.dirname(output), { recursive: true });
++    fs.copyFileSync(path.join(pkg, file.path), output);
++  }
++}
++console.log(JSON.stringify({ verified: manifest.files.length, packageVersion: manifest.packageVersion,
++  overlaySynced: process.argv.includes('--sync-overlay') }));
+diff --git a/patches/agents-4.0.1-context/patch-manifest.json b/patches/agents-4.0.1-context/patch-manifest.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..826bbfa3d3be2bdb1373a8a12599bdac982f3d29
+--- /dev/null
++++ b/patches/agents-4.0.1-context/patch-manifest.json
+@@ -0,0 +1,55 @@
++{
++  "packageVersion": "4.0.1",
++  "files": [
++    {
++      "path": "src/utils/tokens.ts",
++      "sha256": "c2073d5816ebb46826d21f33172a762e5292850d89b4024227447b887ab2964e",
++      "afterSHA256": "e98299ea0dfe18f159ccb9e32006b1a103d9b6577cf02db8a48e83ce3b2bb995"
++    },
++    {
++      "path": "src/messages/prune.ts",
++      "sha256": "88bb120616bad3e1573c42c5e2878e04f55d1b2628d6a76c756f235f481ced09",
++      "afterSHA256": "4c16cadc878a9e7cf8f370dfdb777d14d1756c544e5ebf9dc6954d7470847b96"
++    },
++    {
++      "path": "src/graphs/Graph.ts",
++      "sha256": "6b86604cdc1eb48873217561697f2e31538aea8ade1c8c78f76da6f31c5ceaae",
++      "afterSHA256": "5500b2b808ca863d0d13441898f91b88d517eeea3f6429766f7f27e9cdc276ef"
++    },
++    {
++      "path": "dist/cjs/utils/tokens.cjs",
++      "sha256": "a1c06cd03d7c4d706f26f0de0d3624ed34ff82be63e387f7a1d029747396a348",
++      "afterSHA256": "06cb64983555710feeb9df4d12f880146f50851201a0b3814351ed181de38fc2"
++    },
++    {
++      "path": "dist/cjs/messages/prune.cjs",
++      "sha256": "7a7151d4dc1fd7e8f847a1df10bc8d154764235662caa92b5b60069c020e9326",
++      "afterSHA256": "ccf583b2cbc762a4f721b8bed74b164177df172cee3e393d43ad54c6d441f5d7"
++    },
++    {
++      "path": "dist/cjs/graphs/Graph.cjs",
++      "sha256": "851fe962cd3e33da3c154578e968f8376612cdd3c267499ab781fae30ea712fc",
++      "afterSHA256": "5b7faff7f94187497a964639378dc3c8fc9615f760a037952f29f0cd0fbf2215"
++    },
++    {
++      "path": "dist/esm/utils/tokens.mjs",
++      "sha256": "53a317c4be8a85c347b9c11562148237918a8fc28ba5dd8c4eceeeffabf9beca",
++      "afterSHA256": "af537ab45d47d364a8661ea92d0103b626cf0bb8d50c8e3a2e4345ce27f9932e"
++    },
++    {
++      "path": "dist/esm/messages/prune.mjs",
++      "sha256": "f2a5531317abc81c3c11b6e49771d6d259b484fc482bf8e08a55c77b21f941e9",
++      "afterSHA256": "907c9b7c6ac78f5207ab62d5c02454cc7e97e30ff19023200654a8f35554c20b"
++    },
++    {
++      "path": "dist/esm/graphs/Graph.mjs",
++      "sha256": "701127bdbb9f902051233f3334f5c0fe90c35a7e640aa5326ff1603e510231ab",
++      "afterSHA256": "f239a3ffabc03a71b73a39f658a7ea5172657452ce2215465cc6ef4ef9df7991"
++    },
++    {
++      "path": "dist/types/messages/prune.d.ts",
++      "sha256": "104d83b36495d207e841393b43fbf69eb5ea52ab8bb5adacc7f8bdf69d712fe0",
++      "afterSHA256": "62a97697c98dd0a688e8509933d0651b8405f4a98519b48a314a095ac2a371d0"
++    }
++  ]
++}
+\ No newline at end of file
+diff --git a/patches/agents-4.0.1-context/test-budget.cjs b/patches/agents-4.0.1-context/test-budget.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf32a7bcaaff50e5be0fa57a04d53c9aae3dc9d2
+--- /dev/null
++++ b/patches/agents-4.0.1-context/test-budget.cjs
+@@ -0,0 +1,62 @@
++const assert = require('node:assert/strict');
++const { pathToFileURL } = require('node:url');
++const root = process.env.LIBRECHAT_NODE_MODULES || require('node:path').resolve(__dirname, '../../node_modules');
++const agents = `${root}/@librechat/agents`;
++const { AIMessage, HumanMessage, ToolMessage } = require(`${agents}/dist/cjs/langchain/messages.cjs`);
++const { getTokenCountForMessage: count } = require(`${agents}/dist/cjs/utils/tokens.cjs`);
++const { createPruneMessages } = require(`${agents}/dist/cjs/messages/prune.cjs`);
++const chars = text => text.length;
++const measure = message => count(message, chars);
++const assistant = kwargs => new AIMessage({ content: 'ok', additional_kwargs: kwargs });
++const base = measure(assistant({}));
++assert.equal(measure(assistant({ reasoning_content: 'abc' })), base + 3);
++assert.equal(measure(assistant({ reasoning: 'abc' })), base + 3);
++assert.equal(measure(assistant({ reasoning_content: 'abc', reasoning: 'abc' })), base + 3);
++assert.equal(measure(assistant({ reasoning_content: 'abc', reasoning: 'different' })), base + 12);
++const block = [{ type: 'reasoning_content', reasoning_content: 'abc' }];
++assert.equal(measure(new AIMessage({ content: block, additional_kwargs: { reasoning_content: 'abc' } })),
++  measure(new AIMessage({ content: block })));
++assert.equal(measure(new HumanMessage({ content: 'ok', additional_kwargs: { reasoning_content: 'abc' } })),
++  measure(new HumanMessage({ content: 'ok' })));
++let getterCalls = 0;
++const unsafe = {};
++Object.defineProperty(unsafe, 'reasoning_content', { get() { getterCalls++; return 'secret'; } });
++assert.throws(() => measure(assistant(unsafe)), /metadata_accessor/);
++assert.equal(getterCalls, 0);
++
++function makePruner(extra = {}) {
++  return createPruneMessages({ maxTokens: 1000, startIndex: 0, tokenCounter: measure,
++    indexTokenCountMap: {}, getInstructionTokens: () => 50, ...extra });
++}
++assert.equal(makePruner()({ messages: [] }).contextBudget, 950);
++assert.equal(makePruner({ completionTokens: 400 })({ messages: [] }).contextBudget, 600);
++assert.equal(makePruner({ completionTokens: 400, reserveRatio: .8 })({ messages: [] }).contextBudget, 200);
++assert.equal(makePruner({ completionTokens: Infinity })({ messages: [] }).contextBudget, 950);
++assert.equal(makePruner({ completionTokens: 1200 })({ messages: [] }).contextBudget, 0);
++const messages = [
++  new HumanMessage('old question'),
++  new AIMessage({ content: '', tool_calls: [{ id: 'old', name: 'search', args: { q: 'old' } }],
++    additional_kwargs: { reasoning_content: 'r'.repeat(350) } }),
++  new ToolMessage({ content: 'old evidence '.repeat(40), tool_call_id: 'old' }),
++  new AIMessage('old answer'), new HumanMessage('current question'),
++  new AIMessage({ content: '', tool_calls: [{ id: 'new', name: 'search', args: { q: 'current' } }] }),
++  new ToolMessage({ content: 'current evidence', tool_call_id: 'new' }),
++];
++const result = makePruner({ completionTokens: 400 })({ messages });
++assert.equal(result.contextBudget, 600);
++assert(result.remainingContextTokens >= 0);
++assert(result.context.some(m => m.content === 'current question'));
++const calls = new Set(result.context.flatMap(m => (m.tool_calls || []).map(c => c.id)));
++const results = new Set(result.context.filter(m => m.getType() === 'tool').map(m => m.tool_call_id));
++assert.deepEqual(calls, results, 'pruned history must preserve tool-call/result pairs');
++assert(calls.has('new'));
++assert(result.context.length < messages.length, 'completion reservation must cause actual history pruning');
++
++(async () => {
++  const esm = await import(pathToFileURL(`${agents}/dist/esm/utils/tokens.mjs`).href);
++  const ep = await import(pathToFileURL(`${agents}/dist/esm/messages/prune.mjs`).href);
++  assert.equal(esm.getTokenCountForMessage(assistant({ reasoning_content: 'abc' }), chars), base + 3);
++  assert.equal(ep.createPruneMessages({ maxTokens: 1000, completionTokens: 400,
++    startIndex: 0, tokenCounter: measure, indexTokenCountMap: {} })({ messages: [] }).contextBudget, 600);
++  console.log('PASS: reasoning/aliases/duplicate blocks/accessor safety, completion reserve/default fallback, tool pairs, CJS+ESM');
++})().catch(error => { console.error(error); process.exitCode = 1; });
+diff --git a/patches/agents-4.0.1-context/test-usage.cjs b/patches/agents-4.0.1-context/test-usage.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4580238a9638fa062bbf546e9ed0c4bed3617bf
+--- /dev/null
++++ b/patches/agents-4.0.1-context/test-usage.cjs
+@@ -0,0 +1,33 @@
++const assert = require('node:assert/strict');
++const root = process.env.LIBRECHAT_NODE_MODULES || require('node:path').resolve(__dirname, '../../node_modules');
++const { getOpenAILLMConfig } = require(`${root}/@librechat/api`);
++const { ChatOpenAI } = require(`${root}/@langchain/openai`);
++const { HumanMessage } = require(`${root}/@librechat/agents/dist/cjs/langchain/messages.cjs`);
++const { llmConfig } = getOpenAILLMConfig({ apiKey: 'offline-test', streaming: true,
++  endpoint: 'Bifrost', baseURL: 'http://offline.invalid/v1',
++  modelOptions: { model: 'qwen3.8-27b-q6k' }, addParams: { streamUsage: true } });
++assert.equal(llmConfig.streamUsage, true);
++assert(Object.hasOwn(llmConfig, 'streamUsage'), 'createRun must see an explicit opt-in');
++let captured;
++const model = new ChatOpenAI({ ...llmConfig, configuration: { baseURL: 'http://offline.invalid/v1',
++  fetch: async (_url, init) => {
++    captured = JSON.parse(init.body);
++    const shared = { id: 'offline', object: 'chat.completion.chunk', created: 0, model: 'qwen3.8-27b-q6k' };
++    const events = [
++      { ...shared, choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: null }] },
++      { ...shared, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
++      { ...shared, choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } },
++    ];
++    return new Response(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('') + 'data: [DONE]\n\n',
++      { headers: { 'Content-Type': 'text/event-stream' } });
++  } } });
++(async () => {
++  let usage;
++  for await (const chunk of await model.stream([new HumanMessage('offline')])) {
++    if (chunk.usage_metadata) usage = chunk.usage_metadata;
++  }
++  assert.equal(captured.stream_options.include_usage, true);
++  assert.equal(usage.input_tokens, 100);
++  assert.equal(usage.output_tokens, 10);
++  console.log('PASS: endpoint addParams.streamUsage survives normalization, real SDK sends include_usage and decodes usage');
++})().catch(error => { console.error(error); process.exitCode = 1; });

@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 struct llama_model;
@@ -42,6 +43,34 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+
+
+struct llama_embd_link {
+    ggml_backend_event_t ev_tgt_done  = nullptr;
+    ggml_backend_event_t ev_copy_done = nullptr;
+
+    ggml_tensor * t_layer_inp_sink = nullptr;
+    ggml_tensor * t_embd_src_sink  = nullptr;
+
+
+
+
+
+    ggml_backend_event_t ev_h_tgt_done[2]  = { nullptr, nullptr };
+    ggml_backend_event_t ev_h_read_done[2] = { nullptr, nullptr };
+    ggml_tensor * t_h_sink_tgt = nullptr;
+    int32_t h_sink_group_last = 0;
+
+    ~llama_embd_link() {
+        ggml_backend_event_free(ev_tgt_done);
+        ggml_backend_event_free(ev_copy_done);
+        for (int i = 0; i < 2; ++i) {
+            ggml_backend_event_free(ev_h_tgt_done[i]);
+            ggml_backend_event_free(ev_h_read_done[i]);
+        }
+    }
+};
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -59,6 +88,21 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+
+
+
+
+
+
+    void synchronize_outputs();
+
+
+
+    void wait_outputs();
+
+
+
+    void pipeline_drain();
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -83,6 +127,11 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+
+    void    set_logits_topk(int32_t k);
+    void    set_logits_topk_only(bool only);
+    void    reserve_if_needed();
+    int32_t get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** logits);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -122,6 +171,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    bool set_qwen4exp_eagle3_features();
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 
@@ -139,6 +189,68 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 
+
+    bool enable_layer_inp_sink(const std::vector<uint32_t> & lids);
+
+    bool link_embd(llama_context * ctx_dft);
+
+    void set_embd_source(bool enable, int32_t token_offset);
+
+    bool layer_inp_sink_get(size_t token_offset, size_t n_tokens, float * dst);
+
+
+    int32_t layer_inp_sink_col(llama_seq_id seq_id, llama_pos pos) const;
+
+
+
+
+
+
+    bool enable_h_nextn_sink(bool is_target, uint32_t n_h_rows);
+
+
+    bool enable_draft_ring(int32_t n_max, bool with_p);
+    void draft_ring_begin(const llama_token * ids, size_t n);
+    const llama_token * draft_ring_tokens(int32_t step) const;
+    const float       * draft_ring_p     (int32_t step) const;
+
+
+    bool link_h_nextn(llama_context * ctx_dft);
+
+
+    void set_h_source(bool enable, const int32_t * cols, size_t n_cols);
+
+
+
+    void set_h_src_group(int32_t group);
+
+    int32_t h_nextn_sink_group() const;
+
+
+    void set_h_sink_offset(int32_t offset);
+
+
+    void set_h_sink_write(bool write);
+
+
+
+    void set_h_sink_first_pos(llama_seq_id seq_id, llama_pos pos_first);
+
+
+    bool h_sink_ubatch_skip(const llama_ubatch & ubatch) const;
+
+
+
+    bool h_nextn_sink_capture(const int32_t * src_cols, size_t n_cols);
+
+    bool h_nextn_sink_get(int32_t group, size_t token_offset, size_t n_tokens, float * dst);
+
+    int32_t h_nextn_sink_col(llama_seq_id seq_id, llama_pos pos) const;
+
+
+
+    bool synchronize_ubatch(int64_t ubatch_id);
+
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -154,11 +266,16 @@ struct llama_context {
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
     // returns nullptr only if ret != GGML_STATUS_SUCCESS
+    // pipeline: submit the ubatch to the prefill pipeline instead of computing it synchronously.
+    // ubatch_id orders the submission and is used later to wait for this ubatch's outputs
     llm_graph_result * process_ubatch(
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                         size_t     token_offset = 0,
+                           bool     pipeline = false,
+                        int64_t     ubatch_id = 0);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -213,6 +330,12 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
+    const std::vector<std::pair<std::string, ggml_tensor *>> & get_memory_tensors() const;
+
+
+
+    void comm_connect();
+
     //
     // training
     //
@@ -256,7 +379,7 @@ private:
 
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
-    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    bool extract_layer_inputs(ggml_backend_sched_t sched, const llm_graph_result * res, size_t token_offset, size_t n_tokens);
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
@@ -280,21 +403,49 @@ public:
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
     // reserve a graph with a dummy ubatch of the specified size
+    // n_embd > 0 reserves the graph of an embd ubatch with that row width (e.g. DFlash feature injection)
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr, uint32_t n_embd = 0,
+        ggml_backend_sched_t sched_override = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
+    llm_graph_result * get_gf_res_prev(int slot);
     llm_graph_result * get_gf_res_prev();
 
+
+    llm_graph_result * get_gf_res_pipe(int stage);
+
+
+    int gf_res_slot(const llama_ubatch & ubatch) const;
+
+
+    ggml_backend_sched_t sched_for_slot(int slot) const;
+
     llm_graph_params graph_params(
-                        llm_graph_result * res,
+                     ggml_backend_sched_t sched,
+                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                             size_t        token_offset = 0) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched) const;
+
+    ggml_status graph_compute_impl(ggml_backend_sched_t sched, ggml_cgraph * gf, bool batched);
+
+
+
+
+    void wait_submitted(ggml_backend_t backend);
+
+
+    void graph_set_threads(bool batched);
+
+
+
+    void perf_eval_update();
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -312,6 +463,7 @@ private:
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
+    void sched_new(size_t max_nodes, bool parallel);
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -346,6 +498,9 @@ private:
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
 
+
+    std::vector<std::pair<std::string, ggml_tensor *>> memory_tensors;
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
@@ -362,6 +517,116 @@ private:
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
+
+
+    ggml_context_ptr        ctx_sink;
+    ggml_backend_buffer_ptr buf_sink;
+    ggml_tensor *           t_layer_inp_sink = nullptr;
+    std::vector<uint32_t>   layer_inp_sink_layers;
+
+
+    std::vector<std::pair<llama_seq_id, llama_pos>> sink_cols;
+
+    std::unordered_map<llama_seq_id, std::vector<std::pair<llama_pos, int32_t>>> sink_cols_by_seq;
+
+
+    ggml_context_ptr        ctx_embd_src;
+    ggml_backend_buffer_ptr buf_embd_src;
+    ggml_tensor *           t_embd_src_sink = nullptr;
+
+
+
+
+    ggml_context_ptr        ctx_h_sink;
+    ggml_backend_buffer_ptr buf_h_sink;
+    ggml_tensor *           t_h_sink = nullptr;
+    bool                    h_sink_is_target = false;
+
+
+
+    ggml_backend_t          backend_h_sink = nullptr;
+    uint32_t                h_sink_extra = 0;
+
+
+    std::vector<std::pair<llama_seq_id, llama_pos>> h_sink_cols;
+
+    std::unordered_map<llama_seq_id, std::vector<std::pair<llama_pos, int32_t>>> h_sink_cols_by_seq;
+
+
+
+    bool                 h_src_enable = false;
+    std::vector<int32_t> h_src_cols;
+
+
+
+    int32_t h_sink_offset = 0;
+
+    bool    h_sink_write = true;
+
+
+    int32_t h_sink_group = 0;
+
+
+    int32_t h_src_group = -1;
+
+
+
+
+    std::vector<llama_pos> h_sink_first_pos;
+
+
+    int64_t pipeline_ubatch_last = -1;
+
+
+    std::shared_ptr<llama_embd_link> embd_link;
+    bool    embd_src_enable = false;
+    int32_t embd_src_offset = 0;
+
+
+
+
+    buffer_view<float>       topk_logits = {nullptr, 0};
+    buffer_view<int32_t>     topk_ids    = {nullptr, 0};
+    std::vector<llama_token> topk_ids_row;
+
+
+    bool logits_full = true;
+
+
+
+
+
+
+    ggml_context_ptr        ctx_draft_ring;
+    ggml_context_ptr        ctx_draft_ring_host;
+    ggml_backend_buffer_ptr buf_draft_ring;
+    ggml_backend_buffer_ptr buf_draft_ring_host;
+    ggml_tensor *           t_draft_ring       = nullptr;
+    ggml_tensor *           t_draft_ring_stage = nullptr;
+    ggml_tensor *           t_draft_ring_tok   = nullptr;
+    ggml_tensor *           t_draft_ring_p     = nullptr;
+    ggml_backend_t          backend_draft_ring = nullptr;
+    bool                    draft_ring_ptop    = false;
+    int32_t                 draft_ring_n_max   = 0;
+    int32_t                 draft_ring_i       = 0;
+
+
+
+
+
+    ggml_backend_event_t    ev_inputs_dec      = nullptr;
+
+
+
+
+    bool outputs_ready = true;
+
+
+
+
+    ggml_backend_event_t ev_outputs          = nullptr;
+    ggml_backend_t       ev_outputs_backend  = nullptr;
+    bool                 ev_outputs_recorded = false;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
@@ -404,6 +669,20 @@ private:
     ggml_backend_sched_ptr sched;
 
     sched_params sched_params_cur;
+
+
+    ggml_backend_sched_ptr sched_slot0;
+
+
+
+    ggml_backend_sched_ptr sched_dec;
+
+
+    uint32_t n_dec_max = 0;
+
+
+
+    int64_t pipeline_ubatch_id = 0;
 
     bool sched_need_reserve = true;
 
@@ -450,11 +729,23 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+
+
+    int64_t comm_ne_allreduce      = 0;
+    int64_t comm_ne_reduce_scatter = 0;
+
+    // Separate arenas give batches with different graph layouts distinct CUDA graph cache keys:
+    // by outputs for regular contexts, by input kind (embd/token) for DFlash drafts,
+    // slot 2 for decode batches when sched_dec is enabled
+    std::array<llm_graph_result_ptr, 3> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
-    llm_graph_result * gf_res_prev_active = nullptr;
+
+
+
+    std::vector<llm_graph_result_ptr> gf_res_pipe;
+
+    std::array<llm_graph_result *, 3> gf_res_prev_active = { nullptr, nullptr, nullptr };
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

@@ -1,0 +1,19 @@
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -463,3 +463,5 @@
+         float kqmax_new = KQ_max_shared[j_VKQ][threadIdx.x];
+-        kqmax_new = warp_reduce_max(kqmax_new);
++        // The vector kernel needs an all-lane XOR reduction. The grouped SM70
++        // header also declares a lane-zero-only overload with the same name.
++        kqmax_new = warp_reduce_max<WARP_SIZE>(kqmax_new);
+         const float kqmax_scale = expf(KQ_max[j_VKQ] - kqmax_new);
+@@ -501,3 +503,3 @@
+         KQ_sum[j_VKQ] *= kqmax_scale;
+-        KQ_sum[j_VKQ] = warp_reduce_sum(KQ_sum[j_VKQ]);
++        KQ_sum[j_VKQ] = warp_reduce_sum<WARP_SIZE>(KQ_sum[j_VKQ]);
+         if (threadIdx.x == 0) {
+@@ -510,3 +512,3 @@
+             KQ_sum[j_VKQ] = KQ_sum_shared[j_VKQ][threadIdx.x];
+-            KQ_sum[j_VKQ] = warp_reduce_sum(KQ_sum[j_VKQ]);
++            KQ_sum[j_VKQ] = warp_reduce_sum<WARP_SIZE>(KQ_sum[j_VKQ]);
+ 

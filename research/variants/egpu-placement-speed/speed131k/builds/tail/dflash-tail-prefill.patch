@@ -1,0 +1,293 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,5 @@
++#include "src/llama-model.h"
++#include <numeric>
+ #include "server-fast-top1.h"
+ #include <cstdlib>
+ #include <cstring>
+@@ -303,6 +305,13 @@
+     };
+     tts_ctx tts;
+ 
++    struct dflash_tail_progress {
++        int32_t total = 0;
++        int32_t cutoff = 0;
++        int32_t skipped = 0;
++        int32_t injected = 0;
++    } dflash_tail;
++
+     // speculative decoding
+     common_speculative * spec;
+ 
+@@ -406,6 +415,11 @@
+     }
+ 
+     void prompt_clear() {
++        if (dflash_tail.skipped) {
++            SLT_INF(*this, "QWEN38_DFLASH_TAIL_PREFILL discard skipped=%d injected=%d total=%d\n",
++                    dflash_tail.skipped, dflash_tail.injected, dflash_tail.total);
++        }
++        dflash_tail = {};
+         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
+ 
+         mem.seq_rm(id, -1, -1);
+@@ -694,6 +708,10 @@
+             t_last_used = ggml_time_us();
+ 
+             state = SLOT_STATE_IDLE;
++
++            if (dflash_tail.skipped) {
++                prompt_clear(); // incomplete prompt has target rows without corresponding draft SWA
++            }
+ 
+             // do not keep context of the child slots - the parent's context is enough
+             // nor of the stateless slots - no task ever reuses it
+@@ -1993,7 +2011,7 @@
+         llama_pos pos_ckpt     = 0;
+ 
+         for (const server_slot & other : slots) {
+-            if (other.id == slot.id || other.prompt.tokens.empty()) {
++            if (other.id == slot.id || other.dflash_tail.skipped || other.prompt.tokens.empty()) {
+                 continue;
+             }
+ 
+@@ -5062,6 +5080,191 @@
+         return true;
+     }
+ 
++    static bool dflash_tail_only_type(const std::vector<common_speculative_type> & types) {
++        // common_params starts with NONE; --spec-type appends to that vector.
++        // common_speculative_init ignores the NONE bit when constructing impls.
++        bool found = false;
++        for (auto type : types) {
++            if (type == COMMON_SPECULATIVE_TYPE_NONE) {
++                continue;
++            }
++            if (found || (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH &&
++                          type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) {
++                return false;
++            }
++            found = true;
++        }
++        return found;
++    }
++
++    // Start only with an empty draft sequence. Keep one complete SWA allocation plus
++    // a target batch and speculative margin, aligned so its physical ring phase matches.
++    int32_t dflash_tail_cutoff(const server_slot & slot) const {
++        const auto & dp = params_base.speculative;
++        if (!slot.task || slot.task->n_tokens() <= 32768) {
++            return 0;
++        }
++        auto bypass = [&](const char * reason) {
++            SLT_INF(slot, "QWEN38_DFLASH_TAIL_PREFILL bypass reason=%s total=%d\n", reason, slot.task->n_tokens());
++            return 0;
++        };
++        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() ||
++                slot.task->is_parent() || slot.task->n_tokens_shared || slot.task->need_embd() ||
++                slot.task->tokens.has_mtmd || slot.mctx || !slot.lora.empty()) {
++            return bypass("task-shape");
++        }
++        if (slot.task->params.n_cache_reuse || slot.stats.n_prompt_cached || !slot.prompt.checkpoints.empty() ||
++                params_base.ctx_shift || params_base.swa_full || ((slots.size() == 1) == params_base.kv_unified) ||
++                params_base.n_ctx_checkpoints || params_base.cache_ram_mib || prompt_cache) {
++            return bypass("cache-policy");
++        }
++        if (dp.has_synth() || !dflash_tail_only_type(dp.types) || dp.draft.probabilistic ||
++                dp.draft.n_max < 1 || dp.draft.n_max > 5 || !ctx_dft) {
++            return bypass("spec-policy");
++        }
++        if (model_tgt->arch != LLM_ARCH_QWEN35 || model_tgt->hparams.n_layer() != 64 ||
++                model_tgt->hparams.n_embd != 5120 || model_dft->arch != LLM_ARCH_DFLASH ||
++                llama_model_dflash_variant(model_dft) != LLAMA_DFLASH_VARIANT_DFLASH2 ||
++                llama_model_dflash_selector_top_k(model_dft) != 16 || !model_dft->fc ||
++                model_dft->hparams.swa_type != LLAMA_SWA_TYPE_STANDARD ||
++                model_dft->hparams.n_layer() != 5 || model_dft->hparams.n_swa != 2048) {
++            return bypass("model-metadata");
++        }
++        if (llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) >= 0) {
++            return bypass("draft-sequence-not-empty");
++        }
++        for (uint32_t i = 0; i < model_dft->hparams.n_layer(); ++i) {
++            if (!model_dft->hparams.is_swa(i) || model_dft->layers[i].dflash_ctx_mix) {
++                return bypass("layer-swa-or-ctx-mix");
++            }
++        }
++        const int32_t block = llama_n_batch(ctx_tgt);
++        const int32_t chunk = llama_n_ubatch(ctx_dft);
++        const int32_t ring = GGML_PAD(2048 * (params_base.kv_unified ? llama_n_seq_max(ctx_dft) : 1) + chunk, 256);
++        if (block <= 0 || chunk <= 0 || block > 4096 || chunk > 4096 ||
++                block % chunk || ring % chunk || llama_n_ctx(ctx_dft) < (uint32_t) ring) {
++            return bypass("batch-ring-alignment");
++        }
++        const int32_t step = std::lcm(block, ring);
++        return ((slot.task->n_tokens() - ring - block - dp.draft.n_max - 1) / step) * step;
++    }
++
++    struct dflash_tail_batch {
++        server_slot * slot = nullptr;
++        int32_t count = 0;
++        bool skip = false;
++        bool invalid = false;
++    };
++
++    dflash_tail_batch dflash_tail_view(int32_t off, bool has_output) {
++        static const bool enabled = [] {
++            const char * v = std::getenv("QWEN38_DFLASH_TAIL_PREFILL");
++            return v && std::strcmp(v, "1") == 0;
++        }();
++        const int32_t size = batch.view.size();
++        if (!enabled || slots.empty() || slots.size() > 2 || size == 0) {
++            return {};
++        }
++        server_slot * owner = nullptr;
++        for (auto & slot : slots) {
++            if (slot.dflash_tail.total) {
++                owner = &slot;
++                break;
++            }
++        }
++        if (!owner) {
++            if (has_output || size != (int32_t) llama_n_batch(ctx_tgt) || batch.tokens[off].pos[0] != 0) {
++                if (batch.tokens[off].pos[0] == 0) {
++                    for (const auto & slot : slots) {
++                        if (slot.id == batch.tokens[off].id_slot && slot.task && slot.task->n_tokens() > 32768) {
++                            SLT_INF(slot, "QWEN38_DFLASH_TAIL_PREFILL bypass reason=initial-batch rows=%d output=%d\n", size, has_output);
++                        }
++                    }
++                }
++                return {};
++            }
++            for (auto & slot : slots) {
++                if (slot.id == batch.tokens[off].id_slot) {
++                    owner = &slot;
++                } else if (slot.is_processing() || slot.prompt.n_tokens() ||
++                        (ctx_dft && llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) >= 0)) {
++                    // Starting ring phase is constrained only with no other draft sequence.
++                    const auto & start = slots[batch.tokens[off].id_slot];
++                    if (start.task && start.task->n_tokens() > 32768) {
++                        SLT_INF(start, "QWEN38_DFLASH_TAIL_PREFILL bypass reason=peer-occupied peer=%d\n", slot.id);
++                    }
++                    return {};
++                }
++            }
++            if (!owner) {
++                return {};
++            }
++            const int32_t cutoff = dflash_tail_cutoff(*owner);
++            if (cutoff <= 0) {
++                return {};
++            }
++            owner->dflash_tail.total = owner->task->n_tokens();
++            owner->dflash_tail.cutoff = cutoff;
++        }
++
++        auto & state = owner->dflash_tail;
++        const int32_t begin = state.skipped + state.injected;
++        bool valid = owner->task && (owner->state == SLOT_STATE_PROCESSING_PROMPT ||
++                                     owner->state == SLOT_STATE_DONE_PROMPT);
++        bool output = false;
++        bool exclusive = true;
++        for (const auto & peer : slots) {
++            if (peer.id != owner->id && peer.is_processing()) {
++                exclusive = false;
++            }
++        }
++        int32_t count = 0;
++        for (int32_t i = 0; i < size; ++i) {
++            const auto & t = batch.tokens[off + i];
++            const auto & view = batch.view.tokens[i];
++            if (t.id_slot != owner->id) {
++                exclusive = false;
++                continue;
++            }
++            const int32_t pos = begin + count++;
++            valid &= view.seq_id == owner->id && view.seq_ids_extra.empty() && t.is_prompt &&
++                     t.token != LLAMA_TOKEN_NULL && t.i_embd < 0 && t.pos[0] == pos &&
++                     !t.decision_order && !t.decision_group && (!t.output || pos == state.total - 1);
++            output |= t.output;
++        }
++        // Once a peer joins, or a smaller target batch breaks alignment, process
++        // every subsequent view normally. At least the entire original tail remains.
++        if (!exclusive || (begin < state.cutoff && size != (int32_t) llama_n_batch(ctx_tgt))) {
++            if (state.skipped == 0) {
++                state = {};
++                return {};
++            }
++            if (state.cutoff > state.skipped) {
++                SLT_INF(*owner, "QWEN38_DFLASH_TAIL_PREFILL resume_injection skipped=%d peer_active=%d\n",
++                        state.skipped, !exclusive);
++            }
++            state.cutoff = state.skipped;
++        }
++        if (count == 0) {
++            return {};
++        }
++        const int32_t end = begin + count;
++        valid &= end <= state.total && (output == (end == state.total));
++        if (!valid) {
++            if (state.skipped == 0) {
++                SLT_INF(*owner, "QWEN38_DFLASH_TAIL_PREFILL bypass reason=initial-row-layout total=%d rows=%d\n", state.total, count);
++                state = {};
++                return {};
++            }
++            // Finish native mixed-batch injection before release clears only this sequence.
++            return {owner, count, false, true};
++        }
++        if (begin == 0) {
++            SLT_INF(*owner, "QWEN38_DFLASH_TAIL_PREFILL start total=%d cutoff=%d\n", state.total, state.cutoff);
++        }
++        return {owner, count, !output && end <= state.cutoff, false};
++    }
++
+     // returns true = success ; false = retry with smaller batch size
+     // throw std::runtime_error on fatal error
+     bool decode(int32_t & n_batch, int32_t off) {
+@@ -5182,9 +5385,14 @@
+         //       for now, always re-evaluate for simplicity
+         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
+         if (spec) {
++            const auto plan = dflash_tail_view(off, has_output);
++            auto * tail = plan.slot;
++            const bool skip = plan.skip;
+             bool ok = true;
+             queue_tasks.yield_to_queue([&]() {
+-                ok = common_speculative_process(spec.get(), batch.view);
++                if (!skip) {
++                    ok = common_speculative_process(spec.get(), batch.view);
++                }
+ 
+ 
+ 
+@@ -5198,10 +5406,30 @@
+             });
+ 
+             if (!ok) {
++                if (tail && tail->dflash_tail.skipped) {
++                    send_error(*tail, "failed DFlash2 tail injection");
++                    tail->release();
++                }
+                 SRV_ERR("%s", "failed to process speculative batch\n");
+ 
+                 // TODO: handle error
+                 throw std::runtime_error("failed to process speculative batch");
++            }
++            if (plan.invalid) {
++                send_error(*tail, "DFlash2 tail prefill lost contiguous prompt layout");
++                tail->release(); // native injection has finished; peers keep their slots
++            } else if (tail) {
++                auto & state = tail->dflash_tail;
++                if (skip) {
++                    state.skipped += plan.count;
++                } else {
++                    state.injected += plan.count;
++                }
++                if (state.skipped + state.injected == state.total) {
++                    SLT_INF(*tail, "QWEN38_DFLASH_TAIL_PREFILL complete skipped=%d injected=%d total=%d\n",
++                            state.skipped, state.injected, state.total);
++                    state = {};
++                }
+             }
+         }
+ 

@@ -4,8 +4,11 @@
 #include "common.h"
 #include "fit.h"
 #include "log.h"
+#include "speculative.h"
 
+#include <algorithm>
 #include <cinttypes>
+#include <vector>
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
@@ -29,9 +32,30 @@ int llama_fit_params(int argc, char ** argv) {
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
+
+
+
+
+
+
+
+    if (cparams.n_outputs_max == 0) {
+        const auto output_limits = common_get_output_limits(params);
+        cparams.n_outputs_max         = output_limits.total;
+        cparams.n_outputs_max_per_seq = output_limits.per_seq;
+    }
+
     if (!params.fit_params_print) {
+        std::vector<size_t> fit_margins = params.fit_params_target;
+        if (!params.fit_params_target_set) {
+            for (size_t & m : fit_margins) {
+                m -= std::min(m, COMMON_FIT_TARGET_DEFAULT);
+            }
+        }
         const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
-                params.tensor_split, params.tensor_buft_overrides.data(), params.fit_params_target.data(), params.fit_params_min_ctx,
+                params.tensor_split, params.tensor_buft_overrides.data(), fit_margins.data(), params.fit_params_target_set,
+                params.fit_params_min_ctx,
+                params.cache_ram_mib,
                 nullptr,
                 params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
         if (status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {

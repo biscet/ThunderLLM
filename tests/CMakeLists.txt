@@ -443,3 +443,41 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+llama_build_and_test(test-backend-ops-v100.cpp LINK llama-common ggml Threads::Threads)
+target_include_directories(test-backend-ops-v100 PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build_and_test(test-spec-reject.cpp LINK llama-common ggml Threads::Threads)
+target_include_directories(test-spec-reject PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build_and_test(test-kv-ring.cpp LINK llama-common ggml Threads::Threads)
+target_include_directories(test-kv-ring PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build_and_test(test-expert-assign.cpp LINK llama-common ggml Threads::Threads)
+target_include_directories(test-expert-assign PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build_and_test(test-expert-store.cpp LINK llama-common ggml Threads::Threads)
+target_include_directories(test-expert-store PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build_and_test(test-numa-plan.cpp LINK llama-common ggml Threads::Threads)
+target_include_directories(test-numa-plan PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build_and_test(test-numa-segment.cpp LINK llama-common ggml Threads::Threads)
+target_include_directories(test-numa-segment PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build_and_test(test-sched-pipeline.cpp LINK llama-common ggml Threads::Threads)
+target_include_directories(test-sched-pipeline PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build_and_test(test-ple-reader.cpp LINK llama-common ggml Threads::Threads)
+target_include_directories(test-ple-reader PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build_and_test(test-cuda-host-register.cpp LINK llama-common ggml Threads::Threads)
+target_include_directories(test-cuda-host-register PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+if (GGML_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(test-cuda-host-register PRIVATE CUDA::cudart)
+endif()
+
+llama_build_and_test(test-sched-select.cpp LINK ggml)
+set_tests_properties(test-sched-select PROPERTIES SKIP_RETURN_CODE 77)

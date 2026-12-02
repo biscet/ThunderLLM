@@ -1,0 +1,39 @@
+--- a/client.js
++++ b/client.js
+@@ -3,6 +3,7 @@
+ const { getBufferString, HumanMessage } = require('@librechat/agents/langchain/messages');
+ const {
+   createRun,
++  Tokenizer,
+   isEnabled,
+   checkAccess,
+   buildRunToolSet,
+@@ -2284,6 +2285,12 @@
+   }
+ 
+   async buildMessages(messages, parentMessageId, _buildOptions, opts) {
++    const selectedModel = this.options?.agent?.model || this.options?.req?.body?.model || this.model;
++    const useQwenBudget = selectedModel === 'qwen3.8-27b-q6k';
++    if (useQwenBudget) {
++      // Synchronous formatting otherwise charges UTF-8 bytes while the encoding loads.
++      await Tokenizer.initEncoding(this.getEncoding());
++    }
+     if (this.eventActorContinuation === 'cold') {
+       /** Compatibility was rejected after warm state preparation. Rebuild all
+        * non-checkpointed state from durable history, never from that stale head. */
+@@ -2635,8 +2642,15 @@
+        * quote block this turn prepends. Recounting from the quote-merged memory
+        * copy keeps context accounting accurate (and self-heals stale counts).
+        */
++      // Recount long Qwen user text so previously persisted cold-start estimates heal on reuse.
++      const content = formattedMessage.content;
++      const recountQwenText = useQwenBudget && formattedMessage.role === 'user' &&
++        (typeof content === 'string' ? content.length > 4096 :
++          Array.isArray(content) && content.some((part) =>
++            part?.type === 'text' && typeof part.text === 'string' && part.text.length > 4096));
+       const needsCanonicalTokenCount =
+         !hasDbTokenCount ||
++        recountQwenText ||
+         (this.isVisionModel && (message.image_urls || message.files)) ||
+         (Array.isArray(message.quotes) && message.quotes.length > 0);
+ 

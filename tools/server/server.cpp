@@ -880,6 +880,13 @@ int llama_server(int argc, char ** argv) {
         return 1;
     }
 
+    // Qwen38's DFlash2 service requests full-logit verification by default.
+    if (const char * value = std::getenv("QWEN38_DFLASH_N_PROBS")) {
+        if (std::string(value) == "1") {
+            params.sampling.n_probs = 1;
+        }
+    }
+
     SRV_INF("%s", "initializing ...\n");
 
     llama_backend_init();

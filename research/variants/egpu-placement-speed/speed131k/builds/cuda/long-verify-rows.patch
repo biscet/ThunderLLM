@@ -1,0 +1,238 @@
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1041,7 +1041,8 @@
+ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
+     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
+-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
++    const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
++    const int row_slabs = 1, const fattn_kernel_t scalar_split_reference = nullptr
+ ) {
+     constexpr int ncols = ncols1 * ncols2;
+ 
+@@ -1203,9 +1204,13 @@
+         nb23 = 0;
+     }
+ 
+-    const dim3 block_dim(warp_size, nwarps, 1);
++    const dim3 block_dim(warp_size, nwarps, row_slabs);
+     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
+-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
++    // Keep each verifier row's KV partition boundaries and final summation order
++    // identical to a separate canonical one-row launch.
++    const fattn_kernel_t occupancy_kernel = scalar_split_reference ? scalar_split_reference : fattn_kernel;
++    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, occupancy_kernel,
++            warp_size * nwarps, nbytes_shared));
+     GGML_ASSERT(max_blocks_per_sm > 0);
+     int parallel_blocks = max_blocks_per_sm;
+ 
+@@ -1266,10 +1271,11 @@
+         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
+         // Test whether parallel_blocks can be set to a higher value for better efficiency.
+         const int blocks_per_wave = nsm * max_blocks_per_sm;
++        const int partition_tiles = scalar_split_reference ? Q->ne[2]*Q->ne[3] : ntiles_dst;
+         int nwaves_best = 0;
+         int efficiency_percent_best = 0;
+         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
+-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
++            const int nblocks_total = partition_tiles * parallel_blocks_test;
+             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
+             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
+ 
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -16,8 +16,8 @@
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wpass-failed"
+ #endif // __clang__
+-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
+-__launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
++template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, int row_slabs = 1> // D == head size
++__launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device()*row_slabs, 1)
+ static __global__ void flash_attn_ext_vec(
+         const char * Q_ptr,
+         const char * K_ptr,
+@@ -103,7 +103,14 @@
+     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, float, V_rows_per_thread>();
+ #endif // V_DOT2_F32_F16_AVAILABLE
+ 
+-    const int ic0 = blockIdx.x * ncols; // Index of the Q/QKV column to work on.
++    static_assert(row_slabs == 1 || (row_slabs == 2 && ncols == 1 &&
++            type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16));
++    const int slab = row_slabs == 1 ? 0 : threadIdx.z;
++    const int row = blockIdx.x * ncols * row_slabs + slab;
++    // For an odd row count the spare slab follows all block-wide barriers,
++    // reads the final valid row and suppresses its two global writes.
++    const bool store_row = row_slabs == 1 || row < int(ne01.z);
++    const int ic0 = row_slabs == 1 ? row : min(row, int(ne01.z) - 1);
+ 
+     const int sequence = blockIdx.z / ne02;
+     const int head = blockIdx.z - sequence*ne02;
+@@ -125,11 +132,12 @@
+     constexpr int ne_combine = nwarps*V_cols_per_iter*D;
+ #ifdef V_DOT2_F32_F16_AVAILABLE
+     half2            VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
+-    __shared__ half   KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
++    __shared__ half   KQ_storage[row_slabs][ne_KQ > ne_combine ? ne_KQ : ne_combine];
+ #else
+     float2           VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
+-    __shared__ float  KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
+-#endif // V_DOT2_F32_F16_AVAILABLE
++    __shared__ float  KQ_storage[row_slabs][ne_KQ > ne_combine ? ne_KQ : ne_combine];
++#endif // V_DOT2_F32_F16_AVAILABLE
++    auto * KQ = KQ_storage[slab];
+ 
+     float KQ_max[ncols];
+     float KQ_sum[ncols];
+@@ -434,8 +442,10 @@
+         }
+     }
+ 
+-    __shared__ float KQ_max_shared[ncols][WARP_SIZE];
+-    __shared__ float KQ_sum_shared[ncols][WARP_SIZE];
++    __shared__ float KQ_max_storage[row_slabs][ncols][WARP_SIZE];
++    __shared__ float KQ_sum_storage[row_slabs][ncols][WARP_SIZE];
++    auto & KQ_max_shared = KQ_max_storage[slab];
++    auto & KQ_sum_shared = KQ_sum_storage[slab];
+ #pragma unroll
+     for (int j = 0; j < ncols; ++j) {
+         if (threadIdx.y == 0) {
+@@ -506,7 +516,7 @@
+ 
+         __syncthreads();
+ 
+-        if (nthreads <= D || tid < D) {
++        if (store_row && (nthreads <= D || tid < D)) {
+             KQ_sum[j_VKQ] = KQ_sum_shared[j_VKQ][threadIdx.x];
+             KQ_sum[j_VKQ] = warp_reduce_sum(KQ_sum[j_VKQ]);
+ 
+@@ -533,7 +543,7 @@
+ 
+     }
+ 
+-    if (gridDim.y != 1 && tid < ncols && (ncols == 1 || ic0 + tid < int(ne01.z))) {
++    if (store_row && gridDim.y != 1 && tid < ncols && (ncols == 1 || ic0 + tid < int(ne01.z))) {
+         dst_meta[((sequence*int(ne01.z) + ic0 + tid)*ne02 + head)*gridDim.y + blockIdx.y] = make_float2(KQ_max[tid], KQ_sum[tid]);
+     }
+ #else
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -990,6 +990,50 @@
+ 
+ static void ggml_cuda_flash_attn_ext_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
++// The canonical per-row path and batched verifier use exactly the same mask expansion.
++using dense_fattn_fn = void (*)(ggml_backend_cuda_context &, ggml_tensor *);
++static void ggml_cuda_flash_attn_with_dense_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst, dense_fattn_fn run) {
++    const ggml_tensor * mask = dst->src[3];
++    if (!mask || mask->type != GGML_TYPE_I32) {
++        run(ctx, dst);
++        return;
++    }
++    const int64_t n_kv = dst->src[1]->ne[1];
++
++    ggml_cuda_pool_alloc<half> mask_f16(ctx.pool(), n_kv*mask->ne[1]*mask->ne[2]*mask->ne[3]);
++
++    const dim3 block(256, 1, 1);
++    const dim3 grid(
++        (unsigned) ((n_kv + block.x - 1)/block.x),
++        (unsigned) std::min<int64_t>(mask->ne[1], 65535),
++        (unsigned) std::min<int64_t>(mask->ne[2]*mask->ne[3], 65535));
++    flash_attn_range_to_dense_mask<<<grid, block, 0, ctx.stream()>>>(
++        (const char *) mask->data, mask_f16.get(), n_kv,
++        mask->ne[1], mask->ne[2], mask->ne[3],
++        mask->nb[1], mask->nb[2], mask->nb[3]);
++    CUDA_CHECK(cudaGetLastError());
++
++    ggml_tensor m = ggml_cuda_fattn_dense_mask_desc(mask, n_kv);
++    m.data = mask_f16.get();
++
++    ggml_tensor d = *dst;
++    d.src[3] = &m;
++    run(ctx, &d);
++}
++
++static void ggml_cuda_flash_attn_paired_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    constexpr auto paired = flash_attn_ext_vec<256, 1, GGML_TYPE_F16, GGML_TYPE_F16, false, 2>;
++    constexpr auto scalar = flash_attn_ext_vec<256, 1, GGML_TYPE_F16, GGML_TYPE_F16, false>;
++    const int warps = ggml_cuda_fattn_vec_get_nthreads_host(GGML_CUDA_CC_VOLTA) / WARP_SIZE;
++    static const bool announced = []() {
++        GGML_LOG_INFO("SM70 long verifier VEC enabled: two independent scalar rows per CTA\n");
++        return true;
++    }();
++    GGML_UNUSED(announced);
++    launch_fattn<256, 2, 1>(ctx, dst, paired, warps, 0, 256, true, true,
++                            false, false, WARP_SIZE, false, 2, scalar);
++}
++
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
+ 
+@@ -1012,6 +1056,24 @@
+             dst->ne[1] == q->ne[2] && dst->ne[2] == q->ne[1] &&
+             ggml_cuda_flash_attn_ext_sm70_grouped_supported(dst, GGML_CUDA_CC_VOLTA) &&
+             ggml_flash_attn_ext_get_q_head_boundary(dst) == 0) {
++            static const bool pack_rows = []() {
++                const char * value = std::getenv("QWEN38_LONG_VERIFY_ROWS");
++                return value && std::strcmp(value, "1") == 0;
++            }();
++            float max_bias, logit_softcap;
++            std::memcpy(&max_bias, dst->op_params + 1, sizeof(max_bias));
++            std::memcpy(&logit_softcap, dst->op_params + 2, sizeof(logit_softcap));
++            if (pack_rows && q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++                    k->ne[0] == 256 && v->ne[0] == 256 && k->ne[1] >= 16384 &&
++                    k->ne[1] % FATTN_KQ_STRIDE == 0 && k->ne[1] == v->ne[1] &&
++                    v->ne[2] == 4 && v->ne[3] == 1 && dst->ne[0] == 256 &&
++                    dst->ne[3] == 1 && ggml_is_contiguous(dst) &&
++                    (m->type == GGML_TYPE_I32 || m->type == GGML_TYPE_F16) &&
++                    m->ne[2] == 1 && m->ne[3] == 1 && !dst->src[4] &&
++                    max_bias == 0.0f && logit_softcap == 0.0f) {
++                ggml_cuda_flash_attn_with_dense_mask(ctx, dst, ggml_cuda_flash_attn_paired_rows);
++                return;
++            }
+             for (int64_t i = 0; i < q->ne[1]; ++i) {
+                 ggml_tensor qr = *q, mr = *m, row = *dst;
+                 qr.ne[1] = mr.ne[1] = row.ne[2] = 1;
+@@ -1028,39 +1090,12 @@
+ 
+     const ggml_tensor * mask = dst->src[3];
+     if (mask && mask->type == GGML_TYPE_I32) {
+-
+         const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+-        if (kernel == BEST_FATTN_KERNEL_SM70_GROUPED || kernel == BEST_FATTN_KERNEL_SM70_D256) {
+-            ggml_cuda_flash_attn_ext_impl(ctx, dst);
++        if (kernel != BEST_FATTN_KERNEL_SM70_GROUPED && kernel != BEST_FATTN_KERNEL_SM70_D256) {
++            ggml_cuda_flash_attn_with_dense_mask(ctx, dst, ggml_cuda_flash_attn_ext_impl);
+             return;
+         }
+-
+-
+-        const int64_t n_kv = dst->src[1]->ne[1];
+-
+-        ggml_cuda_pool_alloc<half> mask_f16(ctx.pool(), n_kv*mask->ne[1]*mask->ne[2]*mask->ne[3]);
+-
+-        const dim3 block(256, 1, 1);
+-        const dim3 grid(
+-            (unsigned) ((n_kv + block.x - 1)/block.x),
+-            (unsigned) std::min<int64_t>(mask->ne[1], 65535),
+-            (unsigned) std::min<int64_t>(mask->ne[2]*mask->ne[3], 65535));
+-        flash_attn_range_to_dense_mask<<<grid, block, 0, ctx.stream()>>>(
+-            (const char *) mask->data, mask_f16.get(), n_kv,
+-            mask->ne[1], mask->ne[2], mask->ne[3],
+-            mask->nb[1], mask->nb[2], mask->nb[3]);
+-        CUDA_CHECK(cudaGetLastError());
+-
+-        ggml_tensor m = ggml_cuda_fattn_dense_mask_desc(mask, n_kv);
+-        m.data = mask_f16.get();
+-
+-        ggml_tensor d = *dst;
+-        d.src[3] = &m;
+-
+-        ggml_cuda_flash_attn_ext_impl(ctx, &d);
+-        return;
+-    }
+-
++    }
+     ggml_cuda_flash_attn_ext_impl(ctx, dst);
+ }
+ 
