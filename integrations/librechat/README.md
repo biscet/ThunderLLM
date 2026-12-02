@@ -41,7 +41,9 @@ The client patch includes focused Jest suites in the API, data-provider and clie
 
 ### Check native prefix reuse on CPU
 
-With Python 3, Node 22 or newer, a ThunderLLM `llama-server` build and the public `stories260K.gguf` fixture, run the following command from this directory. The test starts its own bridge and native server on temporary loopback ports. It runs one foreground turn, one helper title request and a follow-up that shares the foreground prefix. It checks all three chat responses, the helper's quiet interval, native slot order (0, 1, 0) and the number of prompt tokens actually reused.
+Set `SERVER` to the built ThunderLLM `llama-server` executable and `STORIES_GGUF` to the public stories260K model file. The fixture used for this test has SHA-256 `270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d`. [Download the pinned fixture](https://huggingface.co/ggml-org-dev/stories260K/resolve/4fb9893521c60d5a5aea336c7d60e1c09dd39d4c/stories260K.gguf).
+
+With Python 3 and Node 22 or newer, run the following command from this directory. The test starts its own bridge and native server on temporary loopback ports. It runs one foreground turn, one helper title request and a follow-up that shares the foreground prefix. It checks all three chat responses, the helper's quiet interval, native slot order (0, 1, 0) and the number of prompt tokens actually reused.
 
 ```sh
 python3 tests/verify_reuse.py --server "$SERVER" --model "$STORIES_GGUF"
