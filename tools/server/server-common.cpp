@@ -796,6 +796,14 @@ llama_tokens server_tokens::get_text_tokens() const {
     return res;
 }
 
+const llama_tokens * server_tokens::text_tokens_or_null() const {
+    if (!map_idx_to_media.empty()) {
+        return nullptr;
+    }
+
+    return &tokens;
+}
+
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     tokens[pos] = id;
@@ -1156,7 +1164,10 @@ server_tokens process_mtmd_prompt(
     for (auto & file : files) {
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
-            throw std::runtime_error("Failed to load image or audio file");
+            throw std::runtime_error(
+                "Failed to load multimodal input; check the server log for details. "
+                "Video requires ffmpeg and ffprobe; WebP requires ffmpeg. "
+                "Make them available on PATH or set --video-ffmpeg-dir.");
         }
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {

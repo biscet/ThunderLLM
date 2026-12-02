@@ -1,0 +1,116 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,6 @@
++#include "server-fast-top1.h"
++#include <cstdlib>
++#include <cstring>
+ #include "server-context.h"
+ #include <atomic>
+ #include <thread>
+@@ -2560,6 +2563,30 @@
+                 });
+             }
+         } else {
++            // Full-vocabulary, pre-sampling top-1 (the Qwen service default).
++            // Sampled subsets, other queries and nonfinite rows retain the generic path.
++            static const bool fast_top1 = [] {
++                const char * value = std::getenv("QWEN38_FAST_TOP1");
++                return value != nullptr && std::strcmp(value, "1") == 0;
++            }();
++            if (fast_top1 && n_probs_request == 1 &&
++                    llama_get_sampled_candidates_count_ith(ctx_tgt, idx) == 0) {
++                const int count = llama_get_sampled_logits_count_ith(ctx_tgt, idx);
++                if (count == llama_vocab_n_tokens(vocab)) {
++                    server_raw_top1_probs top1;
++                    if (server_raw_top1(llama_get_logits_ith(ctx_tgt, idx), count, result.tok, top1)) {
++                        static const bool announced = [] {
++                            SRV_INF("QWEN38_FAST_TOP1 active: full raw logits, n_probs=%d\n", 1);
++                            return true;
++                        }();
++                        (void) announced;
++                        result.prob = top1.sampled_prob;
++                        result.probs.push_back({top1.top_id, common_token_to_piece(ctx_tgt, top1.top_id, special), top1.top_prob});
++                        return;
++                    }
++                }
++            }
++
+             std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request);
+             const size_t max_probs = cur.size();
+             const size_t n_probs = std::min(max_probs, n_probs_request);
+--- /dev/null
++++ b/tools/server/server-fast-top1.h
+@@ -0,0 +1,73 @@
++#pragma once
++
++#include <cmath>
++#include <cfenv>
++#include <cfloat>
++
++// The generic libstdc++ partial_sort(first, first+1, end) uses a one-element
++// heap. Every strict record high is swapped with the current first element.
++// Reproduce the resulting permutation before adding expf terms to the float sum.
++struct server_raw_top1_probs {
++    int top_id;
++    float top_prob;
++    float sampled_prob;
++};
++
++static inline bool server_raw_top1(const float * logits, int n, int sampled, server_raw_top1_probs & out) {
++#if defined(__GLIBCXX__) && !defined(__FAST_MATH__) && FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_EVAL_METHOD == 0
++    if (logits == nullptr || n <= 0 || sampled < 0 || sampled >= n || std::fegetround() != FE_TONEAREST) {
++        return false;
++    }
++
++    int top = 0;
++    float maximum = logits[0];
++    if (!std::isfinite(maximum)) {
++        return false;
++    }
++    for (int i = 1; i < n; ++i) {
++        const float value = logits[i];
++        if (!std::isfinite(value)) {
++            return false;
++        }
++        if (value > maximum) {
++            maximum = value;
++            top = i;
++        }
++    }
++
++    // At every point sum >= 1. For binary32 round-to-nearest, a positive
++    // addend strictly below 2^-24 rounds away. expf(-17) = 4.14e-8 < 2^-24
++    // with ample margin. This shortcut applies only to the reduction; the
++    // returned probability of a non-top sampled token still uses expf.
++    const auto accumulate = [maximum](float sum, float logit) {
++        const float delta = logit - maximum;
++        return delta > -17.0f ? sum + expf(delta) : sum;
++    };
++    float sum = 1.0f; // expf(maximum - maximum), the head of the reordered array
++    float record = logits[0];
++    for (int i = 1; i <= top; ++i) {
++        float value = logits[i];
++        if (value > record) {
++            const float displaced = record;
++            record = value;
++            value = displaced;
++        }
++        sum = accumulate(sum, value);
++    }
++    // Beyond the first absolute maximum there are no further heap swaps.
++    for (int i = top + 1; i < n; ++i) {
++        sum = accumulate(sum, logits[i]);
++    }
++
++    out.top_id = top;
++    out.top_prob = 1.0f / sum;
++    out.sampled_prob = sampled == top ? out.top_prob : expf(logits[sampled] - maximum) / sum;
++    return true;
++#else
++    (void) logits;
++    (void) n;
++    (void) sampled;
++    (void) out;
++    return false;
++#endif
++}

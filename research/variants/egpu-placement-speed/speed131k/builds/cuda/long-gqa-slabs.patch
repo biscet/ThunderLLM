@@ -1,0 +1,159 @@
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1041,7 +1041,8 @@
+ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
+     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
+-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
++    const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
++    const int head_slabs = 1, const fattn_kernel_t scalar_split_reference = nullptr
+ ) {
+     constexpr int ncols = ncols1 * ncols2;
+ 
+@@ -1203,9 +1204,13 @@
+         nb23 = 0;
+     }
+ 
+-    const dim3 block_dim(warp_size, nwarps, 1);
++    const dim3 block_dim(warp_size, nwarps, head_slabs);
+     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
+-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
++    // Keep each query head's KV partition boundaries and final summation order
++    // identical to a separate canonical one-row launch.
++    const fattn_kernel_t occupancy_kernel = scalar_split_reference ? scalar_split_reference : fattn_kernel;
++    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, occupancy_kernel,
++            warp_size * nwarps, nbytes_shared));
+     GGML_ASSERT(max_blocks_per_sm > 0);
+     int parallel_blocks = max_blocks_per_sm;
+ 
+@@ -1266,10 +1271,11 @@
+         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
+         // Test whether parallel_blocks can be set to a higher value for better efficiency.
+         const int blocks_per_wave = nsm * max_blocks_per_sm;
++        const int partition_tiles = scalar_split_reference ? Q->ne[2]*Q->ne[3] : ntiles_dst;
+         int nwaves_best = 0;
+         int efficiency_percent_best = 0;
+         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
+-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
++            const int nblocks_total = partition_tiles * parallel_blocks_test;
+             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
+             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
+ 
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -16,8 +16,8 @@
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wpass-failed"
+ #endif // __clang__
+-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
+-__launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
++template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, int head_slabs = 1> // D == head size
++__launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device()*head_slabs, 1)
+ static __global__ void flash_attn_ext_vec(
+         const char * Q_ptr,
+         const char * K_ptr,
+@@ -103,10 +103,13 @@
+     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, float, V_rows_per_thread>();
+ #endif // V_DOT2_F32_F16_AVAILABLE
+ 
+-    const int ic0 = blockIdx.x * ncols; // Index of the Q/QKV column to work on.
+-
+-    const int sequence = blockIdx.z / ne02;
+-    const int head = blockIdx.z - sequence*ne02;
++    static_assert(head_slabs == 1 || (head_slabs == 2 && ncols == 1 &&
++            type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16));
++    const int slab = head_slabs == 1 ? 0 : threadIdx.z;
++    const int ic0 = blockIdx.x * ncols;
++    const int head_groups = ne02 / head_slabs;
++    const int sequence = blockIdx.z / head_groups;
++    const int head = (blockIdx.z - sequence*head_groups)*head_slabs + slab;
+     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
+     Q += nb03*sequence + nb02* head              + nb01*ic0;
+     K += nb13*sequence + nb12*(head / gqa_ratio);
+@@ -125,11 +128,12 @@
+     constexpr int ne_combine = nwarps*V_cols_per_iter*D;
+ #ifdef V_DOT2_F32_F16_AVAILABLE
+     half2            VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
+-    __shared__ half   KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
++    __shared__ half   KQ_storage[head_slabs][ne_KQ > ne_combine ? ne_KQ : ne_combine];
+ #else
+     float2           VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
+-    __shared__ float  KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
+-#endif // V_DOT2_F32_F16_AVAILABLE
++    __shared__ float  KQ_storage[head_slabs][ne_KQ > ne_combine ? ne_KQ : ne_combine];
++#endif // V_DOT2_F32_F16_AVAILABLE
++    auto * KQ = KQ_storage[slab];
+ 
+     float KQ_max[ncols];
+     float KQ_sum[ncols];
+@@ -434,8 +438,10 @@
+         }
+     }
+ 
+-    __shared__ float KQ_max_shared[ncols][WARP_SIZE];
+-    __shared__ float KQ_sum_shared[ncols][WARP_SIZE];
++    __shared__ float KQ_max_storage[head_slabs][ncols][WARP_SIZE];
++    __shared__ float KQ_sum_storage[head_slabs][ncols][WARP_SIZE];
++    auto & KQ_max_shared = KQ_max_storage[slab];
++    auto & KQ_sum_shared = KQ_sum_storage[slab];
+ #pragma unroll
+     for (int j = 0; j < ncols; ++j) {
+         if (threadIdx.y == 0) {
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -573,7 +573,55 @@
+     return nullptr;
+ }
+ 
++// Only the target's dense F16 scalar VEC row is eligible. Verifier rows have
++// already been split by the canonical dispatcher, including their causal masks.
++static bool try_sm70_long_gqa_slabs(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    static const bool enabled = []() {
++        const char * mode = std::getenv("QWEN38_LONG_GQA_SLABS");
++        const char * canonical = std::getenv("QWEN38_CANONICAL_VERIFY_ATTN");
++        return mode && canonical && std::strcmp(mode, "1") == 0 && std::strcmp(canonical, "1") == 0;
++    }();
++    if (!enabled || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VOLTA) {
++        return false;
++    }
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * v = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++        q->ne[0] != 256 || q->ne[1] != 1 || q->ne[2] != 24 || q->ne[3] != 1 ||
++        k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
++        k->ne[0] != 256 || v->ne[0] != 256 || k->ne[1] < 16384 || k->ne[1] != v->ne[1] ||
++        k->ne[2] != 4 || v->ne[2] != 4 || k->ne[3] != 1 || v->ne[3] != 1 ||
++        !mask || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
++        dst->ne[0] != 256 || dst->ne[1] != 24 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
++        dst->src[4] || dst->src[5] || ggml_flash_attn_ext_get_q_head_boundary(dst) != 0) {
++        return false;
++    }
++    float max_bias, logit_softcap;
++    std::memcpy(&max_bias, dst->op_params + 1, sizeof(max_bias));
++    std::memcpy(&logit_softcap, dst->op_params + 2, sizeof(logit_softcap));
++    if (max_bias != 0.0f || logit_softcap != 0.0f) {
++        return false;
++    }
++    constexpr int heads = 2;
++    constexpr auto packed = flash_attn_ext_vec<256, 1, GGML_TYPE_F16, GGML_TYPE_F16, false, heads>;
++    constexpr auto scalar = flash_attn_ext_vec<256, 1, GGML_TYPE_F16, GGML_TYPE_F16, false>;
++    const int warps = ggml_cuda_fattn_vec_get_nthreads_host(GGML_CUDA_CC_VOLTA) / WARP_SIZE;
++    static const bool announced = []() {
++        GGML_LOG_INFO("SM70 long-context VEC enabled: two independent scalar head slabs per CTA\n");
++        return true;
++    }();
++    GGML_UNUSED(announced);
++    launch_fattn<256, 1, heads>(ctx, dst, packed, warps, 0, 256, true, true,
++                                 false, false, WARP_SIZE, false, heads, scalar);
++    return true;
++}
++
+ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (try_sm70_long_gqa_slabs(ctx, dst)) {
++        return;
++    }
+     const ggml_tensor * Q = dst->src[0];
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];

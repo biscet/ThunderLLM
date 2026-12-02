@@ -1159,6 +1159,7 @@ struct mtmd_model {
     // weights
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
+    std::vector<ggml_backend_buffer_ptr> split_bufs;
     std::map<ggml_backend_dev_t, size_t> mem_weights;
 
     // embeddings
@@ -1599,6 +1600,7 @@ struct mtmd_model_params {
     // custom value provided by user, -1 if not set
     int32_t image_min_tokens = -1;
     int32_t image_max_tokens = -1;
+    std::vector<ggml_backend_dev_t> devices;
     bool no_alloc = false; // only create the tensors, do not read their data
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;

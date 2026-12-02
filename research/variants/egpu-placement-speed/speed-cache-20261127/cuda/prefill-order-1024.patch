@@ -1,0 +1,15 @@
+--- a/ggml/src/ggml-cuda/fattn-sm70-d256.cu
++++ b/ggml/src/ggml-cuda/fattn-sm70-d256.cu
+@@ -1493,10 +1493,10 @@
+             }();
+             const bool cluster = cluster_enabled && kv_len >= 32768 && batch == 1 &&
+                 heads_q == 24 && hkv == 4 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+-                (q_len == 128 || q_len == 256 || q_len == 512);
++                (q_len == 128 || q_len == 256 || q_len == 512 || q_len == 768 || q_len == 1024);
+             if (cluster) {
+                 static const bool announced = []() {
+-                    GGML_LOG_INFO("SM70 D256 prefill enabled: six-head CTA order, original two KV splits\n");
++                    GGML_LOG_INFO("SM70 D256 prefill enabled: six-head CTA order with 768/1024 microbatches, original two KV splits\n");
+                     return true;
+                 }();
+                 GGML_UNUSED(announced);

@@ -9,6 +9,7 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -28,6 +29,120 @@
 //
 // mtmd_model_loader
 //
+
+
+// Layer placement follows the V100 fork, adapted to the shared upstream model loader.
+static void mtmd_allocate_split_weights(mtmd_model & model, ggml_backend_buffer_type_t buft,
+        const std::vector<ggml_backend_dev_t> & devices) {
+    const int n_layer = model.hparams.n_layer;
+    if (devices.size() < 2 || n_layer <= 0) {
+        model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+        if (!model.buf) { throw std::runtime_error("failed to allocate multimodal weights"); }
+        ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        return;
+    }
+    const size_t count = devices.size();
+    auto add = [](size_t & value, size_t bytes) {
+        if (bytes > std::numeric_limits<size_t>::max() - value) {
+            throw std::runtime_error("multimodal weight allocation overflow");
+        }
+        value += bytes;
+    };
+    const std::string prefix = model.modality == MTMD_MODALITY_AUDIO ? "a.blk."
+        : model.modality == MTMD_MODALITY_GEN_AUDIO ? "a.gen.code.blk." : "v.blk.";
+    auto layer_id = [&](const char * value) {
+        const std::string name(value);
+        int layer = -1;
+        if (name.compare(0, prefix.size(), prefix) == 0) {
+            const char * begin = name.data() + prefix.size();
+            const char * end = name.data() + name.size();
+            auto parsed = std::from_chars(begin, end, layer);
+            if (parsed.ec == std::errc() && parsed.ptr != begin && parsed.ptr < end && *parsed.ptr == '.' &&
+                    layer >= 0 && layer < n_layer) { return layer; }
+        }
+        return -1;
+    };
+    auto output_side = [](const std::string & name) {
+        return name.compare(0, 3, "mm.") == 0 || name.compare(0, 5, "v.mm.") == 0 ||
+            name.find("post_ln") != std::string::npos || name.find("deepstack") != std::string::npos ||
+            name.find("norm_embd") != std::string::npos || name.find("image_newline") != std::string::npos ||
+            name.find("view_seperator") != std::string::npos || name.find("resampler") != std::string::npos;
+    };
+    std::vector<size_t> layer_bytes(n_layer, 0), assigned(count, 0);
+    size_t total_bytes = 0;
+    for (auto * tensor = ggml_get_first_tensor(model.ctx_data.get()); tensor; tensor = ggml_get_next_tensor(model.ctx_data.get(), tensor)) {
+        const size_t bytes = ggml_nbytes(tensor);
+        add(total_bytes, bytes);
+        const int layer = layer_id(tensor->name);
+        if (layer >= 0) { add(layer_bytes[layer], bytes); }
+        else { add(assigned[output_side(tensor->name) ? count - 1 : 0], bytes); }
+    }
+    std::vector<double> free_mem(count), target(count, double(total_bytes) / count);
+    bool known = true;
+    for (size_t i = 0; i < count; ++i) {
+        size_t available = 0, total = 0;
+        ggml_backend_dev_memory(devices[i], &available, &total);
+        known = known && total > 0;
+        free_mem[i] = double(available);
+    }
+    if (known) {
+        double low = *std::min_element(free_mem.begin(), free_mem.end()) - double(total_bytes);
+        double high = *std::max_element(free_mem.begin(), free_mem.end());
+        for (int i = 0; i < 64; ++i) {
+            const double mid = (low + high) * .5;
+            double sum = 0;
+            for (double available : free_mem) { sum += std::max(0.0, available - mid); }
+            (sum > double(total_bytes) ? low : high) = mid;
+        }
+        for (size_t i = 0; i < count; ++i) { target[i] = std::max(0.0, free_mem[i] - high); }
+    }
+    std::vector<size_t> placement(n_layer, 0), n_layers(count, 0);
+    size_t device = 0;
+    for (int layer = 0; layer < n_layer; ++layer) {
+        if (device + 1 < count && n_layers[device] > 0 &&
+                (std::abs(double(assigned[device] + layer_bytes[layer]) - target[device]) >
+                 std::abs(double(assigned[device]) - target[device]) || size_t(n_layer - layer) <= count - device - 1)) {
+            ++device;
+        }
+        placement[layer] = device;
+        ++n_layers[device];
+        add(assigned[device], layer_bytes[layer]);
+    }
+    std::vector<ggml_backend_buffer_type_t> types;
+    std::vector<size_t> sizes(count, 0);
+    for (auto dev : devices) { types.push_back(ggml_backend_dev_buffer_type(dev)); }
+    auto target_device = [&](ggml_tensor * tensor) {
+        const int layer = layer_id(tensor->name);
+        return layer >= 0 ? placement[layer] : output_side(tensor->name) ? count - 1 : size_t(0);
+    };
+    for (auto * tensor = ggml_get_first_tensor(model.ctx_data.get()); tensor; tensor = ggml_get_next_tensor(model.ctx_data.get(), tensor)) {
+        const size_t id = target_device(tensor);
+        const size_t alignment = ggml_backend_buft_get_alignment(types[id]);
+        if (!alignment) { throw std::runtime_error("invalid backend alignment"); }
+        add(sizes[id], alignment - 1);
+        sizes[id] = sizes[id] / alignment * alignment;
+        add(sizes[id], ggml_backend_buft_get_alloc_size(types[id], tensor));
+    }
+    model.mem_weights.clear();
+    for (size_t i = 0; i < count; ++i) {
+        if (!sizes[i]) { continue; }
+        ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(types[i], sizes[i]));
+        if (!buffer) { throw std::runtime_error("failed to allocate split multimodal weights"); }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        auto allocator = ggml_tallocr_new(buffer.get());
+        for (auto * tensor = ggml_get_first_tensor(model.ctx_data.get()); tensor; tensor = ggml_get_next_tensor(model.ctx_data.get(), tensor)) {
+            if (target_device(tensor) != i) { continue; }
+            if (ggml_tallocr_alloc(&allocator, tensor) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("failed to place a multimodal tensor");
+            }
+            add(model.mem_weights[devices[i]], ggml_nbytes(tensor));
+        }
+        LOG_INF("%s: %s: %zu layers, %.2f MiB weights\n", __func__, ggml_backend_dev_name(devices[i]),
+                n_layers[i], double(model.mem_weights[devices[i]]) / 1024 / 1024);
+        if (!model.buf) { model.buf = std::move(buffer); }
+        else { model.split_bufs.push_back(std::move(buffer)); }
+    }
+}
 
 struct mtmd_model_loader {
     ggml_context_ptr ctx_meta;
@@ -1462,7 +1577,8 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc,
+            const std::vector<ggml_backend_dev_t> & devices) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
@@ -4411,8 +4527,7 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
-            ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            mtmd_allocate_split_weights(model, buft, devices);
             // read the weight from file
             if (!no_alloc) {
                 size_t data_loaded = 0;
@@ -4427,7 +4542,7 @@ struct mtmd_model_loader {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
+                    if (ggml_backend_buffer_is_host(cur->buffer)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {
@@ -4618,7 +4733,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, buft, params.no_alloc, params.devices);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));

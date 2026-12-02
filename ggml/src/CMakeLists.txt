@@ -3,6 +3,17 @@ include("../cmake/common.cmake")
 
 add_compile_definitions(GGML_SCHED_MAX_COPIES=${GGML_SCHED_MAX_COPIES})
 
+
+
+
+if (DEFINED GGML_EXPERT_ADAPTIVE)
+    if (GGML_EXPERT_ADAPTIVE)
+        add_compile_definitions(GGML_EXPERT_ADAPTIVE=1)
+    else()
+        add_compile_definitions(GGML_EXPERT_ADAPTIVE=0)
+    endif()
+endif()
+
 # enable libstdc++ assertions for debug builds
 if (CMAKE_SYSTEM_NAME MATCHES "Linux")
     add_compile_definitions($<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
@@ -195,6 +206,9 @@ add_library(ggml-base
             ggml-alloc.c
             ggml-backend.cpp
             ggml-backend-meta.cpp
+            ggml-backend-pipeline.cpp
+            ggml-expert-store.cpp
+            ggml-expert-store.h
             ggml-opt.cpp
             ggml-threading.cpp
             ggml-threading.h

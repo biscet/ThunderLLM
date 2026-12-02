@@ -1,0 +1,14 @@
+--- a/launch-qwen-original.py
++++ b/launch-qwen-original.py
+@@ -147,6 +147,11 @@
+         argv.extend(["--kv-unified-per-slot", str(profile["slot_cap"])])
+     if "tensor_split" in profile:
+         argv.extend(["--tensor-split", profile["tensor_split"]])
++    load_mode = profile.get("load_mode")
++    if load_mode is not None:
++        if load_mode not in ("mmap", "dio", "none"):
++            raise ValueError("unsupported coding profile load_mode")
++        argv.extend(["--load-mode", load_mode])
+     if profile.get("log_verbosity") is not None:
+         argv.extend(["--log-verbosity", str(profile["log_verbosity"])])
+     for key, flag in (("temperature", "--temp"), ("top_p", "--top-p"),

@@ -59,6 +59,8 @@ public:
 
     bool get_can_shift() const override;
 
+    void set_kq_range_allowed(bool allowed) override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -71,6 +73,8 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    void collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const override;
 
     // state write/load
 

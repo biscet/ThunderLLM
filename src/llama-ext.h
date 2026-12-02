@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 //
@@ -110,13 +111,35 @@ struct llama_device_memory_data {
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
+
+
+LLAMA_API int32_t llama_model_n_expert_used(const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+
+
+LLAMA_API struct ggml_backend_meta_split_state llama_model_tensor_split_state(
+        const struct llama_model * model, const struct ggml_tensor * tensor);
+
+
+
+
+LLAMA_API std::vector<ggml_backend_dev_t> llama_default_devices();
+
+
+
+
+const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
+
+
+
+LLAMA_API const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_memory_tensors(const llama_context * ctx);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
@@ -124,6 +147,23 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+
+
+
+
+
+
+LLAMA_API void llama_internal_comm_connect(llama_context * ctx);
+
+// Set whether the context outputs nextn embeddings or not
+// If masked == true,  output the embeddings only for the tokens with batch.logits != 0
+// If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
+LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
+
+// Select which appended NextN block the DECODER_MTP graph runs (offset past
+// the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
+// chain multiple trained NextN heads. Default 0 (first head).
+LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
@@ -145,6 +185,133 @@ LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
+// mirrors:
+// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
+// Both force a full synchronize() to read the host copy. The MTP draft no longer uses them
+// (it reads the device sink), but the other draft implementations (dflash, eagle3, dspark)
+// and tools/imatrix still do
+LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
+
+// LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
+LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
+
+// Set whether the context outputs the input embeddings of a specific layer
+LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+
+// mirrors:
+// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
+LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
+
+
+
+
+LLAMA_API bool llama_enable_layer_inp_sink(struct llama_context * ctx, const uint32_t * lids, uint32_t n_layers);
+
+
+
+
+LLAMA_API bool llama_context_link_embd(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
+
+
+
+
+LLAMA_API void llama_set_embd_source(struct llama_context * ctx, bool enable, int32_t token_offset);
+
+
+
+LLAMA_API bool llama_layer_inp_sink_get(struct llama_context * ctx, size_t token_offset, size_t n_tokens, float * dst);
+
+
+LLAMA_API int32_t llama_layer_inp_sink_col(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
+
+
+
+
+
+
+LLAMA_API bool llama_model_supports_h_nextn_sink(const struct llama_model * model);
+
+LLAMA_API bool llama_enable_h_nextn_sink(struct llama_context * ctx, bool is_target, uint32_t n_h_rows);
+
+
+
+
+LLAMA_API bool llama_context_link_h_nextn(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
+
+
+
+
+LLAMA_API void llama_set_h_source(struct llama_context * ctx, bool enable, const int32_t * cols, size_t n_cols);
+
+
+
+
+LLAMA_API void llama_set_h_src_group(struct llama_context * ctx, int32_t group);
+
+
+
+LLAMA_API int32_t llama_h_nextn_sink_group(struct llama_context * ctx);
+
+
+
+
+LLAMA_API void llama_set_h_sink_offset(struct llama_context * ctx, int32_t offset);
+
+
+
+
+LLAMA_API void llama_set_h_sink_write(struct llama_context * ctx, bool write);
+
+
+
+
+
+
+LLAMA_API void llama_set_h_sink_first_pos(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_first);
+
+
+
+
+
+
+LLAMA_API bool llama_h_nextn_sink_capture(struct llama_context * ctx, const int32_t * src_cols, size_t n_cols);
+
+
+
+LLAMA_API bool llama_h_nextn_sink_get(struct llama_context * ctx, int32_t group, size_t token_offset, size_t n_tokens, float * dst);
+
+
+LLAMA_API int32_t llama_h_nextn_sink_col(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
+
+
+
+LLAMA_API bool llama_synchronize_ubatch(struct llama_context * ctx, int64_t ubatch_id);
+
+
+
+
+LLAMA_API void llama_synchronize_outputs(struct llama_context * ctx);
+
+
+
+
+LLAMA_API void llama_set_logits_topk_only(struct llama_context * ctx, bool only);
+
+
+
+
+
+
+
+LLAMA_API bool llama_draft_ring_enable(struct llama_context * ctx, int32_t n_max, bool with_p);
+LLAMA_API void llama_draft_ring_begin(struct llama_context * ctx, const llama_token * ids, size_t n);
+
+LLAMA_API const llama_token * llama_draft_ring_tokens(const struct llama_context * ctx, int32_t step);
+LLAMA_API const float       * llama_draft_ring_p     (const struct llama_context * ctx, int32_t step);
+
+LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //
 // model/context data extraction

@@ -103,6 +103,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+
+
+
+    kv_swa->set_view_full(!swa_full);
 }
 
 void llama_kv_cache_iswa::clear(bool data) {
@@ -146,6 +150,11 @@ llama_pos llama_kv_cache_iswa::seq_pos_min(llama_seq_id seq_id) const {
 
 llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_swa->seq_pos_max(seq_id);
+}
+
+void llama_kv_cache_iswa::collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const {
+    kv_base->collect_tensors(out);
+    kv_swa->collect_tensors(out);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown() const {

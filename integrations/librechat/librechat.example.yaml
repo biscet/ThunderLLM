@@ -1,0 +1,53 @@
+version: 1.3.17
+cache: true
+endpoints:
+  custom:
+    - name: Bifrost
+      apiKey: '${THUNDER_QWEN_API_KEY}'
+      baseURL: '${THUNDER_QWEN_BASE_URL}'
+      models:
+        default: [qwen3.8-27b-q6k]
+        fetch: false
+      dropParams: [reasoning_mode, reasoning_context]
+      addParams:
+        streamUsage: true
+      customParams:
+        defaultParamsEndpoint: custom
+        reasoningFormat: reasoning_effort
+        reasoningKey: reasoning_content
+        includeReasoningContent: true
+        includeReasoningHistory: true
+    - name: GLM
+      apiKey: '${THUNDER_GLM_API_KEY}'
+      baseURL: '${THUNDER_GLM_BASE_URL}'
+      models:
+        default: [glm-5.3-flash]
+        fetch: false
+      dropParams: [reasoning_mode, reasoning_context, reasoning_effort]
+      addParams:
+        streamUsage: true
+        chat_template_kwargs:
+          enable_thinking: false
+      customParams:
+        defaultParamsEndpoint: custom
+        reasoningFormat: disabled
+        reasoningKey: reasoning_content
+        includeReasoningContent: false
+        includeReasoningHistory: false
+modelSpecs:
+  list:
+    - name: qwen38
+      label: Qwen3.8 27B Q6_K
+      preset:
+        endpoint: Bifrost
+        model: qwen3.8-27b-q6k
+        maxContextTokens: 131072
+        max_tokens: 32768
+        reasoning_effort: xhigh
+    - name: glm53
+      label: GLM 5.3 Flash
+      preset:
+        endpoint: GLM
+        model: glm-5.3-flash
+        maxContextTokens: 98304
+        max_tokens: 16384

@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "server": "build/bin/llama-server",
+  "library_path": "",
+  "gpu_uuids": [
+    "V100-UUID-HERE",
+    "RTX-UUID-HERE"
+  ],
+  "models": {
+    "primary": "models/Qwen3.8-27B-UD-Q6_K.gguf",
+    "control": "models/Hy-MT2-1.8B-Q6_K.gguf",
+    "draft": "models/Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+    "auxiliary": "models/Hy-MT2-1.8B-Q6_K.gguf"
+  },
+  "context_size": 8192,
+  "batch_size": 256,
+  "ubatch_size": 128,
+  "cache_type_k": "f16",
+  "cache_type_v": "f16",
+  "flash_attention": "on",
+  "layer_ratios": [
+    3,
+    1
+  ],
+  "tensor_ratios": [
+    3,
+    1
+  ],
+  "spec_type": "draft-dflash",
+  "draft_tokens": 3,
+  "ngram_type": "ngram-simple",
+  "ngram_args": [
+    "--spec-ngram-simple-size-n",
+    "12",
+    "--spec-ngram-simple-size-m",
+    "4",
+    "--spec-ngram-simple-min-hits",
+    "1"
+  ],
+  "prompt_tokens": [
+    128,
+    512,
+    2048,
+    4096
+  ],
+  "output_tokens": 128,
+  "warmups": 1,
+  "repetitions": 5,
+  "seed": 42,
+  "corpus_file": "prompts/corpus.txt",
+  "auxiliary_output_tokens": 128,
+  "startup_timeout_seconds": 300,
+  "request_timeout_seconds": 180,
+  "expected_server_sha256": null,
+  "expected_model_sha256": "6cac55f876015d6d4b94b1656d23f79f424ac9b583652aedf0633dba116576a8"
+}

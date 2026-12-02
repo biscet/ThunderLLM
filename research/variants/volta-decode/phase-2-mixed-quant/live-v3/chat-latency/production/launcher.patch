@@ -1,0 +1,47 @@
+--- a/scripts/launch-qwen-original.py
++++ b/scripts/launch-qwen-original.py
+@@ -97,3 +97,3 @@
+             "--batch-size", str(config["batch_size"]), "--ubatch-size", str(config["ubatch_size"]),
+-            "--parallel", "1", "--cache-type-k", config["cache_type_k"],
++            "--parallel", str(config.get("parallel", 1)), "--cache-type-k", config["cache_type_k"],
+             "--cache-type-v", config["cache_type_v"], "--cache-ram", "0",
+@@ -104,2 +104,4 @@
+             "--log-file", str(log_path), "--log-timestamps"]
++    if config.get("kv_unified") is False:
++        argv.append("--no-kv-unified")
+     for key, flag in (("temperature", "--temp"), ("top_p", "--top-p"),
+@@ -149,2 +151,4 @@
+         raise ValueError("Main and auxiliary GPU UUIDs must identify different devices")
++    if config.get("plain_main_gpu_only") and not (config.get("speculative_enabled") or config.get("vision_enabled")):
++        identities = identities[:1]
+     for key in ("context_size", "batch_size", "ubatch_size", "max_output_tokens", "port"):
+@@ -177,2 +181,4 @@
+     search_path = [str(path) for path in cuda_libs if path.is_dir()]
++    if config.get("runtime_library_directory"):
++        search_path.insert(0, config["runtime_library_directory"])
+     if env.get("LD_LIBRARY_PATH"):
+@@ -185,4 +191,4 @@
+     cuda = cuda_devices()
+-    if len(cuda) != 2:
+-        raise RuntimeError(f"Expected the two selected CUDA devices, found {len(cuda)}")
++    if len(cuda) != len(identities):
++        raise RuntimeError(f"Expected {len(identities)} selected CUDA devices, found {len(cuda)}")
+     for ordinal, expected in enumerate(identities):
+@@ -201,3 +207,3 @@
+             raise RuntimeError(f"llama-server CUDA{ordinal} differs from verified GPU: {stdout}\n{stderr}")
+-    if len(named) != 2:
++    if len(named) != len(identities):
+         raise RuntimeError(f"Unexpected llama-server CUDA device list: {stdout}")
+@@ -214,2 +220,4 @@
+               "managed_memory_enabled": False}
++    if config.get("timing_collector"):
++        record["timing_log"] = str(log_directory / f"{launch_id}-timings.jsonl")
+     print(json.dumps(record, indent=2), flush=True)
+@@ -223,2 +231,7 @@
+     temporary.replace(log_directory / "latest-launch.json")
++    if config.get("timing_collector"):
++        log_path = log_directory / f"{launch_id}-llama.log"
++        log_path.touch(exist_ok=True)
++        subprocess.Popen([sys.executable, config["timing_collector"], str(log_path),
++                          record["timing_log"], "--offset", "0"], env=env, stdin=subprocess.DEVNULL)
+     os.execvpe(argv[0], argv, env)

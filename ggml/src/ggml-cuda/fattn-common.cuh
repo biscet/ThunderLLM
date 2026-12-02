@@ -223,7 +223,9 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_1(
         const int shift = k_KQ & (QI8_1/2);
 
         int v;
-        ggml_cuda_memcpy_1<sizeof(int)>(&v, K_q4_1[ib].qs + sizeof(int)*iqs4);
+
+
+        ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q4_1[ib].qs + sizeof(int)*iqs4);
         v = (v >> shift) & 0x0F0F0F0F;
         const int u = Q_q8[k_KQ_0/nthreads];
 
@@ -457,6 +459,8 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * __restrict
 
     int q;
     static_assert(ne == 2 || ne == 4, "bad ne");
+
+
     ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
 #if defined(GGML_USE_HIP)
     // Keep this VMEM read close to its packed-byte dequantization. Hoisting it too far
@@ -465,22 +469,25 @@ static __device__ __forceinline__ void dequantize_V_q4_0(const void * __restrict
 #endif // defined(GGML_USE_HIP)
     q >>= 4*shift;
     q &= 0x0F0F0F0F;
-    q = __vsub4(q, 0x08080808);
-
-    const int8_t * q8 = (const int8_t *) &q;
 
     if constexpr (std::is_same_v<T, half>) {
 #ifdef FP16_AVAILABLE
         const half2 d = __half2half2(x[ib].d);
+        const unsigned bias_bits = 0x64086408u;
+        const half2 bias = *reinterpret_cast<const half2 *>(&bias_bits);
 
 #pragma unroll
         for (int l0 = 0; l0 < ne; l0 += 2) {
-            ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]);
+            const unsigned packed_pair = __byte_perm((unsigned) q, 0, 0x4140u + 0x0202u*(l0/2)) | 0x64006400u;
+            ((half2 *) dst)[l0/2] = d * __hsub2(*reinterpret_cast<const half2 *>(&packed_pair), bias);
         }
 #else
         NO_DEVICE_CODE;
 #endif // FP16_AVAILABLE
     } else if constexpr (std::is_same_v<T, float>) {
+        q = __vsubss4(q, 0x08080808);
+
+        const int8_t * q8 = (const int8_t *) &q;
         const float d = x[ib].d;
 
 #pragma unroll
@@ -502,7 +509,9 @@ static __device__ __forceinline__ void dequantize_V_q4_1(const void * __restrict
 
     int q;
     static_assert(ne == 2 || ne == 4, "bad ne");
-    ggml_cuda_memcpy_1<ne>(&q, x[ib].qs + iqs);
+
+
+    ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
     q >>= 4*shift;
     q &= 0x0F0F0F0F;
 
@@ -1032,7 +1041,8 @@ template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
+    const int head_slabs = 1, const fattn_kernel_t scalar_split_reference = nullptr
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1194,9 +1204,13 @@ void launch_fattn(
         nb23 = 0;
     }
 
-    const dim3 block_dim(warp_size, nwarps, 1);
+    const dim3 block_dim(warp_size, nwarps, head_slabs);
     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+    // Keep each query head's KV partition boundaries and final summation order
+    // identical to a separate canonical one-row launch.
+    const fattn_kernel_t occupancy_kernel = scalar_split_reference ? scalar_split_reference : fattn_kernel;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, occupancy_kernel,
+            warp_size * nwarps, nbytes_shared));
     GGML_ASSERT(max_blocks_per_sm > 0);
     int parallel_blocks = max_blocks_per_sm;
 
@@ -1257,10 +1271,11 @@ void launch_fattn(
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
         // Test whether parallel_blocks can be set to a higher value for better efficiency.
         const int blocks_per_wave = nsm * max_blocks_per_sm;
+        const int partition_tiles = scalar_split_reference ? Q->ne[2]*Q->ne[3] : ntiles_dst;
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
+            const int nblocks_total = partition_tiles * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
 

@@ -317,6 +317,187 @@ static void top_k_argsort_cuda(
     }
 }
 
+
+
+
+static constexpr int TOP_K_BLOCK_SIZE = 1024;
+static constexpr int TOP_K_CHUNK_SIZE = 1024;
+static constexpr int TOP_K_MERGE_SIZE = 4096;
+
+static int top_k_next_power_of_2(const int x) {
+    int n = 1;
+    while (n < x) {
+        n *= 2;
+    }
+    return n;
+}
+
+
+static __device__ __forceinline__ bool top_k_better(const float av, const int ai, const float bv, const int bi) {
+    return av > bv || (av == bv && ai < bi);
+}
+
+
+static __device__ __forceinline__ void top_k_compare_exchange(float * sv, int * si, const int a, const int b) {
+    const float av = sv[a];
+    const int   ai = si[a];
+    const float bv = sv[b];
+    const int   bi = si[b];
+    if (top_k_better(bv, bi, av, ai)) {
+        sv[a] = bv;
+        si[a] = bi;
+        sv[b] = av;
+        si[b] = ai;
+    }
+}
+
+static __global__ void top_k_bitonic_chunk(const float * __restrict__ src,
+                                           float * __restrict__ cand_v,
+                                           int * __restrict__ cand_i,
+                                           const int ncols,
+                                           const int k_pad) {
+    const int col  = threadIdx.x;
+    const int icol = blockIdx.x * TOP_K_CHUNK_SIZE + col;
+
+    __shared__ float sv[TOP_K_CHUNK_SIZE];
+    __shared__ int   si[TOP_K_CHUNK_SIZE];
+
+    float v = -INFINITY;
+    int   i = INT_MAX;
+    if (icol < ncols) {
+        v = src[(size_t) blockIdx.y * ncols + icol];
+
+        v = isnan(v) ? -INFINITY : v;
+        i = icol;
+    }
+    sv[col] = v;
+    si[col] = i;
+    __syncthreads();
+
+    for (int k = 2; k <= TOP_K_CHUNK_SIZE; k *= 2) {
+        for (int j = k / 2; j > 0; j /= 2) {
+            const int ixj = col ^ j;
+            if (ixj > col) {
+                if ((col & k) == 0) {
+                    top_k_compare_exchange(sv, si, col, ixj);
+                } else {
+                    top_k_compare_exchange(sv, si, ixj, col);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (col < k_pad) {
+        const size_t off = ((size_t) blockIdx.y * gridDim.x + blockIdx.x) * k_pad + col;
+        cand_v[off] = sv[col];
+        cand_i[off] = si[col];
+    }
+}
+
+
+template<bool FINAL>
+static __global__ void top_k_bitonic_merge(const float * __restrict__ cand_v,
+                                           const int * __restrict__ cand_i,
+                                           float * __restrict__ out_v,
+                                           int * __restrict__ out_i,
+                                           int * __restrict__ dst,
+                                           const int n_cand,
+                                           const int n_pad,
+                                           const int k,
+                                           const int k_pad) {
+    const int tid = threadIdx.x;
+    const int row = blockIdx.y;
+
+    __shared__ float sv[TOP_K_MERGE_SIZE];
+    __shared__ int   si[TOP_K_MERGE_SIZE];
+
+    const float * row_v = cand_v + (size_t) row * n_cand;
+    const int *   row_i = cand_i + (size_t) row * n_cand;
+    const int     base  = blockIdx.x * TOP_K_MERGE_SIZE;
+
+    for (int i = tid; i < n_pad; i += TOP_K_BLOCK_SIZE) {
+        const int ig = base + i;
+        if (ig < n_cand) {
+            sv[i] = row_v[ig];
+            si[i] = row_i[ig];
+        } else {
+            sv[i] = -INFINITY;
+            si[i] = INT_MAX;
+        }
+    }
+    __syncthreads();
+
+    for (int kk = 2; kk <= n_pad; kk *= 2) {
+        for (int j = kk / 2; j > 0; j /= 2) {
+            for (int i = tid; i < n_pad; i += TOP_K_BLOCK_SIZE) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    if ((i & kk) == 0) {
+                        top_k_compare_exchange(sv, si, i, ixj);
+                    } else {
+                        top_k_compare_exchange(sv, si, ixj, i);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (FINAL) {
+        for (int i = tid; i < k; i += TOP_K_BLOCK_SIZE) {
+            dst[(size_t) row * k + i] = si[i];
+        }
+    } else {
+        const size_t off = ((size_t) row * gridDim.x + blockIdx.x) * k_pad;
+        for (int i = tid; i < k_pad; i += TOP_K_BLOCK_SIZE) {
+            out_v[off + i] = sv[i];
+            out_i[off + i] = si[i];
+        }
+    }
+}
+
+static void top_k_bitonic_cuda(ggml_cuda_pool & pool,
+                               const float *    src,
+                               int *            dst,
+                               const int        ncols,
+                               const int        nrows,
+                               const int        k,
+                               cudaStream_t     stream) {
+    const int k_pad    = top_k_next_power_of_2(k);
+    const int n_chunks = (ncols + TOP_K_CHUNK_SIZE - 1) / TOP_K_CHUNK_SIZE;
+
+
+    const size_t n_pairs = (size_t) nrows * n_chunks * k_pad;
+
+    ggml_cuda_pool_alloc<float> cand_v_alloc(pool, 2 * n_pairs);
+    ggml_cuda_pool_alloc<int>   cand_i_alloc(pool, 2 * n_pairs);
+    float * cand_v[2] = { cand_v_alloc.get(), cand_v_alloc.get() + n_pairs };
+    int *   cand_i[2] = { cand_i_alloc.get(), cand_i_alloc.get() + n_pairs };
+
+    top_k_bitonic_chunk<<<dim3(n_chunks, nrows), TOP_K_BLOCK_SIZE, 0, stream>>>(
+        src, cand_v[0], cand_i[0], ncols, k_pad);
+
+    size_t n_cand_cur = (size_t) n_chunks * k_pad;
+    int    cur        = 0;
+    while (true) {
+        const int n_chunks_merge = (int) ((n_cand_cur + TOP_K_MERGE_SIZE - 1) / TOP_K_MERGE_SIZE);
+        const int n_pad = n_cand_cur > TOP_K_MERGE_SIZE ? TOP_K_MERGE_SIZE : top_k_next_power_of_2((int) n_cand_cur);
+
+        if (n_chunks_merge == 1) {
+            top_k_bitonic_merge<true><<<dim3(1, nrows), TOP_K_BLOCK_SIZE, 0, stream>>>(
+                cand_v[cur], cand_i[cur], nullptr, nullptr, dst, (int) n_cand_cur, n_pad, k, k_pad);
+            break;
+        }
+
+        top_k_bitonic_merge<false><<<dim3(n_chunks_merge, nrows), TOP_K_BLOCK_SIZE, 0, stream>>>(
+            cand_v[cur], cand_i[cur], cand_v[cur ^ 1], cand_i[cur ^ 1], nullptr, (int) n_cand_cur, n_pad, k, k_pad);
+
+        n_cand_cur = (size_t) n_chunks_merge * k_pad;
+        cur ^= 1;
+    }
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -334,6 +515,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
+
+
+    if (ncols > 1024 && k <= 64 && nrows <= 65535) {
+        top_k_bitonic_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
+        return;
+    }
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available

@@ -529,11 +529,24 @@ static void ggml_cuda_op_gated_delta_net_impl(
 #undef GDN_LAUNCH_N
 }
 
+void v100_ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void v100_ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        ggml_cuda_gated_delta_net_fused_cache cache);
+
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA && !dst->src[6]) {
+        v100_ggml_cuda_op_gated_delta_net(ctx, dst);
+        return;
+    }
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, nullptr);
 }
 
 void ggml_cuda_op_gated_delta_net_fused_cache(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
+    if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA && !dst->src[6] &&
+            !cache.in_dst[0] && !cache.in_dst[1] && !cache.in_dst[2] && !cache.in_dst[3]) {
+        v100_ggml_cuda_op_gated_delta_net_fused_cache(ctx, dst, cache);
+        return;
+    }
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
 }

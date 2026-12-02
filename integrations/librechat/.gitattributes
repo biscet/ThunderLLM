@@ -1,0 +1,2 @@
+# The client patch contains unified diffs whose context lines preserve whitespace.
+*.patch -text -whitespace

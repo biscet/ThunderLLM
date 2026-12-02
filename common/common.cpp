@@ -1245,6 +1245,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
     // the draft context is created from the same base params and follows the main context, fit both together
     const bool has_draft = params.speculative.has_dft();
+    const bool spec_dflash = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end();
     const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
@@ -1252,6 +1254,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
     auto mparams_dft = common_model_params_to_llama(params_dft);
     auto cparams_dft = common_context_params_to_llama(params_dft);
+    mparams_dft.no_expert_store = true;
     if (spec_mtp) {
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
@@ -1262,13 +1265,23 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.mparams      =*/ &mparams_dft,
         /*.cparams      =*/ &cparams_dft,
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.dflash_sink  =*/ spec_dflash,
+        /*.h_sink_rows  =*/ spec_mtp ? (uint32_t) params.n_batch + (uint32_t) (params.n_parallel * (params.speculative.draft.n_max + 2)) : 0,
     };
 
+    std::vector<size_t> fit_margins = params.fit_params_target;
+    if (!params.fit_params_target_set) {
+        for (size_t & margin : fit_margins) {
+            margin -= std::min(margin, COMMON_FIT_TARGET_DEFAULT);
+        }
+    }
     common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
-        params.fit_params_target.data(),
+        fit_margins.data(),
+        params.fit_params_target_set,
         params.fit_params_min_ctx,
+        params.cache_ram_mib,
         has_draft || spec_mtp ? &extra : nullptr,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
@@ -1284,6 +1297,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (model == NULL) {
         return;
     }
+
+    common_fit_log_memory_stage(model, "model_loaded");
 
     pimpl->model.reset(model);
 
@@ -1393,6 +1408,12 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
         return;
     }
+
+    common_fit_log_memory_stage(model, "sched_reserve");
+
+
+
+    common_fit_log_host_resident_pools(model);
 
     pimpl->context.reset(lctx);
 
@@ -1551,6 +1572,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         // reset samplers to reset RNG state after warmup to the seeded state
         res->reset_samplers();
     }
+
+    common_fit_log_memory_stage(model, "warmup");
 
     return res;
 }
@@ -1771,6 +1794,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
+    cparams.n_swa_mtp         = params.speculative.draft.window > 0 ? (uint32_t) params.speculative.draft.window : 0u;
     cparams.kv_unified        = params.kv_unified;
 
     cparams.type_k = params.cache_type_k;

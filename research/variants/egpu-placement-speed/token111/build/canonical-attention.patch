@@ -1,0 +1,39 @@
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -0,0 +1,2 @@
++#include <cstdlib>
++#include <cstring>
+@@ -993,0 +996,33 @@
++    // On SM70 the short grouped verifier and one-query vector path can round
++    // a nearly tied target decision differently. Preserve the single-query
++    // reduction for each row of this target's small verification graph.
++    static const bool canonical_verify = []() {
++        const char * value = std::getenv("QWEN38_CANONICAL_VERIFY_ATTN");
++        return value != nullptr && std::strcmp(value, "1") == 0;
++    }();
++    if (canonical_verify && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
++        const ggml_tensor * q = dst->src[0];
++        const ggml_tensor * k = dst->src[1];
++        const ggml_tensor * v = dst->src[2];
++        const ggml_tensor * m = dst->src[3];
++        if (q->ne[0] == 256 && q->ne[2] == 24 && k->ne[2] == 4 &&
++            q->ne[3] == 1 && k->ne[3] == 1 && q->ne[1] >= 2 && q->ne[1] <= 4 &&
++            k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
++            !dst->src[5] && m && m->ne[1] >= q->ne[1] &&
++            dst->ne[1] == q->ne[2] && dst->ne[2] == q->ne[1] &&
++            ggml_cuda_flash_attn_ext_sm70_grouped_supported(dst, GGML_CUDA_CC_VOLTA) &&
++            ggml_flash_attn_ext_get_q_head_boundary(dst) == 0) {
++            for (int64_t i = 0; i < q->ne[1]; ++i) {
++                ggml_tensor qr = *q, mr = *m, row = *dst;
++                qr.ne[1] = mr.ne[1] = row.ne[2] = 1;
++                qr.data  = static_cast<char *>(q->data) + i*q->nb[1];
++                mr.data  = static_cast<char *>(m->data) + i*m->nb[1];
++                row.data = static_cast<char *>(dst->data) + i*dst->nb[2];
++                row.src[0] = &qr;
++                row.src[3] = &mr;
++                ggml_cuda_flash_attn_ext(ctx, &row);
++            }
++            return;
++        }
++    }
++

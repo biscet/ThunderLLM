@@ -91,6 +91,87 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
+
+struct common_sampler_sparse_probs {
+    std::vector<llama_token> ids;
+    std::vector<float>       probs;
+};
+
+
+struct common_sampler_draft_q {
+    std::vector<llama_token> ids;
+    std::vector<float>       q;
+};
+
+
+typedef float (* common_sampler_uniform_fn)(void * data);
+
+
+
+
+
+
+
+
+
+
+
+std::vector<llama_token> common_sampler_reject_core(
+        const std::vector<common_sampler_sparse_probs> & p_rows,
+        const llama_tokens & draft,
+        const std::vector<common_sampler_draft_q> & draft_q,
+        common_sampler_uniform_fn uniform,
+        void * uniform_data);
+
+
+
+
+
+bool common_sampler_can_sparse_reject(const struct common_sampler * gsmpl);
+
+
+
+int32_t common_sampler_sparse_k(const struct common_sampler * gsmpl);
+
+
+
+
+
+
+bool common_sampler_can_greedy_topk(const struct common_sampler * gsmpl);
+
+
+
+int32_t common_sampler_greedy_topk_k(const struct common_sampler * gsmpl);
+
+
+
+
+
+
+std::vector<llama_token> common_sampler_greedy_topk_and_accept_n(
+        struct common_sampler * gsmpl,
+        struct llama_context * ctx,
+        const std::vector<int> & idxs,
+        const llama_tokens & draft);
+
+
+
+
+
+
+
+
+
+
+
+std::vector<llama_token> common_sampler_reject_and_accept_n(
+        struct common_sampler * gsmpl,
+        struct llama_context * ctx,
+        const std::vector<int> & idxs,
+        const llama_tokens & draft,
+        const std::vector<common_sampler_draft_q> & draft_q);
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.

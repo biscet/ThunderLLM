@@ -1,0 +1,11 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5110,7 +5110,7 @@
+         };
+         if (slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() ||
+                 slot.task->is_parent() || slot.task->n_tokens_shared || slot.task->need_embd() ||
+-                slot.task->tokens.has_mtmd || slot.mctx || !slot.lora.empty()) {
++                slot.task->tokens.has_mtmd || !slot.lora.empty()) {
+             return bypass("task-shape");
+         }
+         if (slot.task->params.n_cache_reuse || slot.stats.n_prompt_cached || !slot.prompt.checkpoints.empty() ||

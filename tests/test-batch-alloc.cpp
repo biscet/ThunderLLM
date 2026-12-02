@@ -45,6 +45,8 @@ struct mock_memory : public llama_memory_i {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override { return {}; }
 
+    void collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> &) const override {}
+
     void state_write(llama_io_write_i &, llama_seq_id, llama_state_seq_flags) const override { GGML_ASSERT(false && "not implemented"); }
     void state_read (llama_io_read_i &,  llama_seq_id, llama_state_seq_flags) override { GGML_ASSERT(false && "not implemented"); }
 };
@@ -1149,10 +1151,13 @@ static void test_mtp_embd_width(testing & t) {
                 (size_t) 192, llama_batch_ext_select_n_embd_inp(LLAMA_CONTEXT_TYPE_MTP, LLM_ARCH_LLAMA, hparams));
 
         t.assert_equal("MTP context takes the target hidden state at n_embd_out",
-                (size_t) 96, llama_batch_ext_select_n_embd_state(LLAMA_CONTEXT_TYPE_MTP, hparams));
+                (size_t) 96, llama_batch_ext_select_n_embd_state(LLAMA_CONTEXT_TYPE_MTP, false, hparams));
+
+        t.assert_equal("MTP context whose graph reads the h rows from the device sink takes no host state",
+                (size_t) 0, llama_batch_ext_select_n_embd_state(LLAMA_CONTEXT_TYPE_MTP, true, hparams));
 
         t.assert_equal("default context takes no state",
-                (size_t) 0, llama_batch_ext_select_n_embd_state(LLAMA_CONTEXT_TYPE_DEFAULT, hparams));
+                (size_t) 0, llama_batch_ext_select_n_embd_state(LLAMA_CONTEXT_TYPE_DEFAULT, false, hparams));
     });
 
     t.test("mtp_state_falls_back_to_n_embd_when_no_override", [&](testing & t) {
@@ -1160,7 +1165,7 @@ static void test_mtp_embd_width(testing & t) {
         hparams.n_embd = 64; // no deepstack, no n_embd_out_impl override
 
         t.assert_equal((size_t) 64, llama_batch_ext_select_n_embd_inp(LLAMA_CONTEXT_TYPE_MTP, LLM_ARCH_LLAMA, hparams));
-        t.assert_equal((size_t) 64, llama_batch_ext_select_n_embd_state(LLAMA_CONTEXT_TYPE_MTP, hparams));
+        t.assert_equal((size_t) 64, llama_batch_ext_select_n_embd_state(LLAMA_CONTEXT_TYPE_MTP, false, hparams));
     });
 
     t.test("dflash_uses_n_embd_inp_enc", [&](testing & t) {

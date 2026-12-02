@@ -224,6 +224,12 @@ llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_gr
 
 // target features of an injection batch: host embd rows, or rows of the target's layer input device buffer
 static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_input_embd & inp, int64_t n_embd_inp) {
+    if (g.t_embd_src != nullptr) {
+        GGML_ASSERT(g.t_embd_src->type == GGML_TYPE_F32);
+        GGML_ASSERT(g.t_embd_src->ne[0] == n_embd_inp);
+        GGML_ASSERT(g.n_tokens <= g.t_embd_src->ne[1]);
+        return ggml_view_2d(g.ctx0, g.t_embd_src, n_embd_inp, g.n_tokens, g.t_embd_src->nb[1], 0);
+    }
     if (g.ubatch.embd_row) {
         GGML_ASSERT(g.layer_inp_src != nullptr && g.layer_inp_src->ne[0] == n_embd_inp);
 

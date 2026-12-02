@@ -75,6 +75,17 @@ class LlamaModel(TextModel):
             # if present, else derive from the target layer count.
             target_num_layers = target_config["num_hidden_layers"]
             aux_layer_ids = eagle3_raw_config.get("eagle_aux_hidden_state_layer_ids")
+            if aux_layer_ids is None:
+                aux_layer_ids = (eagle3_raw_config.get("eagle_config") or {}).get("eagle_aux_hidden_state_layer_ids")
+            feature_layout = eagle3_raw_config.get("qwen4exp_feature_layout")
+            if feature_layout is not None:
+                if (target_config.get("model_type") not in ("qwen4_exp", "qwen4_exp_text")
+                        or feature_layout != "native-attn-mix-v1"
+                        or not aux_layer_ids or len(aux_layer_ids) != 3
+                        or len(set(aux_layer_ids)) != 3
+                        or not all(0 <= i < target_num_layers for i in aux_layer_ids)):
+                    raise ValueError("Invalid qwen4exp EAGLE-3 feature layout or layer indices")
+                self.gguf_writer.add_string("eagle3.qwen4exp.features", feature_layout)
             if aux_layer_ids:
                 target_layers = aux_layer_ids
             else:

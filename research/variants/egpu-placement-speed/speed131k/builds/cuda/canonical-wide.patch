@@ -1,0 +1,18 @@
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1001,4 +1001,8 @@
+         return value != nullptr && std::strcmp(value, "1") == 0;
+     }();
++    static const int max_canonical_rows = []() {
++        const char * value = std::getenv("QWEN38_CANONICAL_WIDE");
++        return value && std::strcmp(value, "1") == 0 ? 8 : 4;
++    }();
+     if (canonical_verify && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
+         const ggml_tensor * q = dst->src[0];
+@@ -1007,5 +1011,5 @@
+         const ggml_tensor * m = dst->src[3];
+         if (q->ne[0] == 256 && q->ne[2] == 24 && k->ne[2] == 4 &&
+-            q->ne[3] == 1 && k->ne[3] == 1 && q->ne[1] >= 2 && q->ne[1] <= 4 &&
++            q->ne[3] == 1 && k->ne[3] == 1 && q->ne[1] >= 2 && q->ne[1] <= max_canonical_rows &&
+             k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+             !dst->src[5] && m && m->ne[1] >= q->ne[1] &&

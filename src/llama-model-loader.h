@@ -15,6 +15,7 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
 
 // lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
@@ -35,6 +36,10 @@ struct llama_model_loader {
 
         ggml_tensor * tensor;
 
+
+
+        bool interleave_gate_up = false;
+
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
             if (tensor_idx < 0) {
@@ -46,6 +51,23 @@ struct llama_model_loader {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
             }
         }
+    };
+
+
+    struct llama_tensor_weight_src {
+        uint16_t idx; // source file index
+        size_t   offs; // tensor data offset in the original file
+        size_t   size;
+    };
+
+
+
+
+    struct llama_tensor_merged {
+        llama_tensor_weight_src gate;
+        llama_tensor_weight_src up;
+
+        bool bf16_as_f16 = false;
     };
 
     // custom comparator to sort weights more nicely by layer
@@ -69,6 +91,16 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
 
+
+
+    static const int TENSOR_GATE_UP_INTERLEAVE = 1 << 6;
+
+
+
+
+
+    static const int TENSOR_F32_AS_BF16     = 1 << 7;
+
     int n_kv      = 0;
     int n_tensors = 0;
     int n_created = 0;
@@ -81,6 +113,12 @@ struct llama_model_loader {
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
+
+
+    bool no_expert_store = false;
+
+
+    bool ple_host_read = false;
 
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
@@ -107,21 +145,58 @@ struct llama_model_loader {
             return it == ranges.end() ? none : it->second;
         }
 
-        // lazy tensors are gathered on the host, so no offload setting applies to them
-        static ggml_backend_buffer_type_t buft();
+
+
+
+        ggml_backend_dev_t dev = nullptr;
+
+
+
+        ggml_backend_buffer_type_t buft() const;
 
     private:
         std::map<uint32_t, llama_mmap::ranges> ranges;
         std::set<std::string>                  tensors;
     } lazy;
 
+
+
+
+
+    struct embd_read {
+        // set by the model before the create_tensor() calls
+        ggml_backend_dev_t dev = nullptr;
+
+
+
+        ggml_backend_buffer_type_t buft() const;
+    } embd;
+
+
+
+    const struct llama_model * model_shared = nullptr;
+
+
+
+
+    bool nextn_shared_target_tensors = false;
+
     llama_files files;
+
+
+    std::vector<std::string> file_names;
     llama_ftype ftype;
     llama_fver  fver;
 
     llama_mmaps mappings;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+
+
+    std::map<std::string, llama_tensor_merged> merged_tensors;
+
+
+    int n_merged_sources = 0;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
@@ -137,6 +212,32 @@ struct llama_model_loader {
     size_t size_done = 0;
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
+
+
+    size_t n_bf16_converted = 0;
+    size_t n_bf16_clamped   = 0;
+
+
+    size_t n_f32_as_bf16         = 0;
+    size_t n_f32_as_bf16_rounded = 0;
+
+
+
+
+    std::set<const ggml_tensor *> expert_weights;
+
+
+
+
+
+
+
+    std::map<const ggml_tensor *, std::vector<int64_t>> expert_dev_slices;
+
+    uint32_t expert_assignment = 0;
+
+
+    std::vector<const ggml_tensor *> expert_tensors_by_table;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -180,6 +281,7 @@ struct llama_model_loader {
         bool check_tensors,
         bool no_alloc,
         bool load_mtp,
+        bool no_expert_store,
         const llama_model_kv_override * param_overrides_p,
         const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
 
@@ -232,9 +334,25 @@ struct llama_model_loader {
             bool required,
             bool allow_reshape) const;
 
+
+    static bool bf16_weights_as_f16(const buft_list_t * buft_list);
+
+
+
+    bool is_type_converted(const struct ggml_tensor * tensor) const;
+
+
+
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
-        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+        const LLM_TN_IMPL * tn_src_gate = nullptr, const LLM_TN_IMPL * tn_src_up = nullptr);
+
+
+
+
+
+    struct ggml_tensor * borrow_shared_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne);
 
     void done_getting_tensors(bool partial = false) const;
 

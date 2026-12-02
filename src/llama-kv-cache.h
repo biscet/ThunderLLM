@@ -148,6 +148,8 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    void collect_tensors(std::vector<std::pair<std::string, ggml_tensor *>> & out) const override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -192,7 +194,21 @@ public:
     // graph_build API
     //
 
-    uint32_t get_n_kv(const slot_info & sinfo) const;
+
+
+    uint32_t get_n_kv(const slot_info & sinfo, bool full = false) const;
+
+
+
+    uint32_t get_n_kv_used(const llama_kv_cells & cells) const;
+
+
+    void set_kq_range_allowed(bool allowed) override;
+
+
+
+    void set_view_full(bool enable) { view_full = enable; }
+    bool get_view_full() const { return view_full; }
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -242,6 +258,9 @@ public:
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
 
+    ggml_tensor * build_input_k_rot(int32_t il) const;
+    ggml_tensor * build_input_v_rot(int32_t il) const;
+
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
@@ -250,6 +269,21 @@ public:
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+
+
+
+
+
+
+    bool get_kq_range_ok(const slot_info & sinfo, const llama_ubatch & ubatch) const;
+
+
+    bool get_kq_range_reserve() const;
+
+
+
+
+    void set_input_kq_range(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -277,11 +311,11 @@ private:
         ggml_tensor * k_scale;
         ggml_tensor * v_scale;
 
-        std::vector<ggml_tensor *> k_stream;
-        std::vector<ggml_tensor *> v_stream;
-
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        std::vector<ggml_tensor *> k_stream;
+        std::vector<ggml_tensor *> v_stream;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -303,7 +337,7 @@ private:
     int32_t n_embd_head_k_all = 0;
     int32_t n_embd_head_v_all = 0;
 
-    // pre-computed hadamard martrices
+
     std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
 
     // keep constants separate from mutable KV buffers
@@ -311,11 +345,19 @@ private:
 
     void init_rotation(const char * name_tag);
 
+    std::vector<ggml_tensor *> attn_rot_tensors;
+
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+
+
+    bool view_full = false;
+
+
+    bool kq_range_enabled = false;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
@@ -346,6 +388,9 @@ private:
 
     size_t size_k_bytes() const;
     size_t size_v_bytes() const;
+
+
+    void upload_rot_tensors() const;
 
     ggml_tensor * build_rope_shift(
             const llama_cparams & cparams,
@@ -420,6 +465,11 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+
+    bool get_kq_range() const {
+        return kq_range;
+    }
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -447,12 +497,15 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
+    ggml_tensor * build_input_k_rot(int32_t il) const;
+    ggml_tensor * build_input_v_rot(int32_t il) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
@@ -494,4 +547,6 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    bool kq_range = false;
 };

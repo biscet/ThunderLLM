@@ -1,0 +1,252 @@
+{
+  "compiler": "nvcc 12.9.86",
+  "host": "Linux aarch64",
+  "inspection": "cuobjdump --list-elf",
+  "compiler_flags": [
+    "-std=c++17",
+    "-O2",
+    "-DNDEBUG",
+    "-DGGML_CUDA_USE_GRAPHS",
+    "-DGGML_SCHED_MAX_COPIES=2",
+    "--threads=1",
+    "-use_fast_math",
+    "-extended-lambda",
+    "--expt-relaxed-constexpr"
+  ],
+  "FA_quant_pairs": [
+    "f16-f16",
+    "bf16-bf16",
+    "q8_0-q8_0",
+    "q4_0-q4_0",
+    "q4_1-q4_1",
+    "q5_0-q5_0",
+    "q5_1-q5_1",
+    "q8_0-q4_0"
+  ],
+  "stages": [
+    "compile",
+    "inspect native cubin targets",
+    "combine all host objects using a relocatable link (ld -r)"
+  ],
+  "records": [
+    {
+      "source": "ggml/src/ggml-cuda/allreduce-push.cu",
+      "source_sha256": "a13eb411a93f141b46da1865779b43e96f7ba6c9c1b7cfe34ee214248d3e178f",
+      "object_sha256": "d5f5f5dc78802181717e97213035950c759a3b52a0b299f1e0c5b84e24fced57",
+      "size": 356432,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/allreduce.cu",
+      "source_sha256": "a488b2dd63a3ddef25b38b6f66be3fd42150698f05a8b1fdf3aef68c37ade089",
+      "object_sha256": "5508eed16a8ee26afce451646ad2b080fb822e4ec0f915b4815afc8803384802",
+      "size": 224032,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/convert.cu",
+      "source_sha256": "d8afe55eadbb2db39492253324120d8f8bf4283c8ab9b90b8ccfef96a1b48d7c",
+      "object_sha256": "8deafdedba1b89a2399d59ce226522a3f584e52f876d98ecafd2ed73e6fb91eb",
+      "size": 991336,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": false
+    },
+    {
+      "source": "ggml/src/ggml-cuda/dsv4-hc.cu",
+      "source_sha256": "a59ea13f8e37397c549f542e25b1b2cf26aedaf66334ae7424462a3e493d6032",
+      "object_sha256": "6cd9b6a607bf43d66b8169de97cf4aabf423ebeca5dbbf81c03a89923d2d9b87",
+      "size": 262280,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/fattn-sm70-d256.cu",
+      "source_sha256": "e36d41f4cb9910f5a62544ff1c81945dedffe73e27828afedc7198ad359d5ef2",
+      "object_sha256": "cfa20bc4620e9690193df91b7731539936ca1c961e7fa0069c841aed069223aa",
+      "size": 379752,
+      "native_gpu_targets": [
+        "sm_70"
+      ],
+      "nccl_headers_enabled": false
+    },
+    {
+      "source": "ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-f16.cu",
+      "source_sha256": "bab518968e5b19bfbc523b7d51ec913bb450c70fc2ad61c75cadf12f90cc4821",
+      "object_sha256": "ebd85ea823dec6627bc7189c45cc4fc279f6a16c323365423063a969ce0eb127",
+      "size": 1338632,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": false
+    },
+    {
+      "source": "ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-q8_0.cu",
+      "source_sha256": "482a63647edc7ce0cafd92548bb188131f5c5aa72db162647f93d6bfa9378923",
+      "object_sha256": "c5a63a79aa950fd7e031974a1f60ff2e227e263c5bd26632eb3f637fc4d15cf4",
+      "size": 1633352,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": false
+    },
+    {
+      "source": "ggml/src/ggml-cuda/fattn.cu",
+      "source_sha256": "b1c5fc67f8a2f0b1c83969900f7666c8aae99aaf87bdfa422f15d6dab36d7e03",
+      "object_sha256": "694797c474321c632c45d6b07a70065526b900cde4312b2dec53eb80d3445145",
+      "size": 2515496,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": false
+    },
+    {
+      "source": "ggml/src/ggml-cuda/fused-expert.cu",
+      "source_sha256": "a555fb622fafcfdd167fdb8d33b0f809864eba2bf6d972354e5a9c8269ad5910",
+      "object_sha256": "d3def7b1d893ede692e7db7aac3a16e1b08cbbed82b4ba5ad64f736844face22",
+      "size": 422376,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/gated-delta-net-v100.cu",
+      "source_sha256": "2c9de01210d1fb6c080ba8036d35536aeeb3f9a20cf5a296cc2804bf06e12c58",
+      "object_sha256": "401c0e7e23022b193d9895ebead64574f24504d074c8ddb4a6afc06224c81178",
+      "size": 511560,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/gated_delta_net.cu",
+      "source_sha256": "0f3a15f3000b367f75874378f94582d2b6870468cafd51c9c803afcac09b24c4",
+      "object_sha256": "43c1504998b9e2e81b8f475da895b8e8d26a347a89a0bb63dc18cfee21c6112c",
+      "size": 551080,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/gdn-chunk-sm70.cu",
+      "source_sha256": "24ead1fc95fed9e762498a2d200e23d4fbbf16af87a7fa4d2c823b7654af1285",
+      "object_sha256": "2ff72885bace151ef84a76e4ab42bacd76d07fd5b8f70f58a49a97da088214e3",
+      "size": 429576,
+      "native_gpu_targets": [
+        "sm_70"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "source_sha256": "0eefca1c5b4324628c23a42f4b232e5880fdc6c9da2392885e516126948461ea",
+      "object_sha256": "230b6de2edbd6a96612d95095ac839759621f738b6e0685aa1635334eaa6fe7c",
+      "size": 826240,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/lightning-indexer.cu",
+      "source_sha256": "e6392093fd2a2c0ecff544228fff27acfc4c212db5575091d88b34182f97b355",
+      "object_sha256": "d0e3a1d873531aebf2e0f1a90ba33ccccbeed4b75d28c547673728bccdf5567b",
+      "size": 2504496,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/mmvq.cu",
+      "source_sha256": "f15d95b334e7629cbe20de2a890c15542c021781b12bac105d63deaf1e09f22e",
+      "object_sha256": "638131b3c4d20783341fcca1141a7771e9965dc71f8e9f4382023f0ac65d2c9f",
+      "size": 15635616,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": false
+    },
+    {
+      "source": "ggml/src/ggml-cuda/moe-grouped.cu",
+      "source_sha256": "13934b5d3c661b46aaa293e850b75d278e12e227ab9b68e009d396284533baa9",
+      "object_sha256": "f9f29e3a9aeb809b380cab1f220354d05b273f1e82b2dbcc0cba049b037f4b4d",
+      "size": 1991200,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/moe-weighted-reduction.cu",
+      "source_sha256": "bbedb629a0643085176e2142a8f485b68de7388ccc55dae417b3d6d9c291a04d",
+      "object_sha256": "d6d5fdd16839508fbfa2ee7c1a53036f7b6d0534b659d5444dbda7b2201ca8c2",
+      "size": 109056,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/q4k-skinny.cu",
+      "source_sha256": "c6afd4386b8de0d7cfbe98bc201e581da48dacc0cd660511b595742481f0ed3b",
+      "object_sha256": "16f8e95b6cc46a457a96154d5595fd7d2be7903b219b01aa7b1beef33b58a7c0",
+      "size": 9918208,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": false
+    },
+    {
+      "source": "ggml/src/ggml-cuda/seqpar.cu",
+      "source_sha256": "3e1e229095be9ce6feed8d6c926af428a1feec317866935ba82ea927377f8571",
+      "object_sha256": "a57cd6f798cdcf6d7ae7e735c1ca4cdfd7518ccf7840d9e813f837fdd47b4ecd",
+      "size": 94824,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    },
+    {
+      "source": "ggml/src/ggml-cuda/topk-moe.cu",
+      "source_sha256": "722eb9377eeb321dac50934123b84edd08993c8ecd5fca16a9b820087591966d",
+      "object_sha256": "bf83c1e18227047dc3fff1d26272721dd8774211624ab0259e0c0dab9cdb512d",
+      "size": 1399704,
+      "native_gpu_targets": [
+        "sm_70",
+        "sm_86"
+      ],
+      "nccl_headers_enabled": true
+    }
+  ],
+  "upstream_base": "abca6920035ed77c1d80eaf23d066e9d3a7c5b23"
+}

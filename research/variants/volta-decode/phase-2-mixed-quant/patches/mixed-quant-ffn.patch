@@ -1,0 +1,254 @@
+diff --git a/ggml/src/ggml-cuda/mixed-ffn-diagnostic.cuh b/ggml/src/ggml-cuda/mixed-ffn-diagnostic.cuh
+new file mode 100644
+index 0000000..974e994
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mixed-ffn-diagnostic.cuh
+@@ -0,0 +1,78 @@
++// Diagnostic build only. Requires direct graph evaluation for the capture and CUDA events.
++#include "unary.cuh"
++#include <map>
++#include <string>
++#include <cmath>
++#include <cstring>
++
++struct mixed_ffn_hits {
++    std::map<std::string, size_t> layers;
++    ~mixed_ffn_hits() {
++        for (const auto & item : layers)
++            std::fprintf(stderr, "MIXED_HITS\t%s\t%zu\n", item.first.c_str(), item.second);
++    }
++};
++
++static void mixed_ffn_diagnostic(ggml_backend_cuda_context & ctx, const ggml_tensor * gate,
++        const ggml_tensor * up, const ggml_tensor * x, ggml_tensor * dst, half * converted) {
++    static mixed_ffn_hits hits;
++    if (++hits.layers[gate->name] != 1) return;
++    GGML_ASSERT(std::getenv("THUNDER_PROFILE_EVENTS") != nullptr);
++    const int k = x->ne[0], n = dst->ne[0];
++    const auto stream = ctx.stream();
++    std::vector<float> activation(k), baseline(n), candidate(n);
++    CUDA_CHECK(cudaMemcpyAsync(activation.data(), x->data, k*sizeof(float), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    const std::string path = std::string("raw/activations/") + gate->name + ".f32";
++    FILE * captured = std::fopen(path.c_str(), "wb");
++    GGML_ASSERT(captured && std::fwrite(activation.data(), sizeof(float), k, captured) == (size_t)k);
++    GGML_ASSERT(std::fclose(captured) == 0);
++    ggml_cuda_pool_alloc<float> gate_out(ctx.pool(), n), up_out(ctx.pool(), n), result(ctx.pool(), n);
++    auto g = *dst->src[0], u = *dst->src[1], y = *dst;
++    g.data = gate_out.get(); u.data = up_out.get(); y.data = result.get();
++    y.src[0] = &g; y.src[1] = &u;
++    const auto convert = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
++    auto launch = [&](bool fused) {
++        if (fused) {
++            convert(x->data, converted, k, stream);
++            mixed_ffn_launch(gate, up, converted, result.get(), stream);
++        } else {
++            GGML_ASSERT(ggml_cuda_q4k_skinny_mul_mat(ctx, gate, x, &g));
++            GGML_ASSERT(ggml_cuda_q4k_skinny_mul_mat(ctx, up, x, &u));
++            ggml_cuda_op_swiglu(ctx, &y);
++        }
++    };
++    auto copy = [&](std::vector<float> & host) {
++        CUDA_CHECK(cudaMemcpyAsync(host.data(), result.get(), n*sizeof(float), cudaMemcpyDeviceToHost, stream));
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++    };
++    launch(false); copy(baseline);
++    launch(true); copy(candidate);
++    int different = 0, nonfinite = 0;
++    float max_abs = 0;
++    for (int i = 0; i < n; ++i) {
++        different += std::memcmp(&baseline[i], &candidate[i], sizeof(float)) != 0;
++        nonfinite += !std::isfinite(baseline[i]) || !std::isfinite(candidate[i]);
++        max_abs = std::max(max_abs, std::abs(baseline[i] - candidate[i]));
++    }
++    std::fprintf(stderr, "MIXED_CHECK\t%s\t%s\t%d\t%d\t%d\t%.9g\n",
++                 gate->name, up->name, n, different, nonfinite, max_abs);
++    cudaEvent_t start, end;
++    CUDA_CHECK(cudaEventCreate(&start)); CUDA_CHECK(cudaEventCreate(&end));
++    constexpr int reps = 8;
++    for (int sample = 0; sample < 4; ++sample) {
++        for (int order = 0; order < 2; ++order) {
++            const bool fused = (sample + order) % 2;
++            launch(fused); launch(fused);
++            CUDA_CHECK(cudaEventRecord(start, stream));
++            for (int r = 0; r < reps; ++r) launch(fused);
++            CUDA_CHECK(cudaEventRecord(end, stream));
++            CUDA_CHECK(cudaEventSynchronize(end));
++            float ms = 0;
++            CUDA_CHECK(cudaEventElapsedTime(&ms, start, end));
++            std::fprintf(stderr, "MIXED_TIME\t%s\t%d\t%d\t%d\t%.9g\n",
++                         gate->name, sample, int(fused), reps, ms/reps);
++        }
++    }
++    CUDA_CHECK(cudaEventDestroy(start)); CUDA_CHECK(cudaEventDestroy(end));
++}
+diff --git a/ggml/src/ggml-cuda/mixed-ffn-sm70.cuh b/ggml/src/ggml-cuda/mixed-ffn-sm70.cuh
+new file mode 100644
+index 0000000..ac898f3
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mixed-ffn-sm70.cuh
+@@ -0,0 +1,102 @@
++// Included inside the CUDA-only q4k-skinny translation unit, after its codecs.
++// The decoder case uses the baseline M=1, SplitK=16, NAcc=2 mapping.
++template <ggml_type T>
++struct mixed_ffn_weight {
++    using codec = qskinny_codec<T>;
++    const typename codec::record_t * codes;
++    const uint8_t * metadata;
++    typename codec::meta_t meta{};
++
++    __device__ mixed_ffn_weight(const uint8_t * data, int tile, int lane, int n, int k) :
++        codes(reinterpret_cast<const typename codec::record_t *>(data) + (size_t)tile * (k / 16) * 32 + lane),
++        metadata(data + codec::codes_bytes(n, k) + (size_t)codec::meta_bytes * (tile * 32 + lane)) {}
++
++    __device__ __forceinline__ void load_meta(int kb, int n) {
++        meta = codec::load_meta(metadata + (size_t)kb * n * codec::meta_bytes);
++    }
++
++    __device__ __forceinline__ void accumulate(int sub, const uint4 (&input)[4], float (&acc)[2][8]) {
++        const auto * ptr = codes + (size_t)sub * 64;
++        const qskinny_code records[2] = {codec::load_record(ptr), codec::load_record(ptr + 32)};
++        half2 weights[codec::values_per_sub_block / 2];
++        codec::decode(records, meta, sub & 7, weights);
++        const auto * b = reinterpret_cast<const unsigned *>(weights);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            Q4K_SKINNY_MMA_8N8K4(acc[0], input[i].x, input[i].y, b[4*i],   b[4*i+1]);
++            Q4K_SKINNY_MMA_8N8K4(acc[1], input[i].z, input[i].w, b[4*i+2], b[4*i+3]);
++        }
++    }
++};
++
++template <ggml_type Gate, ggml_type Up>
++__global__ void __launch_bounds__(512, 2) mixed_ffn_sm70_kernel(
++        const uint8_t * gate_data, const uint8_t * up_data, const half * input,
++        float * output, int n, int k) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
++    constexpr int split = 16;
++    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, tile = blockIdx.x;
++    const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
++    mixed_ffn_weight<Gate> gate(gate_data, tile, lane, n, k);
++    mixed_ffn_weight<Up> up(up_data, tile, lane, n, k);
++    float ga[2][8] = {}, ua[2][8] = {};
++    const int count = k / (32 * split), begin = warp * count;
++    int last_meta = -1;
++#pragma unroll 2
++    for (int sub = begin; sub < begin + count; ++sub) {
++        const int kb = sub / 8;
++        if (kb != last_meta) {
++            gate.load_meta(kb, n);
++            up.load_meta(kb, n);
++            last_meta = kb;
++        }
++        uint4 activations[4] = {};
++        if (row == 0) {
++            const auto * src = reinterpret_cast<const uint4 *>(input + sub * 32);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) activations[j] = src[j];
++        }
++        gate.accumulate(sub, activations, ga);
++        up.accumulate(sub, activations, ua);
++    }
++    __shared__ float gp[split][32], upart[split][32];
++    if ((lane & 17) == 0) {
++#pragma unroll
++        for (int pair = 0; pair < 2; ++pair) {
++#pragma unroll
++            for (int offset = 0; offset < 2; ++offset) {
++                const int i = 4 * pair + offset;
++                const int col = ((lane >> 2) & 3) * 8 + (offset | (lane & 2) | (pair << 2));
++                gp[warp][col] = ga[0][i] + ga[1][i];
++                upart[warp][col] = ua[0][i] + ua[1][i];
++            }
++        }
++    }
++    __syncthreads();
++    if (warp == 0) {
++        float g = 0.0f, u = 0.0f;
++#pragma unroll
++        for (int w = 0; w < split; ++w) {
++            g += gp[w][lane];
++            u += upart[w][lane];
++        }
++        output[tile * 32 + lane] = (g / (1.0f + expf(-g))) * u;
++    }
++#else
++    NO_DEVICE_CODE;
++    GGML_UNUSED_VARS(gate_data, up_data, input, output, n, k);
++#endif
++}
++
++static void mixed_ffn_launch(const ggml_tensor * gate, const ggml_tensor * up, const half * x,
++                             float * dst, cudaStream_t stream) {
++    const int n = gate->ne[1], k = gate->ne[0];
++    const auto * g = static_cast<const uint8_t *>(gate->data);
++    const auto * u = static_cast<const uint8_t *>(up->data);
++    if (gate->type == GGML_TYPE_Q5_K) {
++        mixed_ffn_sm70_kernel<GGML_TYPE_Q5_K, GGML_TYPE_Q6_K><<<n / 32, 512, 0, stream>>>(g,u,x,dst,n,k);
++    } else {
++        mixed_ffn_sm70_kernel<GGML_TYPE_Q6_K, GGML_TYPE_Q5_K><<<n / 32, 512, 0, stream>>>(g,u,x,dst,n,k);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/q4k-skinny.cu b/ggml/src/ggml-cuda/q4k-skinny.cu
+index 5477238..91b2b45 100644
+--- a/ggml/src/ggml-cuda/q4k-skinny.cu
++++ b/ggml/src/ggml-cuda/q4k-skinny.cu
+@@ -1523,6 +1523,8 @@ __global__ void q4k_skinny_m32_kernel(
+ #endif
+ }
+ 
++#include "mixed-ffn-sm70.cuh"
++
+ #undef Q4K_SKINNY_MMA_8N8K4
+ 
+ // Only split-16 is enabled in the launcher below: the shapes that reach M > 16 all select
+@@ -1595,16 +1597,16 @@ bool ggml_cuda_q4k_skinny_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
+                                        (float *) dst->data, (int) n, (int) k, (int) m,
+                                        ctx.stream());
+ }
++#ifdef THUNDER_MIXED_DIAGNOSTIC
++#include "mixed-ffn-diagnostic.cuh"
++#endif
++
+ bool ggml_cuda_q4k_skinny_mul_mat_gated(ggml_backend_cuda_context & ctx, const ggml_tensor * gate_w,
+                                         const ggml_tensor * up_w, const ggml_tensor * src1,
+                                         ggml_tensor * dst) {
+     if (!ggml_cuda_q4k_skinny_is_repacked(gate_w) || !ggml_cuda_q4k_skinny_is_repacked(up_w)) {
+         return false;
+     }
+-    // the gated kernel runs one codec type for both projections
+-    if (gate_w->type != up_w->type) {
+-        return false;
+-    }
+     const int64_t k = gate_w->ne[0];
+     const int64_t n = gate_w->ne[1];
+     const int64_t m = src1->ne[1];
+@@ -1616,6 +1618,13 @@ bool ggml_cuda_q4k_skinny_mul_mat_gated(ggml_backend_cuda_context & ctx, const g
+             m < 1 || m > 64) { // M=32 kernel
+         return false;
+     }
++    const bool mixed = gate_w->type != up_w->type;
++    if (mixed && !(m == 1 && k == 5120 && n == 17408 && src1->ne[0] == k &&
++                   ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA &&
++                   ((gate_w->type == GGML_TYPE_Q5_K && up_w->type == GGML_TYPE_Q6_K) ||
++                    (gate_w->type == GGML_TYPE_Q6_K && up_w->type == GGML_TYPE_Q5_K)))) {
++        return false;
++    }
+     // M = 17..64 uses the two-phase M=32 kernel, which only exists for split-16 shapes;
+     // return false before any allocation so the caller can fall back
+     if (m > 16 && q4k_skinny_config_for(k).split_k != 16) {
+@@ -1627,6 +1636,13 @@ bool ggml_cuda_q4k_skinny_mul_mat_gated(ggml_backend_cuda_context & ctx, const g
+     GGML_ASSERT(to_fp16 != nullptr);
+     to_fp16(src1->data, input.get(), m * k, ctx.stream());
+ 
++    if (mixed) {
++#ifdef THUNDER_MIXED_DIAGNOSTIC
++        mixed_ffn_diagnostic(ctx, gate_w, up_w, src1, dst, input.get());
++#endif
++        mixed_ffn_launch(gate_w, up_w, input.get(), static_cast<float *>(dst->data), ctx.stream());
++        return true;
++    }
+     if (m <= 16) {
+         q4k_skinny_gated_mul_mat_launch(gate_w->type, (const uint8_t *) gate_w->data,
+                                         (const uint8_t *) up_w->data, input.get(), (float *) dst->data,

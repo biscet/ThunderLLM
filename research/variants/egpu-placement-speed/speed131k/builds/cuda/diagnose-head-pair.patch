@@ -1,0 +1,259 @@
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1041,7 +1041,8 @@
+ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
+     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
+-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
++    const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
++    const fattn_kernel_t scalar_split_reference = nullptr
+ ) {
+     constexpr int ncols = ncols1 * ncols2;
+ 
+@@ -1205,7 +1206,10 @@
+ 
+     const dim3 block_dim(warp_size, nwarps, 1);
+     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
+-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
++    // A packed-head VEC block computes independent scalar reductions. Use the
++    // scalar launch geometry when partitioning KV so the merge order is identical.
++    const fattn_kernel_t occupancy_kernel = scalar_split_reference ? scalar_split_reference : fattn_kernel;
++    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, occupancy_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+     GGML_ASSERT(max_blocks_per_sm > 0);
+     int parallel_blocks = max_blocks_per_sm;
+ 
+@@ -1266,10 +1270,11 @@
+         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
+         // Test whether parallel_blocks can be set to a higher value for better efficiency.
+         const int blocks_per_wave = nsm * max_blocks_per_sm;
++        const int partition_tiles = scalar_split_reference ? ntiles_x*Q->ne[2]*Q->ne[3] : ntiles_dst;
+         int nwaves_best = 0;
+         int efficiency_percent_best = 0;
+         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
+-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
++            const int nblocks_total = partition_tiles * parallel_blocks_test;
+             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
+             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
+ 
+@@ -1337,6 +1342,24 @@
+     );
+     CUDA_CHECK(cudaGetLastError());
+ 
++    static bool diagnostic_saved = false;
++    const char * capture = std::getenv("QWEN38_OPERATOR_CAPTURE");
++    if (!diagnostic_saved && capture && scalar_split_reference && parallel_blocks > 1) {
++        diagnostic_saved = true;
++        const size_t n_meta = size_t(parallel_blocks)*ggml_nrows(KQV);
++        std::vector<float2> meta(n_meta);
++        std::vector<float> values(n_meta*DV);
++        CUDA_CHECK(cudaMemcpyAsync(meta.data(), dst_tmp_meta.ptr, n_meta*sizeof(float2), cudaMemcpyDeviceToHost, main_stream));
++        CUDA_CHECK(cudaMemcpyAsync(values.data(), dst_tmp.ptr, n_meta*DV*sizeof(float), cudaMemcpyDeviceToHost, main_stream));
++        CUDA_CHECK(cudaStreamSynchronize(main_stream));
++        FILE * f = fopen(capture, "wb");
++        GGML_ASSERT(f);
++        fwrite(&parallel_blocks, sizeof(int), 1, f);
++        fwrite(meta.data(), sizeof(float2), n_meta, f);
++        fwrite(values.data(), sizeof(float), n_meta*DV, f);
++        fclose(f);
++    }
++
+     if (stream_k) {
+         if ((int)blocks_num.x % ntiles_dst == 0 && (int)blocks_num.x > ntiles_dst) {
+             // Optimized fixup: nblocks_stream_k is a multiple of ntiles_dst, launch one block per tile.
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -16,7 +16,7 @@
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wpass-failed"
+ #endif // __clang__
+-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
++template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool group_heads = false> // D == head size
+ __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
+ static __global__ void flash_attn_ext_vec(
+         const char * Q_ptr,
+@@ -103,10 +103,15 @@
+     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, float, V_rows_per_thread>();
+ #endif // V_DOT2_F32_F16_AVAILABLE
+ 
+-    const int ic0 = blockIdx.x * ncols; // Index of the Q/QKV column to work on.
+-
+-    const int sequence = blockIdx.z / ne02;
+-    const int head = blockIdx.z - sequence*ne02;
++    // Packed-head mode shares K and V loads between adjacent GQA heads.
++    // Every head retains its own scalar QK, softmax and value accumulator.
++    static_assert(!group_heads || (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16));
++    const int ic0 = blockIdx.x * (group_heads ? 1 : ncols);
++    const int head_groups = group_heads ? ne02 / ncols : ne02;
++    const int sequence = blockIdx.z / head_groups;
++    const int head = (blockIdx.z - sequence*head_groups) * (group_heads ? ncols : 1);
++    const int q_column_stride = group_heads ? nb02 : nb01;
++    const int dst_column_stride = group_heads ? 1 : ne02;
+     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
+     Q += nb03*sequence + nb02* head              + nb01*ic0;
+     K += nb13*sequence + nb12*(head / gqa_ratio);
+@@ -163,7 +168,7 @@
+             float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + D/sizeof(int));
+ 
+             // Set memory to zero if out of bounds:
+-            if (ncols > 1 && ic0 + j >= int(ne01.z)) {
++            if (!group_heads && ncols > 1 && ic0 + j >= int(ne01.z)) {
+ #pragma unroll
+                 for (int i0 = 0; i0 < int(D/sizeof(int)); i0 += WARP_SIZE) {
+                     const int i = i0 + threadIdx.x;
+@@ -176,7 +181,7 @@
+                     tmp_q_ds[threadIdx.x] = make_float2(0.0f, 0.0f);
+                 }
+             } else {
+-                const float * Q_f = (const float *) (Q + j*nb01);
++                const float * Q_f = (const float *) (Q + j*q_column_stride);
+                 constexpr int nthreads_quantize = D/sizeof(int) < WARP_SIZE ? D/sizeof(int) : WARP_SIZE;
+ #pragma unroll
+                 for (int i0 = 0; i0 < int(D/sizeof(int)); i0 += nthreads_quantize) {
+@@ -206,12 +211,12 @@
+     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
+ #pragma unroll
+         for (int j = 0; j < ncols; ++j) {
+-            const float * Q_j = (const float *) (Q + j*nb01);
++            const float * Q_j = (const float *) (Q + j*q_column_stride);
+ #pragma unroll
+             for (int i0 = 0; i0 < D; i0 += nthreads_KQ*4) {
+                 const int i = i0 + (threadIdx.x % nthreads_KQ)*4;
+                 float4 tmp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+-                if (ncols == 1 || ic0 + j < int(ne01.z)) {
++                if (group_heads || ncols == 1 || ic0 + j < int(ne01.z)) {
+                     ggml_cuda_memcpy_1<sizeof(tmp)>(&tmp, Q_j + i);
+                 }
+ #ifdef V_DOT2_F32_F16_AVAILABLE
+@@ -229,13 +234,13 @@
+         const half2 scale_h2 = make_half2(scale, scale);
+ #pragma unroll
+         for (int j = 0; j < ncols; ++j) {
+-            const float2 * Q_j = (const float2 *) (Q + j*nb01);
++            const float2 * Q_j = (const float2 *) (Q + j*q_column_stride);
+ #pragma unroll
+             for (int i0 = 0; i0 < D/2; i0 += nthreads_KQ*cpy_ne) {
+                 const int i = i0 + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ)*cpy_ne;
+ 
+                 __align__(16) float2 tmp[cpy_ne] = {{0.0f, 0.0f}};
+-                if (ncols == 1 || ic0 + j < int(ne01.z)) {
++                if (group_heads || ncols == 1 || ic0 + j < int(ne01.z)) {
+                     ggml_cuda_memcpy_1<cpy_nb>(tmp,            &Q_j[i]);
+                     ggml_cuda_memcpy_1<cpy_nb>(tmp + cpy_ne/2, &Q_j[i + cpy_ne/2]);
+                 }
+@@ -252,11 +257,11 @@
+ #else
+ #pragma unroll
+         for (int j = 0; j < ncols; ++j) {
+-            const float2 * Q_j = (const float2 *) (Q + j*nb01);
++            const float2 * Q_j = (const float2 *) (Q + j*q_column_stride);
+ #pragma unroll
+             for (int i0 = 0; i0 < D/2; i0 += nthreads_KQ*cpy_ne) {
+                 const int i = i0 + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ)*cpy_ne;
+-                if (ncols == 1 || ic0 + j < int(ne01.z)) {
++                if (group_heads || ncols == 1 || ic0 + j < int(ne01.z)) {
+                     ggml_cuda_memcpy_1<cpy_nb>(&Q_reg[j][i0/nthreads_KQ],            &Q_j[i]);
+                     ggml_cuda_memcpy_1<cpy_nb>(&Q_reg[j][i0/nthreads_KQ + cpy_ne/2], &Q_j[i + cpy_ne/2]);
+                 }
+@@ -300,8 +305,8 @@
+                     sum = logit_softcap*tanhf(sum);
+                 }
+ 
+-                if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
+-                    sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
++                if (mask && (group_heads || ncols == 1 || ic0 + j < int(ne01.z))) {
++                    sum += slope*__half2float(maskh[(group_heads ? 0 : j*ne11) + i_KQ]);
+                 }
+ 
+                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+@@ -456,7 +461,7 @@
+ 
+ #pragma unroll
+     for (int j_VKQ = 0; j_VKQ < ncols; ++j_VKQ) {
+-        if (ncols > 1 && ic0 + j_VKQ >= int(ne01.z)) {
++        if (!group_heads && ncols > 1 && ic0 + j_VKQ >= int(ne01.z)) {
+             break;
+         }
+ 
+@@ -523,7 +528,7 @@
+                 if (gridDim.y == 1) {
+                     dst_val /= KQ_sum[j_VKQ];
+                 }
+-                dst[(((sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head)*gridDim.y + blockIdx.y)*D + i0 + tid] = dst_val;
++                dst[(((sequence*int(ne01.z) + ic0)*ne02 + head + j_VKQ*dst_column_stride)*gridDim.y + blockIdx.y)*D + i0 + tid] = dst_val;
+             }
+         }
+ 
+@@ -533,8 +538,8 @@
+ 
+     }
+ 
+-    if (gridDim.y != 1 && tid < ncols && (ncols == 1 || ic0 + tid < int(ne01.z))) {
+-        dst_meta[((sequence*int(ne01.z) + ic0 + tid)*ne02 + head)*gridDim.y + blockIdx.y] = make_float2(KQ_max[tid], KQ_sum[tid]);
++    if (gridDim.y != 1 && tid < ncols && (group_heads || ncols == 1 || ic0 + tid < int(ne01.z))) {
++        dst_meta[((sequence*int(ne01.z) + ic0)*ne02 + head + tid*dst_column_stride)*gridDim.y + blockIdx.y] = make_float2(KQ_max[tid], KQ_sum[tid]);
+     }
+ #else
+     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -573,7 +573,60 @@
+     return nullptr;
+ }
+ 
++// Only the target's dense F16 scalar VEC row is eligible. Verifier rows have
++// already been split by the canonical dispatcher, including their causal masks.
++static bool try_sm70_long_gqa_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    static const bool enabled = []() {
++        const char * mode = std::getenv("QWEN38_LONG_GQA_PAIR");
++        const char * canonical = std::getenv("QWEN38_CANONICAL_VERIFY_ATTN");
++        return mode && canonical && std::strcmp(mode, "1") == 0 && std::strcmp(canonical, "1") == 0;
++    }();
++    if (!enabled || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_VOLTA) {
++        return false;
++    }
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * v = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++        q->ne[0] != 256 || q->ne[1] != 1 || q->ne[2] != 24 || q->ne[3] != 1 ||
++        k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
++        k->ne[0] != 256 || v->ne[0] != 256 || k->ne[1] < 16384 || k->ne[1] != v->ne[1] ||
++        k->ne[2] != 4 || v->ne[2] != 4 || k->ne[3] != 1 || v->ne[3] != 1 ||
++        !mask || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
++        dst->ne[0] != 256 || dst->ne[1] != 24 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
++        dst->src[4] || dst->src[5] || ggml_flash_attn_ext_get_q_head_boundary(dst) != 0) {
++        return false;
++    }
++    float max_bias, logit_softcap;
++    std::memcpy(&max_bias, dst->op_params + 1, sizeof(max_bias));
++    std::memcpy(&logit_softcap, dst->op_params + 2, sizeof(logit_softcap));
++    if (max_bias != 0.0f || logit_softcap != 0.0f) {
++        return false;
++    }
++    constexpr int heads = 2;
++    constexpr auto packed = flash_attn_ext_vec<256, heads, GGML_TYPE_F16, GGML_TYPE_F16, false, true>;
++    constexpr auto scalar = flash_attn_ext_vec<256, 1, GGML_TYPE_F16, GGML_TYPE_F16, false>;
++    const int warps = ggml_cuda_fattn_vec_get_nthreads_host(GGML_CUDA_CC_VOLTA) / WARP_SIZE;
++    static const bool announced = []() {
++        GGML_LOG_INFO("SM70 long-context VEC enabled: 2 Q heads per KV load, scalar split geometry\n");
++        return true;
++    }();
++    GGML_UNUSED(announced);
++    if (std::getenv("QWEN38_OPERATOR_FORCE_SCALAR")) {
++        launch_fattn<256, 1, 1>(ctx, dst, scalar, warps, 0, 256, true, true,
++                                 false, false, WARP_SIZE, false, scalar);
++        return true;
++    }
++    launch_fattn<256, 1, heads>(ctx, dst, packed, warps, 0, 256, true, true,
++                                 false, false, WARP_SIZE, false, scalar);
++    return true;
++}
++
+ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (try_sm70_long_gqa_pair(ctx, dst)) {
++        return;
++    }
+     const ggml_tensor * Q = dst->src[0];
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];

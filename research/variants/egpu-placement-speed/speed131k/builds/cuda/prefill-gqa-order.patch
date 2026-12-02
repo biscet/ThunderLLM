@@ -1,0 +1,83 @@
+--- a/ggml/src/ggml-cuda/fattn-sm70-d256-kernel.cuh
++++ b/ggml/src/ggml-cuda/fattn-sm70-d256-kernel.cuh
+@@ -612,7 +612,7 @@
+ // row normalization. A row that sees no KV block in its segment writes max
+ // -inf, sum 0 and leaves O unread (the merge skips -inf rows of p_max).
+ template <typename TraitsT, typename Element, typename ElementOut = Element,
+-          bool SplitKV3 = false, bool Partial = false, int KV_SPLITS = 1>
++          bool SplitKV3 = false, bool Partial = false, int KV_SPLITS = 1, bool cluster_gqa = false>
+ __global__ __launch_bounds__(256, 1)
+ void sm70_d256_splitd_dense_kernel(
+     const Element *__restrict__ q,
+@@ -660,9 +660,16 @@
+     const int mma_group = warp / Traits::kWarpsPerGroup;
+     const int lane = tid % Traits::kMmaThreads;
+     const int m_block = blockIdx.x;
+-    const int split = SplitKV3 ? blockIdx.y % 3 : blockIdx.y % kv_splits;
++    static_assert(!cluster_gqa || (!SplitKV3 && Partial && KV_SPLITS == 2));
++    // A group of six query heads shares one K/V head. Assign six neighboring
++    // logical head tiles to the same KV split before scheduling the other split.
++    // This transposes a 6 x 2 block-index rectangle without changing reduction
++    // ranges, output addresses or the order of the final split merge.
++    const int physical_head = blockIdx.z;
++    const int within_group = (physical_head % 6)*kv_splits + blockIdx.y % kv_splits;
++    const int split = cluster_gqa ? within_group / 6 : (SplitKV3 ? blockIdx.y % 3 : blockIdx.y % kv_splits);
+     const int batch = SplitKV3 ? blockIdx.y / 3 : blockIdx.y / kv_splits;
+-    const int head_q = blockIdx.z;
++    const int head_q = cluster_gqa ? physical_head - physical_head % 6 + within_group % 6 : physical_head;
+     const int head_kv = head_q / (heads_q / heads_kv);
+     const int query_row_base = m_block * kBlockM;
+ 
+--- a/ggml/src/ggml-cuda/fattn-sm70-d256.cu
++++ b/ggml/src/ggml-cuda/fattn-sm70-d256.cu
+@@ -17,6 +17,8 @@
+ #include "fattn-sm70-d256-kernel.cuh"
+ 
+ #include <climits>
++#include <cstdlib>
++#include <cstring>
+ 
+ // NOTE: no anonymous namespace in this file. The CuTe vendor headers
+ // (cute/atom/mma_traits_sm70.hpp) open their own anonymous namespaces; a second
+@@ -719,7 +721,7 @@
+ 
+ 
+ 
+-template <bool Partial>
++template <bool Partial, bool cluster_gqa = false>
+ static void sm70_d256_launch_dense(
+         const void * q, const void * k, const void * v, void * out,
+         const void * mask, const int2 * mask_bounds,
+@@ -752,7 +754,7 @@
+ 
+ 
+     if (kv_splits > 1) {
+-        auto kernel_split = FLASH_NAMESPACE::sm70_d256_splitd_dense_kernel<Traits, El, float, false, Partial, SM70_D256_KV_SPLITS>;
++        auto kernel_split = FLASH_NAMESPACE::sm70_d256_splitd_dense_kernel<Traits, El, float, false, Partial, SM70_D256_KV_SPLITS, cluster_gqa>;
+         CUDA_SET_SHARED_MEMORY_LIMIT((const void *) kernel_split, Traits::kSmemBytes);
+         kernel_split<<<grid, block, Traits::kSmemBytes, stream>>>(
+             (const El *) q, (const El *) k, (const El *) v, (float *) out,
+@@ -1485,7 +1487,22 @@
+             float * const acc_max = (float *) (base + scratch.acc_max_offset);
+             float * const acc_sum = (float *) (base + scratch.acc_sum_offset);
+ 
+-            sm70_d256_launch_dense<true>(
++            static const bool cluster_enabled = []() {
++                const char * value = std::getenv("QWEN38_PREFILL_GQA_ORDER");
++                return value && std::strcmp(value, "1") == 0;
++            }();
++            const bool cluster = cluster_enabled && kv_len >= 32768 && batch == 1 &&
++                heads_q == 24 && hkv == 4 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
++                (q_len == 128 || q_len == 256 || q_len == 512);
++            if (cluster) {
++                static const bool announced = []() {
++                    GGML_LOG_INFO("SM70 D256 prefill enabled: six-head CTA order, original two KV splits\n");
++                    return true;
++                }();
++                GGML_UNUSED(announced);
++            }
++            auto launch = cluster ? sm70_d256_launch_dense<true, true> : sm70_d256_launch_dense<true>;
++            launch(
+                 Qs, K_h2, V_h2, Os, mask->data, mask_bounds,
+                 (int64_t) heads_q * q_pad * SM70_D256_D,
+                 SM70_D256_D,

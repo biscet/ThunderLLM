@@ -64,7 +64,8 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
 }
 
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data,
+                             const std::vector<ggml_backend_dev_t> & devices) {
     threadpool = mtmd_threadpool_init(n_threads);
 
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -78,23 +79,26 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
             set_threadpool_fn(backend_cpu, threadpool.get());
         }
     }
-    if (device != nullptr) {
-        backend = ggml_backend_dev_init(device, nullptr);
-        if (!backend) {
-            ggml_backend_free(backend_cpu);
-            throw std::runtime_error(mtmd_format("%s: failed to initialize \"%s\" backend\n",
-                                                   __func__, ggml_backend_dev_name(device)));
+    auto selected = devices;
+    if (selected.empty() && device != nullptr) {
+        selected.push_back(device);
+    }
+    try {
+        for (auto dev : selected) {
+            ggml_backend_t current = ggml_backend_dev_init(dev, nullptr);
+            if (!current) {
+                throw std::runtime_error(mtmd_format("failed to initialize %s", ggml_backend_dev_name(dev)));
+            }
+            ptrs.push_back(current);
+            bufts.push_back(ggml_backend_get_default_buffer_type(current));
+            LOG_INF("%s: using %s backend\n", __func__, ggml_backend_name(current));
         }
+    } catch (...) {
+        for (auto current : ptrs) { ggml_backend_free(current); }
+        ggml_backend_free(backend_cpu);
+        throw;
     }
-
-    if (backend) {
-        LOG_INF("%s: using %s backend\n", __func__, ggml_backend_name(backend));
-        ptrs.push_back(backend);
-        bufts.push_back(ggml_backend_get_default_buffer_type(backend));
-    } else {
-        backend = backend_cpu;
-        LOG_INF("%s: using CPU backend\n", __func__);
-    }
+    backend = ptrs.empty() ? backend_cpu : ptrs.back();
 
     ptrs.push_back(backend_cpu);
     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
@@ -108,9 +112,8 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
 mtmd_backends::~mtmd_backends() {
     // before the backends it uses
     sched.reset();
-    ggml_backend_free(backend);
-    if (backend != backend_cpu) {
-        ggml_backend_free(backend_cpu);
+    for (auto current : ptrs) {
+        ggml_backend_free(current);
     }
 }
 
