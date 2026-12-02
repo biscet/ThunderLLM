@@ -35,7 +35,7 @@ node --test test-latency.cjs
 (cd LibreChat && node patches/agents-4.0.1-context/test-budget.cjs && node patches/agents-4.0.1-context/test-usage.cjs)
 ```
 
-The bridge tests start local stub HTTP servers on ephemeral ports. To exercise the original model template, set `QWEN_CHAT_TEMPLATE` to the template file and provide Python's Jinja2 package. The slot test replaces fetch with an in-memory recorder.
+The bridge tests start local stub HTTP servers on ephemeral ports. For the Qwen template test, install Jinja2 and set `QWEN_CHAT_TEMPLATE` to the downloaded file. [Official template used in the test](https://huggingface.co/Qwen/Qwen3.8-27B/resolve/37561816e66b5b9153b1b64c10968c18c1e6f4a0/chat_template.jinja). The slot test replaces fetch with an in-memory recorder.
 
 The client patch includes focused Jest suites in the API, data-provider and client workspaces. They cover permission-scoped search and presearch, subagent and summarization isolation, stream usage, model-aware parameter settings, and the reasoning menu. Upstream license notices are in `licenses/`.
 
