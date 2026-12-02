@@ -15,6 +15,7 @@ An isolated Linux/aarch64 build used CUDA 12.9.86. Twenty CUDA translation units
 - The native GGML copy quantizer reproduced the original output byte-for-byte on ten GGML types. The gold scorer produced finite loss and the graph tracer recorded 185 distinct tensor names on a small CPU fixture.
 - Both native launch profiles passed CLI argument checks against the built server. Their tests exercise artifact pinning and rejection of occupied devices.
 - The LibreChat patch applied to its pinned version. The affected client, API and data-provider suites passed 722 tests in total. The bridge passed 31 tests with its optional template supplied. The JavaScript slot hook and agents package budget checks ran separately.
+- With a fixture client invoking the LibreChat hook, three real chat requests passed through the bridge to the two-slot CPU server. The helper waited for the foreground turn to release its slot. The server recorded slots 0, 1, 0. On the continuation it reused 154 of 210 prompt tokens and evaluated the remaining 56. The same slot route and cache counts were observed with JSON and streamed SSE via OpenAI SDK 5.8.2. The check used stories260K under the expected route alias.
 - An offline Stage 3 replay reproduced the 30 primary statistical cells. It contained 55 observations, including 54 qualified observations.
 
 The numerical model comparisons in the [research tables](../README.md) belong to their original runs. These integration tests measure software behavior and compilation coverage.
