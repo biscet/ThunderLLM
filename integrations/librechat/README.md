@@ -38,3 +38,13 @@ node --test test-latency.cjs
 The bridge tests start local stub HTTP servers on ephemeral ports. To exercise the original model template, set `QWEN_CHAT_TEMPLATE` to the template file and provide Python's Jinja2 package. The slot test replaces fetch with an in-memory recorder.
 
 The client patch includes focused Jest suites in the API, data-provider and client workspaces. They cover permission-scoped search and presearch, subagent and summarization isolation, stream usage, model-aware parameter settings, and the reasoning menu. Upstream license notices are in `licenses/`.
+
+### Check native prefix reuse on CPU
+
+With Python 3, Node 22 or newer, a ThunderLLM `llama-server` build and the public `stories260K.gguf` fixture, run the following command from this directory. The test starts its own bridge and native server on temporary loopback ports. It runs one foreground turn, one helper title request and a follow-up that shares the foreground prefix. It checks all three chat responses, the helper's quiet interval, native slot order (0, 1, 0) and the number of prompt tokens actually reused.
+
+```sh
+python3 tests/verify_reuse.py --server "$SERVER" --model "$STORIES_GGUF"
+```
+
+Add `--openai-sdk "$LIBRECHAT_NODE_MODULES/openai"` to exercise streaming through the installed OpenAI JavaScript SDK. The fixture uses the original Qwen alias to engage the integration. A small lifecycle adapter invokes the same hook as LibreChat's AgentClient. This verifies the transport and slot protocol on CPU. The model's Qwen-specific output quality and CUDA placement require separate runs with the intended artifacts.
