@@ -132,7 +132,7 @@
 +const QWEN_PROBE = `python3 -c '
 +import json, os, pathlib, subprocess
 +
-+unit = "qwen38.service"
++unit = os.environ["LLAMA_SERVER_UNIT"]
 +pid = int(subprocess.check_output(["systemctl", "show", unit, "-p", "MainPID", "--value"]))
 +status = "offline"
 +if pid:
@@ -194,7 +194,7 @@
 +  }
 +
 +  private async readMongo(): Promise<ConversationStorage> {
-+    const result = await this.command('/usr/local/bin/docker', [
++    const result = await this.command('docker', [
 +      'exec', 'librechat-mongodb', 'mongosh', '--quiet', 'LibreChat', '--eval', MONGO_QUERY
 +    ], 14_000);
 +    if (result.exitCode !== 0) throw Error('LIBRECHAT_STORAGE_UNAVAILABLE');

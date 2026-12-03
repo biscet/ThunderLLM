@@ -19,3 +19,17 @@ An isolated Linux/aarch64 build used CUDA 12.9.86. Twenty CUDA translation units
 - An offline Stage 3 replay reproduced the 30 primary statistical cells. It contained 55 observations, including 54 qualified observations.
 
 The numerical model comparisons in the [research tables](../README.md) belong to their original runs. These integration tests measure software behavior and compilation coverage.
+
+## Run the CPU checks
+
+From the repository root, build the test binaries and run the argument parser, chat template and server component tests. This uses a separate build directory from the CUDA build.
+
+```sh
+cmake -S . -B build-cpu -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF \
+  -DGGML_METAL=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
+cmake --build build-cpu --parallel --target llama-server test-arg-parser test-chat-template test-server-component
+ctest --test-dir build-cpu --output-on-failure -R '^test-(arg-parser|chat-template|server-component)$'
+THUNDER_SERVER_HELP_BINARY="$PWD/build-cpu/bin/llama-server" python3 -m unittest discover -s profiles
+```
+
+To exercise two-slot prefix reuse end to end, use the CPU server with the [LibreChat regression test and its small public fixture](../../integrations/librechat/README.md#check-native-prefix-reuse-on-cpu).

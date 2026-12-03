@@ -1,6 +1,13 @@
 # ThunderLLM research
 
-The [placement harness](harness/README.md) contains the original plan generator, GGUF reader, residency checks, synthetic workload and offline fixtures. It rejects occupied GPUs before loading the model.
+[Study reports in English](https://github.com/biscet/ML-Docs/blob/main/docs/runtime/thunderllm.md) · [Отчёт на русском](https://github.com/biscet/ML-Docs/blob/main/docs/runtime/thunderllm.ru.md)
+
+- [OboroLabs](https://github.com/OboroAI/OboroLabs/tree/main/examples/thunderllm) publishes the study measurements, exclusions and comparison tools. Its [placement harness](https://github.com/OboroAI/OboroLabs/tree/main/tools/thunderllm) also measures bandwidth and analyzes Stage 2 and 3 runs offline.
+- [Model Improvement Lab](https://github.com/biscet/Model-Improvement-Lab#evaluate-a-draft) compares token sequences, draft acceptance and latency.
+- [Native probes](probes/README.md) check logits, recurrent state, long-context attention and top-1 selection.
+- [Runtime checks](validation/README.md) cover the local build and client integrations.
+
+## Paired measurements
 
 The `measurements/` tables contain paired observations from the historical Qwen3.8-27B-UD-Q6_K experiments. They describe the original study binaries. They do not measure a new checkout of the combined runtime.
 
@@ -16,6 +23,6 @@ The long-context study includes 128 output tokens per request. Wall time is meas
 
 ## Historical implementation variants
 
-The [branch index](variants/branches.json) pins the nine research branches and lists their patch files. Copies under `variants/` preserve alternative attention reductions, skinny and mixed-quant kernels, cache paths, scheduler changes and integration experiments. Some target the same functions with incompatible approaches. Each file describes an individual experiment against its recorded source tree. Consult the corresponding branch before applying a variant. Host-specific build drivers and original author headers were removed from the exported patches.
+The [study index](variants/studies.json) maps nine studies to 37 experimental patch files. Two cache studies changed no source. Overlapping patches are alternative implementations and may require different base trees. Installation paths in the configuration examples are illustrative. The build does not apply these patches.
 
-The private `main` branch at `9f5856888011522eab48752bd72ea582cf818712` holds the original evidence manifests, Stage 2 and Stage 3 harnesses and studies, reports, per-request records, and release digests. The research branches retain the 131K coding and vision trials, GPU placement, KV reuse and Volta kernel experiments. Only the aggregate tables and reviewed reusable source accompany the runtime branch. Original traces, transcripts, device identifiers, training corpora and model files remain outside this tree.
+The [runtime source guide](../docs/thunderllm-runtime.md) identifies the integrated implementations, upstream revisions and two additional platform patches. To verify the files here, run `shasum -a 256 -c research/SHA256SUMS` from the repository root.

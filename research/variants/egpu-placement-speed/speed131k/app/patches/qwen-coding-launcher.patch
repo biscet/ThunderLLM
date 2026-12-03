@@ -1,5 +1,5 @@
---- a/opt/qwen38/scripts/launch-qwen-original.py
-+++ b/opt/qwen38/scripts/launch-qwen-original.py
+--- a/scripts/launch-qwen-original.py
++++ b/scripts/launch-qwen-original.py
 @@ -82,17 +82,53 @@
      return f"{int(domain, 16):04x}:{bus}:{device_function}"
  
