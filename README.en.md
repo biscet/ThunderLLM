@@ -1,6 +1,6 @@
 # llama.cpp-v100
 
-[简体中文](README.md) | **English** | [AI deployment guide](docs/v100/ai-deploy.en.md) | [27B detail page](docs/v100/27b.en.md) | [Qwen3.8-Flash-Next detail page](docs/v100/moe-2.0.0.en.md) | [Benchmark history](docs/v100/benchmarks.en.md) | [Changelog](CHANGELOG.en.md)
+[简体中文](README.v100.md) | **English** | [AI deployment guide](docs/v100/ai-deploy.en.md) | [27B detail page](docs/v100/27b.en.md) | [Qwen3.8-Flash-Next detail page](docs/v100/moe-2.0.0.en.md) | [Benchmark history](docs/v100/benchmarks.en.md) | [Changelog](CHANGELOG.en.md)
 
 A modified llama.cpp for NVIDIA V100 (SM70). Current version **2.0.1.2** (2026-11-03).
 

@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "selection_scope": "32 teacher-forced next-token scores after a 128-token prefix, in two passes",
+  "cross_runtime": {
+    "finite": true,
+    "max_abs_logit": 0.02,
+    "normalized_rmse_logit": 0.0001,
+    "max_abs_target_logprob_delta": 0.01,
+    "max_abs_mean_nll_delta": 0.001,
+    "top1_mismatches": 0
+  },
+  "reset_repeat": {
+    "finite": true,
+    "max_abs_logit": 0.0001,
+    "normalized_rmse_logit": 1e-06,
+    "max_abs_target_logprob_delta": 0.0001,
+    "max_abs_mean_nll_delta": 1e-05,
+    "top1_mismatches": 0
+  },
+  "normalized_rmse_definition": "sqrt(sum((candidate-baseline)^2) / sum(baseline^2)) over all logits and rows",
+  "limitation": "These tolerances apply only to the measured logits. Evaluate task accuracy and long-context state separately."
+}
