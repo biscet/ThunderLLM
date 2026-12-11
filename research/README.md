@@ -1,6 +1,6 @@
 # ThunderLLM research
 
-[Study reports in English](https://github.com/biscet/ML-Docs/blob/main/docs/runtime/thunderllm.md) · [Отчёт на русском](https://github.com/biscet/ML-Docs/blob/main/docs/runtime/thunderllm.ru.md)
+[Study reports in English](https://github.com/biscet/LM-Docs/blob/main/docs/runtime/thunderllm.md) · [Отчёт на русском](https://github.com/biscet/LM-Docs/blob/main/docs/runtime/thunderllm.ru.md)
 
 - [OboroLabs](https://github.com/OboroAI/OboroLabs/tree/main/examples/thunderllm) publishes the study measurements, exclusions and comparison tools. Its [placement harness](https://github.com/OboroAI/OboroLabs/tree/main/tools/thunderllm) also measures bandwidth and analyzes Stage 2 and 3 runs offline.
 - [Model Improvement Lab](https://github.com/biscet/Model-Improvement-Lab#evaluate-a-draft) compares token sequences, draft acceptance and latency.
