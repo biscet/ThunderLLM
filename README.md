@@ -25,6 +25,7 @@ For CPU, replace both CUDA options with `-DGGML_CUDA=OFF -DGGML_METAL=OFF`.
 
 | Model | Placement | Decoding |
 | --- | --- | --- |
+| [Qwen4 35B A3B](profiles/README.md#qwen4-35b-a3b-ud-q4_k_m-on-a-32-gib-v100) | V100 32 GiB | 256K input, native MTP, Q8_0 KV and pinned host PLE |
 | [Qwen3.8 27B](profiles/README.md#qwen38-27b-q6_k-with-dflash2) | V100 + RTX 3060 | DFlash2, vision, two slots sharing a KV cache |
 | [GLM 5.3 Flash](profiles/README.md#glm-53-flash-q5_k_m-with-n-gram-speculation) | V100 | n-gram speculation |
 

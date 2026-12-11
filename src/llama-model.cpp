@@ -2731,6 +2731,33 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ml.expert_assignment = table;
     }
 
+    // The single-Volta profile must not silently fall back to pageable PLE
+    // or to a host expert store. Check actual buffer types after allocation.
+    const char * resident = getenv("THUNDER_QWEN4_RESIDENT");
+    if (!ml.no_alloc && resident && strcmp(resident, "1") == 0 && hparams.ple_n_heads > 0) {
+        auto * table = per_layer_tok_embd;
+        auto buft = table && table->buffer ? ggml_backend_buffer_get_type(table->buffer) : nullptr;
+        auto dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+        auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        using mapped_fn = bool (*)(ggml_backend_buffer_type_t);
+        auto mapped = reg ? (mapped_fn) ggml_backend_reg_get_proc_address(
+            reg, "ggml_backend_buft_is_device_mapped_weights") : nullptr;
+        if (!mapped || !mapped(buft) || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0 ||
+                !ml.lazy.has(table) || params.ple_host_read) {
+            throw std::runtime_error("Qwen4 resident profile requires CUDA-pinned host PLE");
+        }
+        if (ml.expert_weights.empty()) {
+            throw std::runtime_error("Qwen4 resident profile requires an expert bank");
+        }
+        for (const auto * t : ml.expert_weights) {
+            if (!t->buffer || ggml_backend_buffer_get_type(t->buffer) != ggml_backend_dev_buffer_type(dev)) {
+                throw std::runtime_error("Qwen4 resident profile requires plain CUDA expert buffers");
+            }
+        }
+        LLAMA_LOG_INFO("%s: resident Qwen4: pinned host PLE, %zu expert tensors on %s\n",
+            __func__, ml.expert_weights.size(), ggml_backend_dev_name(dev));
+    }
+
     // load tensor data
     for (auto & [ctx, bufs] : ctx_bufs) {
         if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {

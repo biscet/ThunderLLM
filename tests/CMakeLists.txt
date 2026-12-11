@@ -447,6 +447,11 @@ endif()
 llama_build_and_test(test-backend-ops-v100.cpp LINK llama-common ggml Threads::Threads)
 target_include_directories(test-backend-ops-v100 PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
 
+if (GGML_CUDA AND TARGET ggml-cuda AND NOT GGML_BACKEND_DL)
+    add_executable(test-volta-iq4-swiglu EXCLUDE_FROM_ALL test-volta-iq4-swiglu.cpp)
+    target_link_libraries(test-volta-iq4-swiglu PRIVATE ggml ggml-cuda)
+endif()
+
 llama_build_and_test(test-spec-reject.cpp LINK llama-common ggml Threads::Threads)
 target_include_directories(test-spec-reject PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
 

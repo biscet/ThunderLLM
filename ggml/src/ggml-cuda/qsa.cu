@@ -20,7 +20,6 @@
 #include <cfloat>
 
 #define QSA_HD 256  // head size
-#define QSA_G  12   // query heads per KV head
 
 // tokens scored per pass of QSA_SELECT: the score scratch is n_pool*QSA_SELECT_TILE floats, independent of the batch
 #define QSA_SELECT_TILE 64
@@ -1064,7 +1063,7 @@ static __device__ __forceinline__ float qsa_warp_max(float v) {
     return v;
 }
 
-// The 12 heads' lane sums (part[12..15] zero), reduce-scattered with warp_sum's pairing order (xor 16, 8, 4, 2, 1).
+// The heads' lane sums (padded to 16 with zeros), reduce-scattered with warp_sum's pairing order (xor 16, 8, 4, 2, 1).
 // Lane l ends holding head qsa_head_of_lane(l); lanes l and l^1 agree.
 static __device__ __forceinline__ float qsa_reduce12(const float (&part)[16], const int lane) {
     float r8[8];
@@ -1096,7 +1095,7 @@ static __device__ __forceinline__ int qsa_head_of_lane(const int lane) {
 
 // chunked attention, one block per (chunk of QSA_CHUNK selected cells, KV head, token): partial accumulators,
 // maxima and sums per chunk, combined by qsa_attn_merge_kernel
-template <ggml_type TK, ggml_type TV>
+template <int QSA_G, ggml_type TK, ggml_type TV>
 static __global__ void __launch_bounds__(QSA_CHUNK_THREADS) qsa_attn_chunk_kernel(
         const float * __restrict__ q, const int64_t s_qh, const int64_t s_qt,
         const qsa_kv kv, const int32_t * __restrict__ ids, const int n_sel, const int n_tps, const float scale,
@@ -1238,7 +1237,7 @@ static __global__ void __launch_bounds__(QSA_CHUNK_THREADS) qsa_attn_chunk_kerne
     }
     __syncthreads();
 
-    // values: thread t owns dimension t for all 12 heads, cells folded in ascending order
+    // values: thread t owns dimension t for all query heads, cells folded in ascending order
     float acc[QSA_G];
 #pragma unroll
     for (int h = 0; h < QSA_G; ++h) {
@@ -1248,13 +1247,15 @@ static __global__ void __launch_bounds__(QSA_CHUNK_THREADS) qsa_attn_chunk_kerne
         const float4 * w4 = reinterpret_cast<const float4 *>(spt[c]);
         const float4 w0 = w4[0];
         const float4 w1 = w4[1];
-        const float4 w2 = w4[2];
         acc[0]  = fmaf(w0.x, v, acc[0]);  acc[1]  = fmaf(w0.y, v, acc[1]);
         acc[2]  = fmaf(w0.z, v, acc[2]);  acc[3]  = fmaf(w0.w, v, acc[3]);
         acc[4]  = fmaf(w1.x, v, acc[4]);  acc[5]  = fmaf(w1.y, v, acc[5]);
         acc[6]  = fmaf(w1.z, v, acc[6]);  acc[7]  = fmaf(w1.w, v, acc[7]);
-        acc[8]  = fmaf(w2.x, v, acc[8]);  acc[9]  = fmaf(w2.y, v, acc[9]);
-        acc[10] = fmaf(w2.z, v, acc[10]); acc[11] = fmaf(w2.w, v, acc[11]);
+        if constexpr (QSA_G == 12) {
+            const float4 w2 = w4[2];
+            acc[8]  = fmaf(w2.x, v, acc[8]);  acc[9]  = fmaf(w2.y, v, acc[9]);
+            acc[10] = fmaf(w2.z, v, acc[10]); acc[11] = fmaf(w2.w, v, acc[11]);
+        }
     };
     int c = 0;
     for (; c + 4 <= n_here; c += 4) {
@@ -1286,6 +1287,7 @@ static __global__ void __launch_bounds__(QSA_CHUNK_THREADS) qsa_attn_chunk_kerne
     }
 }
 
+template <int QSA_G>
 static __global__ void __launch_bounds__(QSA_HD) qsa_attn_merge_kernel(
         const float * __restrict__ part_acc, const float * __restrict__ part_m, const float * __restrict__ part_l,
         const int n_chunks, const int64_t scratch_stride,
@@ -1328,7 +1330,7 @@ static __global__ void __launch_bounds__(QSA_HD) qsa_attn_merge_kernel(
 // two registers) and column j of B; C register i is row (lane & 1) + 4*(lane >> 4) + 2*((i >> 1) & 1), column
 // (lane & 2) + 4*(i >> 2) + (i & 1) of its QP's 8x8 tile.
 //   q.k: warp w owns dims [64w, 64w+64); QP q takes cells 8q..8q+7 of the 32-cell chunk; 16 k-steps of 4 dims, two
-//        8-row blocks (12 heads + 4 zero rows), q as hi + lo halves in separate chains.
+//        8-row blocks (8 or 12 heads padded to multiples of 8), q as hi + lo halves in separate chains.
 //   p.v: warp w owns dims [64w, 64w+64); QP q its 16 dims 64w+16q.. (two n-tiles of 8); k = the 32 cells in steps of
 //        4; p split into hi + lo halves.
 // F16 cache rows are gathered as half. Q8_0 rows keep their int8 codes (exact in FP16) and their per-32 scales,
@@ -1366,33 +1368,35 @@ template <ggml_type T> struct qsa_kv_smem {
     static constexpr int PIECES = QSA_HD*(int) sizeof(elem)/16; // 16-byte pieces of the values
 };
 
-template <ggml_type TK, ggml_type TV>
+template <int QSA_G, ggml_type TK, ggml_type TV>
 struct qsa_prompt_smem {
-    half  qh[16][QSA_QS];
-    half  ql[16][QSA_QS];
+    static constexpr int ROWS = (QSA_G + 7)/8*8;
+    half  qh[ROWS][QSA_QS];
+    half  ql[ROWS][QSA_QS];
     typename qsa_kv_smem<TK>::elem k[QSA_PROMPT_CH][qsa_kv_smem<TK>::ROW];
     typename qsa_kv_smem<TV>::elem v[QSA_PROMPT_CH][qsa_kv_smem<TV>::ROW];
     float ks[QSA_PROMPT_CH][QSA_HD/32];   // K scale per 32 values (1 for F16)
     float vs[QSA_PROMPT_CH][QSA_HD/32];   // V scale per 32 values (1 for F16)
-    float part[4][16][QSA_PROMPT_CH + 4]; // q.k per dim group
-    float s[16][QSA_PROMPT_CH + 4];       // the chunk's probabilities
+    float part[4][ROWS][QSA_PROMPT_CH + 4]; // q.k per dim group
+    float s[ROWS][QSA_PROMPT_CH + 4];       // the chunk's probabilities
     float qmax[QSA_PROMPT_THREADS/32];
-    float alpha[16];
-    float lsum[16];
-    float mrow[16];
+    float alpha[ROWS];
+    float lsum[ROWS];
+    float mrow[ROWS];
     int   cell[QSA_PROMPT_CH];
 };
 
-template <ggml_type TK, ggml_type TV>
+template <int QSA_G, ggml_type TK, ggml_type TV>
 static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_kernel(
         const float * __restrict__ q, const int64_t s_qh, const int64_t s_qt,
         const qsa_kv kv, const int32_t * __restrict__ ids, const int n_sel, const int n_tps, const float scale_log2,
         float * __restrict__ dst, const int64_t s_dh, const int64_t s_dt) {
 #if QSA_VOLTA_MMA
     constexpr int CH = QSA_PROMPT_CH;
+    constexpr int ROWS = qsa_prompt_smem<QSA_G, TK, TV>::ROWS;
 
     extern __shared__ __align__(16) unsigned char qsa_smem_raw[];
-    qsa_prompt_smem<TK, TV> & S = *reinterpret_cast<qsa_prompt_smem<TK, TV> *>(qsa_smem_raw);
+    qsa_prompt_smem<QSA_G, TK, TV> & S = *reinterpret_cast<qsa_prompt_smem<QSA_G, TK, TV> *>(qsa_smem_raw);
 
     const int qi  = blockIdx.x;
     const int kvh = blockIdx.y;
@@ -1413,7 +1417,7 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
     const int crow = (lane & 1) + 4*(lane >> 4);      // C row of register 0 (+2 per register pair)
     const int ccol = lane & 2;                        // C column of register 0 (+4 per half, +1 per register)
 
-    // q: 12 heads + 4 zero rows, scaled by a power of two that puts its largest value near 2^14, split into hi + lo
+    // q: 8 or 12 heads padded to multiples of 8, scaled by a power of two that puts its largest value near 2^14, split into hi + lo
     float qm = 0.0f;
     for (int i = t; i < QSA_G*QSA_HD; i += QSA_PROMPT_THREADS) {
         qm = fmaxf(qm, fabsf(q[(i / QSA_HD)*s_qh + i % QSA_HD]));
@@ -1430,7 +1434,7 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
     }
     const float qup   = ldexpf(1.0f, 14 - qe);
     const float qdown = ldexpf(scale_log2, qe - 14);
-    for (int i = t; i < 16*QSA_HD; i += QSA_PROMPT_THREADS) {
+    for (int i = t; i < ROWS*QSA_HD; i += QSA_PROMPT_THREADS) {
         const int h = i / QSA_HD;
         const int d = i % QSA_HD;
         const float x = h < QSA_G ? q[h*s_qh + d]*qup : 0.0f;
@@ -1438,14 +1442,14 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
         S.qh[h][d] = hi;
         S.ql[h][d] = __float2half_rn(x - __half2float(hi));
     }
-    if (t < 16) {
+    if (t < ROWS) {
         S.mrow[t] = -INFINITY;
         S.lsum[t] = 0.0f;
     }
 
     float acc[2][2][8];
 #pragma unroll
-    for (int rb = 0; rb < 2; ++rb) {
+    for (int rb = 0; rb < ROWS/8; ++rb) {
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
@@ -1496,7 +1500,7 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
 #pragma unroll
             for (int g = 0; g < NG; ++g) {
 #pragma unroll
-                for (int rb = 0; rb < 2; ++rb) {
+                for (int rb = 0; rb < ROWS/8; ++rb) {
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         tg[g][rb][i] = 0.0f;
@@ -1520,7 +1524,7 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
                     b1 = qsa_i8x2_to_h2(raw >> 16);
                 }
 #pragma unroll
-                for (int rb = 0; rb < 2; ++rb) {
+                for (int rb = 0; rb < ROWS/8; ++rb) {
                     const uint2 ah = *reinterpret_cast<const uint2 *>(&S.qh[rb*8 + jj][d0]);
                     const uint2 al = *reinterpret_cast<const uint2 *>(&S.ql[rb*8 + jj][d0]);
                     qsa_mma884(tg[g][rb], ah.x, ah.y, b0, b1);
@@ -1528,7 +1532,7 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
                 }
             }
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb) {
+            for (int rb = 0; rb < ROWS/8; ++rb) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int row  = rb*8 + crow + 2*((i >> 1) & 1);
@@ -1545,7 +1549,7 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
         __syncthreads();
 
         // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp)
-        {
+        if (t < ROWS*8) { // whole warps participate in the shuffles
             constexpr int PER = CH/8;
             const int r   = t >> 3;
             const int sub = t & 7;
@@ -1602,7 +1606,7 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
 
             float tmp[2][2][8], tmpl[2][2][8];
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb) {
+            for (int rb = 0; rb < ROWS/8; ++rb) {
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
 #pragma unroll
@@ -1623,7 +1627,7 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
                 uint2 ah[2];
                 uint2 al[2];
 #pragma unroll
-                for (int rb = 0; rb < 2; ++rb) {
+                for (int rb = 0; rb < ROWS/8; ++rb) {
                     const float4 pv = *reinterpret_cast<const float4 *>(&S.s[rb*8 + jj][cs]);
                     const float p0 = pv.x*w[0];
                     const float p1 = pv.y*w[1];
@@ -1652,14 +1656,14 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
                         b1 = qsa_i8x2_to_h2(x1);
                     }
 #pragma unroll
-                    for (int rb = 0; rb < 2; ++rb) {
+                    for (int rb = 0; rb < ROWS/8; ++rb) {
                         qsa_mma884(tmp[rb][nt], ah[rb].x, ah[rb].y, b0, b1);
                         qsa_mma884(tmpl[rb][nt], al[rb].x, al[rb].y, b0, b1);
                     }
                 }
             }
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb) {
+            for (int rb = 0; rb < ROWS/8; ++rb) {
                 const float a0 = S.alpha[rb*8 + crow];
                 const float a1 = S.alpha[rb*8 + crow + 2];
 #pragma unroll
@@ -1676,7 +1680,7 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
     __syncthreads();
 
 #pragma unroll
-    for (int rb = 0; rb < 2; ++rb) {
+    for (int rb = 0; rb < ROWS/8; ++rb) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int row = rb*8 + crow + 2*h;
@@ -1703,7 +1707,7 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
 #endif // QSA_VOLTA_MMA
 }
 
-template <ggml_type TK, ggml_type TV>
+template <int QSA_G, ggml_type TK, ggml_type TV>
 static void qsa_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q   = dst->src[0];
     const ggml_tensor * k   = dst->src[1];
@@ -1744,16 +1748,16 @@ static void qsa_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_VOLTA;
 
     if (prompt) {
-        const int smem = (int) sizeof(qsa_prompt_smem<TK, TV>);
+        const int smem = (int) sizeof(qsa_prompt_smem<QSA_G, TK, TV>);
         static bool attr_set[GGML_CUDA_MAX_DEVICES] = { false };
         const int device = ggml_cuda_get_device();
         if (!attr_set[device]) {
-            CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_prompt_kernel<TK, TV>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+            CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_prompt_kernel<QSA_G, TK, TV>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
             attr_set[device] = true;
         }
         const float scale_log2 = 1.4426950408889634f*scale;
         GGML_ASSERT(n_tokens <= 65535);
-        qsa_attn_prompt_kernel<TK, TV><<<dim3((unsigned) n_tokens, (unsigned) n_head_kv), QSA_PROMPT_THREADS, smem, stream>>>(
+        qsa_attn_prompt_kernel<QSA_G, TK, TV><<<dim3((unsigned) n_tokens, (unsigned) n_head_kv), QSA_PROMPT_THREADS, smem, stream>>>(
             q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale_log2, dst_d, s_dh, s_dt);
     } else {
         const int n_chunks = (n_sel + QSA_CHUNK - 1)/QSA_CHUNK;
@@ -1765,28 +1769,40 @@ static void qsa_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         float * part_l   = part_m   + (int64_t) n_chunks*n_head;
 
         GGML_ASSERT(n_tokens <= 65535);
-        qsa_attn_chunk_kernel<TK, TV><<<dim3((unsigned) n_chunks, (unsigned) n_head_kv, (unsigned) n_tokens), QSA_CHUNK_THREADS, 0, stream>>>(
+        qsa_attn_chunk_kernel<QSA_G, TK, TV><<<dim3((unsigned) n_chunks, (unsigned) n_head_kv, (unsigned) n_tokens), QSA_CHUNK_THREADS, 0, stream>>>(
             q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale, part_acc, part_m, part_l, n_chunks, stride);
-        qsa_attn_merge_kernel<<<dim3((unsigned) n_head, (unsigned) n_tokens), QSA_HD, 0, stream>>>(
+        qsa_attn_merge_kernel<QSA_G><<<dim3((unsigned) n_head, (unsigned) n_tokens), QSA_HD, 0, stream>>>(
             part_acc, part_m, part_l, n_chunks, stride, dst_d, s_dh, s_dt);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
-void ggml_cuda_op_qsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+template <int QSA_G>
+static void qsa_attn_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
 
     if (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0) {
-        qsa_attn_launch<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        qsa_attn_launch<QSA_G, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
     } else if (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) {
-        qsa_attn_launch<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
+        qsa_attn_launch<QSA_G, GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
     } else if (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_F16) {
-        qsa_attn_launch<GGML_TYPE_Q8_0, GGML_TYPE_F16>(ctx, dst);
+        qsa_attn_launch<QSA_G, GGML_TYPE_Q8_0, GGML_TYPE_F16>(ctx, dst);
     } else if (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_Q8_0) {
-        qsa_attn_launch<GGML_TYPE_F16, GGML_TYPE_Q8_0>(ctx, dst);
+        qsa_attn_launch<QSA_G, GGML_TYPE_F16, GGML_TYPE_Q8_0>(ctx, dst);
     } else {
         GGML_ABORT("fatal error");
+    }
+}
+
+void ggml_cuda_op_qsa_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int64_t n_head    = dst->src[0]->ne[1];
+    const int64_t n_head_kv = dst->src[1]->ne[1];
+    if (n_head == 8*n_head_kv) {
+        qsa_attn_dispatch<8>(ctx, dst);
+    } else {
+        GGML_ASSERT(n_head == 12*n_head_kv);
+        qsa_attn_dispatch<12>(ctx, dst);
     }
 }
 
@@ -1797,8 +1813,8 @@ bool ggml_cuda_qsa_attn_supported(int device, const ggml_tensor * dst) {
     const ggml_tensor * v   = dst->src[2];
     const ggml_tensor * ids = dst->src[3];
 
-    // the kernels are written for 256-wide heads and 12 query heads per KV head
-    if (k->ne[0] != QSA_HD || v->ne[0] != QSA_HD || q->ne[1] != QSA_G*k->ne[1]) {
+    // the kernels are written for 256-wide heads and 8 or 12 query heads per KV head
+    if (k->ne[0] != QSA_HD || v->ne[0] != QSA_HD || (q->ne[1] != 8*k->ne[1] && q->ne[1] != 12*k->ne[1])) {
         return false;
     }
     for (const ggml_tensor * t : { k, v }) {

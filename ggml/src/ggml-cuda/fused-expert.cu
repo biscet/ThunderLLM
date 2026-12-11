@@ -6,6 +6,7 @@
 #include "mmid.cuh"
 #include "moe-grouped.cuh"
 #include "unary.cuh"
+#include "vecdotq.cuh"
 
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -212,6 +213,19 @@ __device__ __forceinline__ void fused_expert_256_tile(
     XRegs xr;
     uint4 qr[NV], hr, qhr[GT == 13 ? NV : 1];
     auto fetch_w = [&](int64_t k0) {
+        if constexpr (GT == GGML_TYPE_IQ4_XS) {
+            // The 136-byte blocks are only 8-byte aligned. Each of the
+            // two threads per row loads one 32-value sub-block.
+            static_assert(TPR == 2 && BK == 64);
+            const auto & b = reinterpret_cast<const block_iq4_xs *>(rowp)[k0 / 256];
+            const int sub = (k0 % 256) / 32 + hi;
+            const int low = (b.scales_l[sub / 2] >> (4 * (sub % 2))) & 15;
+            const int high = (b.scales_h >> (2 * sub)) & 3;
+            hr.x = __float_as_uint(float(b.d) * ((low | (high << 4)) - 32));
+            const uint2 * q = reinterpret_cast<const uint2 *>(b.qs + 16 * sub);
+            qr[0] = make_uint4(q[0].x, q[0].y, q[1].x, q[1].y);
+            return;
+        }
         const uint8_t* b = rowp + (size_t) (k0 / 256) * BB;
         const int jj = (int) (k0 % 256) / 64;
         hr = *(const uint4*) b;
@@ -223,6 +237,24 @@ __device__ __forceinline__ void fused_expert_256_tile(
         }
     };
     auto commit_w = [&](int64_t k0) {
+        if constexpr (GT == GGML_TYPE_IQ4_XS) {
+            const float d = __uint_as_float(hr.x);
+            __align__(16) __half o[32];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int2 values = get_int_from_table_16(reinterpret_cast<const int *>(&qr[0])[j], kvalues_iq4nl);
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    o[4*j + v]      = __float2half(d * reinterpret_cast<const int8_t *>(&values.x)[v]);
+                    o[4*j + v + 16] = __float2half(d * reinterpret_cast<const int8_t *>(&values.y)[v]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                *(uint4 *) &Ws[soff(wr, hi * 4 + j)] = *(const uint4 *) &o[8 * j];
+            }
+            return;
+        }
         const int jj = (int) (k0 % 256) / 64;
         const float2 dm = __half22float2(*(const __half2*) &hr.x);
         int s, m;
@@ -456,6 +488,10 @@ static void fused_expert_launch(const ggml_tensor * dst, const char * const * ex
     if (swiglu) {
 
         switch (src0->type) {
+            case GGML_TYPE_IQ4_XS:
+                fused_expert_256_kernel<GGML_TYPE_IQ4_XS, true><<<grid, block, SMEM, stream>>>((const char *) src0->data, expert_bounds,
+                    ids_src1, ids_dst, X, D, K, nb01, nb02, Xld, dst_stride_col, expert_ptrs, row_k);
+                break;
             case GGML_TYPE_Q4_K:
                 fused_expert_256_kernel<12, true><<<grid, block, SMEM, stream>>>((const char *) src0->data, expert_bounds,
                     ids_src1, ids_dst, X, D, K, nb01, nb02, Xld, dst_stride_col, expert_ptrs, row_k);
@@ -524,13 +560,18 @@ bool ggml_cuda_fused_expert_mul_mat_id_supported(const ggml_tensor * dst, const 
     }
 
 
-    if (swiglu && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K) {
+    if (swiglu && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_IQ4_XS) {
         return false;
     }
 
 
 
     switch (src0->type) {
+        case GGML_TYPE_IQ4_XS:
+            if (!swiglu || src0->ne[0] % 256 != 0 || src0->nb[1] % 8 != 0) {
+                return false;
+            }
+            break;
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
             if (src0->ne[0] % 256 != 0 || src0->nb[1] % 16 != 0) {

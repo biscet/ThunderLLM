@@ -13645,9 +13645,10 @@ struct test_qsa_attn : public test_case {
     const int64_t n_sel;
     const int64_t n_valid;
     const ggml_type type_KV;
+    const int64_t group;
 
     std::string vars() override {
-        return VARS_TO_STR7(n_head_kv, n_kv, nb, ns, n_sel, n_valid, type_KV);
+        return VARS_TO_STR8(n_head_kv, n_kv, nb, ns, n_sel, n_valid, type_KV, group);
     }
 
     double max_nmse_err() override {
@@ -13655,11 +13656,11 @@ struct test_qsa_attn : public test_case {
     }
 
     test_qsa_attn(int64_t n_head_kv = 2, int64_t n_kv = 4096, int64_t nb = 4, int64_t ns = 1, int64_t n_sel = 2051,
-            int64_t n_valid = 2051, ggml_type type_KV = GGML_TYPE_Q8_0)
-        : n_head_kv(n_head_kv), n_kv(n_kv), nb(nb), ns(ns), n_sel(n_sel), n_valid(n_valid), type_KV(type_KV) {}
+            int64_t n_valid = 2051, ggml_type type_KV = GGML_TYPE_Q8_0, int64_t group = 12)
+        : n_head_kv(n_head_kv), n_kv(n_kv), nb(nb), ns(ns), n_sel(n_sel), n_valid(n_valid), type_KV(type_KV), group(group) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 12*n_head_kv, nb);
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, group*n_head_kv, nb);
         ggml_set_name(q, "q");
         ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, 256, n_head_kv, n_kv, ns);
         ggml_set_name(k, "k");
@@ -17910,6 +17911,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
         for (int64_t nb : { 1, 4, 8, 16, 17, 64 }) {
             test_cases.emplace_back(new test_qsa_attn(2, 4096, nb, 1, 2051, 2051, type_KV));
+        }
+        // Qwen4-35B-A3B, including both sides of the Volta prompt threshold and partial tails.
+        for (int nb : { 1, 16, 17 }) {
+            test_cases.emplace_back(new test_qsa_attn(2, 4096, nb, 1, 2051, 2051, type_KV, 8));
         }
         test_cases.emplace_back(new test_qsa_attn(2, 4096, 24, 1, 2051, 1000, type_KV));
         test_cases.emplace_back(new test_qsa_attn(1, 4096, 8, 2, 2051, 2051, type_KV));

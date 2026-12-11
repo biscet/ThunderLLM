@@ -3511,7 +3511,7 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 }
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
-    if (attn_mask.raw && attn_mask.raw->type == GGML_TYPE_I32) {
+    if (attn_mask.raw && attn_mask.raw->buffer && attn_mask.raw->type == GGML_TYPE_I32) {
         kv->set_input_kq_range(attn_mask.raw, ubatch, sinfos[i_cur]);
         return;
     }

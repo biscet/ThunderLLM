@@ -273,8 +273,12 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
         return;
     }
 
-    GGML_ASSERT(ubatch->embd_state && "this graph requires a state embedding, see llama_batch_ext_set_embd_state()");
-    GGML_ASSERT(n_embd_state == h->ne[0]);
+    if (h_cols != nullptr) {
+        GGML_ASSERT(h == nullptr && h_cols_src != nullptr && !ubatch->embd_state);
+    } else {
+        GGML_ASSERT(ubatch->embd_state && "this graph requires a state embedding, see llama_batch_ext_set_embd_state()");
+        GGML_ASSERT(h != nullptr && n_embd_state == h->ne[0]);
+    }
     if (ubatch->is_mixed()) {
 
 
@@ -326,7 +330,10 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
 
     if (params.t_embd_h_src != nullptr) {
 
-        res &= h_cols != nullptr && h_cols->ne[0] == params.ubatch.n_tokens;
+        res &= h_cols != nullptr && params.h_src_cols != nullptr && h_cols->ne[0] == params.ubatch.n_tokens;
+        if (res) {
+            h_cols_src = params.h_src_cols + params.token_offset;
+        }
     } else {
         res &= (!params.ubatch.embd)       || (embd && embd->ne[1] == params.ubatch.n_tokens);
         res &= (!params.ubatch.embd)       || (h    && h->ne[1]    == params.ubatch.n_tokens);

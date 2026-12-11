@@ -10,7 +10,7 @@ import shutil
 import subprocess
 
 HERE = Path(__file__).resolve().parent
-PROFILES = ('qwen131k', 'glm98k')
+PROFILES = ('qwen131k', 'glm98k', 'qwen4-256k')
 
 
 def load_profile(name):
@@ -24,6 +24,24 @@ def file_path(value):
     return path
 
 
+def split_model_path(value):
+    # Keep the GGUF filename when a Hub snapshot points to a content-addressed blob.
+    path = Path(value).expanduser().absolute()
+    if not path.is_file():
+        raise argparse.ArgumentTypeError(f'File does not exist: {path}')
+    return path
+
+
+def model_part2(model):
+    first = '-00001-of-00002.gguf'
+    if not model.name.endswith(first) or len(model.name) <= len(first):
+        raise ValueError('Supply the first GGUF file ending in -00001-of-00002.gguf.')
+    sibling = model.with_name(model.name[:-len(first)] + '-00002-of-00002.gguf')
+    if not sibling.is_file():
+        raise ValueError(f'Missing PLE shard: {sibling}')
+    return sibling
+
+
 def build_plan(args, profile):
     binary = args.server
     if not os.access(binary, os.X_OK):
@@ -35,6 +53,8 @@ def build_plan(args, profile):
     if len(devices) != expected or len(set(devices)) != expected or any(not d for d in devices):
         raise ValueError(f'This profile requires {expected} distinct CUDA device selectors.')
     values = {key: str(getattr(args, key)) for key in profile['artifacts']}
+    if 'model_part2' in profile['sha256']:
+        model_part2(args.model)
     values['port'] = str(args.port if args.port is not None else profile['port'])
     if hasattr(args, 'log'):
         logfile = args.log.expanduser().resolve()
@@ -60,7 +80,8 @@ def build_plan(args, profile):
 def verify_artifacts(args, expected):
     for key, digest in expected.items():
         hasher = hashlib.sha256()
-        with getattr(args, key).open('rb') as stream:
+        path = model_part2(args.model) if key == 'model_part2' else getattr(args, key)
+        with path.open('rb') as stream:
             for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b''):
                 hasher.update(chunk)
         if hasher.hexdigest() != digest:
@@ -93,6 +114,43 @@ def idle_devices(selectors, capabilities):
     return chosen
 
 
+def check_ple_memory(proc=Path('/proc'), root=Path('/sys/fs/cgroup')):
+    # Check the kernel setting in the launching process's own cgroup.
+    # The server inherits the same limit across execve.
+    help_text = 'Use systemd-run --user --scope -p MemorySwapMax=0 with cgroup v2.'
+    lines = (proc / 'self/cgroup').read_text().splitlines()
+    path = next((line[3:] for line in lines if line.startswith('0::/')), None)
+    if not path or '..' in Path(path).parts:
+        raise ValueError(help_text)
+    group = root / path.lstrip('/')
+    swap = group / 'memory.swap.max'
+    if not swap.is_file() or swap.read_text().strip() != '0':
+        raise ValueError(help_text)
+    if int((group / 'memory.swap.current').read_text()) != 0:
+        raise ValueError('The launch cgroup already uses swap. ' + help_text)
+
+    meminfo = (proc / 'meminfo').read_text().splitlines()
+    available = next((int(line.split()[1]) * 1024 for line in meminfo if line.startswith('MemAvailable:')), 0)
+    # MemAvailable is system-wide. Also consider tighter limits inherited
+    # from the unit or a parent slice, allowing inactive file cache reclamation.
+    while group != root:
+        limit = (group / 'memory.max').read_text().strip()
+        if limit != 'max':
+            used = int((group / 'memory.current').read_text())
+            stats = dict(line.split() for line in (group / 'memory.stat').read_text().splitlines())
+            reclaim = int(stats.get('inactive_file', '0'))
+            available = min(available, int(limit) - max(0, used - reclaim))
+        group = group.parent
+    if available < 11900 * 1024 * 1024:
+        raise ValueError('Qwen4 PLE requires at least 11900 MiB of available host memory.')
+
+
+def check_volta_memory(uuid):
+    free = dict(nvidia_rows(['uuid', 'memory.free']))
+    if int(free.get(uuid, '0')) < 31 * 1024:
+        raise ValueError('Qwen4 requires an idle 32 GiB Volta GPU with at least 31 GiB free.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest='profile', required=True)
@@ -102,7 +160,8 @@ def main():
         sub.add_argument('--server', required=True, type=file_path)
         sub.add_argument('--devices', required=True, help='NVIDIA indices or UUIDs, ordered main then auxiliary')
         for artifact in profile['artifacts']:
-            sub.add_argument('--' + artifact, required=True, type=file_path)
+            split = artifact == 'model' and 'model_part2' in profile['sha256']
+            sub.add_argument('--' + artifact, required=True, type=split_model_path if split else file_path)
         if name == 'qwen131k':
             sub.add_argument('--log', required=True, type=Path)
         sub.add_argument('--library-dir', type=Path, action='append', default=[])
@@ -118,8 +177,13 @@ def main():
             return
         if not shutil.which('nvidia-smi'):
             raise ValueError('NVIDIA inventory is required for execution.')
+        if args.profile == 'qwen4-256k':
+            check_ple_memory()
         verify_artifacts(args, profile['sha256'])
         selected = idle_devices(env['CUDA_VISIBLE_DEVICES'].split(','), profile['compute_capabilities'])
+        if args.profile == 'qwen4-256k':
+            check_volta_memory(selected[0])
+            check_ple_memory()
         env['CUDA_VISIBLE_DEVICES'] = ','.join(selected)
         blocked = {'GGML_CUDA_ENABLE_UNIFIED_MEMORY', 'GGML_CUDA_DEVICES', 'GGML_SCHED_DEBUG', 'NVIDIA_VISIBLE_DEVICES'}
         inherited = {key: value for key, value in os.environ.items()

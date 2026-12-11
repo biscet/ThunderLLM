@@ -5148,7 +5148,14 @@ common_speculative_init_result::common_speculative_init_result(
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?
-    cparams.n_rs_seq  = 0;
+    cparams.n_rs_seq = 0;
+    // Qwen4 MTP also uses the compact QSA indexer. Keep the raw keys
+    // across a pool boundary until speculative rollback is complete.
+    char arch[64] = {};
+    if (spec_mtp && llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 &&
+            strcmp(arch, "qwen4exp") == 0) {
+        cparams.n_rs_seq = std::max(1, params.speculative.draft.n_max);
+    }
     cparams.ctx_other = ctx_tgt;
 
     std::string model_path;
