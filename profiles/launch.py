@@ -10,7 +10,7 @@ import shutil
 import subprocess
 
 HERE = Path(__file__).resolve().parent
-PROFILES = ('qwen131k', 'glm98k', 'qwen4-256k')
+PROFILES = ('qwen131k', 'glm98k', 'qwen4-256k', 'qwen4-512k-vision')
 
 
 def load_profile(name):
@@ -114,17 +114,18 @@ def idle_devices(selectors, capabilities):
     return chosen
 
 
-def check_ple_memory(proc=Path('/proc'), root=Path('/sys/fs/cgroup')):
+def check_ple_memory(proc=Path('/proc'), root=Path('/sys/fs/cgroup'), *, max_swap_bytes=0):
     # Check the kernel setting in the launching process's own cgroup.
     # The server inherits the same limit across execve.
-    help_text = 'Use systemd-run --user --scope -p MemorySwapMax=0 with cgroup v2.'
+    help_text = f'Use systemd-run --user --scope -p MemorySwapMax={max_swap_bytes} with cgroup v2.'
     lines = (proc / 'self/cgroup').read_text().splitlines()
     path = next((line[3:] for line in lines if line.startswith('0::/')), None)
     if not path or '..' in Path(path).parts:
         raise ValueError(help_text)
     group = root / path.lstrip('/')
     swap = group / 'memory.swap.max'
-    if not swap.is_file() or swap.read_text().strip() != '0':
+    swap_limit = swap.read_text().strip() if swap.is_file() else ''
+    if not swap_limit.isdecimal() or int(swap_limit) > max_swap_bytes:
         raise ValueError(help_text)
     if int((group / 'memory.swap.current').read_text()) != 0:
         raise ValueError('The launch cgroup already uses swap. ' + help_text)
@@ -169,6 +170,7 @@ def main():
         sub.add_argument('--execute', action='store_true', help='require idle selected GPUs, then replace this process')
     args = parser.parse_args()
     profile = load_profile(args.profile)
+    max_swap_bytes = profile.get('max_swap_bytes', 0)
     try:
         command, env = build_plan(args, profile)
         if not args.execute:
@@ -177,13 +179,13 @@ def main():
             return
         if not shutil.which('nvidia-smi'):
             raise ValueError('NVIDIA inventory is required for execution.')
-        if args.profile == 'qwen4-256k':
-            check_ple_memory()
+        if args.profile in ('qwen4-256k', 'qwen4-512k-vision'):
+            check_ple_memory(max_swap_bytes=max_swap_bytes)
         verify_artifacts(args, profile['sha256'])
         selected = idle_devices(env['CUDA_VISIBLE_DEVICES'].split(','), profile['compute_capabilities'])
-        if args.profile == 'qwen4-256k':
+        if args.profile in ('qwen4-256k', 'qwen4-512k-vision'):
             check_volta_memory(selected[0])
-            check_ple_memory()
+            check_ple_memory(max_swap_bytes=max_swap_bytes)
         env['CUDA_VISIBLE_DEVICES'] = ','.join(selected)
         blocked = {'GGML_CUDA_ENABLE_UNIFIED_MEMORY', 'GGML_CUDA_DEVICES', 'GGML_SCHED_DEBUG', 'NVIDIA_VISIBLE_DEVICES'}
         inherited = {key: value for key, value in os.environ.items()
