@@ -6590,6 +6590,75 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
 }
 
+// Grid-only variant of the Strata LFUSE router for Volta. Keep the shared
+// gate at its original graph position and process each expert row in one CTA.
+// At K=2048 the regular and split-row MMVF paths both use 256 F32
+// accumulators and the same two warp reductions. Keep that summation order.
+template <int tokens>
+static __global__ void ggml_cuda_router_grid(const float * r, const float * x, float * yr) {
+    constexpr int threads = 256;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float2 * w = (const float2 *) (r + row * 2048);
+    float acc[tokens] = {};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int col = k * threads + tid;
+        const float2 a = w[col];
+#pragma unroll
+        for (int t = 0; t < tokens; ++t) {
+            const float2 b = ((const float2 *) x)[t * 1024 + col];
+            ggml_cuda_mad(acc[t], a.x, b.x);
+            ggml_cuda_mad(acc[t], a.y, b.y);
+        }
+    }
+    __shared__ float partial[tokens][8];
+#pragma unroll
+    for (int t = 0; t < tokens; ++t) {
+        const float v = warp_reduce_sum<32>(acc[t]);
+        if (tid % 32 == 0) {
+            partial[t][tid / 32] = v;
+        }
+    }
+    __syncthreads();
+    const int t = tid / 32;
+    const int lane = tid % 32;
+    if (t < tokens) {
+        const float v = warp_reduce_sum<32>(lane < 8 ? partial[t][lane] : 0.0f);
+        if (lane == t) {
+            yr[t * 256 + row] = v;
+        }
+    }
+}
+
+static bool ggml_cuda_try_router_grid(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
+                                       const ggml_tensor * x, ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * v = getenv("GGML_CUDA_ROUTER_GRID");
+        return v && strcmp(v, "1") == 0;
+    }();
+    if (!enabled || w->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            w->op != GGML_OP_NONE || w->view_src || !w->buffer || !ggml_cuda_is_aligned(w, 8) ||
+            w->ne[0] != 2048 || w->ne[1] != 256 || x->ne[0] != 2048 || x->ne[1] < 1 || x->ne[1] > 4 ||
+            !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(dst) ||
+            !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) ||
+            !ggml_cuda_is_aligned(x, 8) || !ggml_backend_buft_is_cuda(w->buffer->buft) ||
+            !strstr(w->name, ".ffn_gate_inp.weight")) {
+        return false;
+    }
+    const int n = (int) x->ne[1];
+    const auto kernel = n == 1 ? ggml_cuda_router_grid<1> : n == 2 ? ggml_cuda_router_grid<2> :
+                        n == 3 ? ggml_cuda_router_grid<3> : ggml_cuda_router_grid<4>;
+    const ggml_cuda_kernel_launch_params launch = { dim3(256), dim3(256), 0, ctx.stream() };
+    ggml_cuda_kernel_launch(kernel, launch, (const float *) w->data, (const float *) x->data, (float *) dst->data);
+    static thread_local bool reported[5] = {};
+    if (!reported[n]) {
+        GGML_LOG_INFO("CUDA router grid 256: %d token(s)\n", n);
+        reported[n] = true;
+    }
+    return true;
+}
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -6621,6 +6690,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
     if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
+        if (cc == GGML_CUDA_CC_VOLTA && ne01 == 256 && ggml_cuda_try_router_grid(ctx, src0, src1, dst)) {
+            return;
+        }
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
@@ -8962,6 +9034,9 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         //check RESHAPE->SUM_ROWS->CLAMP->DIV->RESHAPE
         static const std::vector<ggml_op> norm_ops = { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP };
 
+        if (n_nodes - node_idx < 5) {
+            return true;
+        }
         args.norm = true;
         for (const ggml_op op : norm_ops) {
             if (nodes[node_idx]->op == op && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
@@ -8988,7 +9063,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         node_idx++;
     }
 
-    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+    if (node_idx < n_nodes && nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
         args.scale = true;
     }
 

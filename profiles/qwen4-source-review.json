@@ -1,0 +1,124 @@
+{
+  "runtime": "7c228cb09dabaa4df6b14da93eb6eb0920a58c5a",
+  "scope": "Upstream projects and branches referenced by ThunderLLM, selected related projects and Strata qwen4-opt. See profiles/README.md for hardware validation.",
+  "forks": [
+    {
+      "repo": "ggml-org/llama.cpp",
+      "branch": "master",
+      "revision": "1579b02545274244eb159d204218d8dfab37baf0",
+      "notes": "Review of 254 commits since the upstream base. The released Qwen4 architecture and tool parser are needed. Retain the ThunderLLM QSA graph and MTP sink.",
+      "base": "abca6920035ed77c1d80eaf23d066e9d3a7c5b23",
+      "commits": {
+        "74e7f44650e264c311e777cd894e24f9847dc050": "Qwen4 model, tokenizer, chat template, tool parser and conversion support.",
+        "7dca4a8daa01d1c040332dddd2cd236eab494e86": "Changes the PLE convolution layout in the upstream graph. Requires adaptation to the downstream recurrent-state layout.",
+        "76500211950d5337bc5750df4dd98e8584ed1384": "Corrects overlapping writes by CUDA GET_ROWS on wide two-value quantized rows. The 128-wide IQ4_NL table takes another path.",
+        "5b1ba66b59ef0e53d614ef525e6c1541855d3ca2": "Dense Flash Attention kv_rows dispatch. The target QSA graph uses QSA_ATTN.",
+        "51ab45e3c52304d7cc8e43e5a913baa8ccd7abcc": "Top-k normalization with additive bias. ThunderLLM already carries GLM router epsilon handling."
+      }
+    },
+    {
+      "repo": "1115714829/llama.cpp-v100",
+      "branch": "master",
+      "revision": "afd435608bf5c85543801d1a831c70203539fad2",
+      "notes": "Seven commits since 2.0.1.2, including the 2.0.2 release. QSA attention still assumes 12 query heads per KV head. The released Qwen4 has 8. Adapt the existing kernels for both ratios.",
+      "base": "7e60da8311e34819b336937fd91284bdca317867",
+      "release": "c88d39c1f7f4068258bf7fef0c3885a090c496d0",
+      "candidates": [
+        "Reduce the four indexer head scores in registers before the shared-memory transpose.",
+        "Write GDN chunk output directly after the existing half rounding."
+      ],
+      "excluded": [
+        "The donor disables its second shared-memory tile layout for QSA.",
+        "Multi-GPU layer splitting, NVLink and POWER9 memory policy do not match this single-GPU target."
+      ],
+      "decision": "Keep existing 12:1 QSA and add 8:1 support. The new register reduction was within timing variation. Direct GDN output was requested but no dispatch marker appeared. Neither new kernel is included."
+    },
+    {
+      "repo": "mistrjirka/llama.cpp",
+      "branch": "v100-optimized",
+      "revision": "7be506e435a6ad1689d00f5e438546360a707a49",
+      "notes": "Recent turn-aware server checkpoint admission affects prefix caching. The earlier dense Q8 GQA kernels do not handle the sparse QSA_ATTN operation."
+    },
+    {
+      "repo": "quimmedes/cafe-llama.cpp",
+      "branch": "master",
+      "revision": "37025cc90480b0250b5d45e3a723b2721c8d893c",
+      "notes": "Unchanged from the integrated EAGLE4 reference. Native Qwen4 MTP uses a different driver."
+    },
+    {
+      "repo": "anyei/llamacpp-v100",
+      "branch": "master",
+      "revision": "d6c02899a83c175fc3e56f3b07c6da0f4b6e5ee3",
+      "notes": "Unchanged from the archived small-query Volta attention reference. The qwen4exp branch predates this release."
+    },
+    {
+      "repo": "alesha-pro/Strata",
+      "branch": "qwen4-opt",
+      "revision": "3c7556d8b940b6547927767161afed78926ca7e6",
+      "notes": "Evaluate resident expert routing, LFUSE, Q8_INPLACE and QFUSE separately. Results reported on newer GPUs do not establish a benefit on Volta.",
+      "decision": "Keep only a 256-block Volta F32 router projection derived from LFUSE, preserving graph order. Keep the existing top-k, expert scheduler and QPN8 kernels."
+    }
+  ],
+  "references": [
+    {
+      "repo": "Niko1221/Strata",
+      "branch": "main",
+      "revision": "781d7d55abe30e99eb9394a8601f68536cf99f6c",
+      "notes": "Base of Strata-derived QSA code. Review Qwen4-specific changes through qwen4-opt."
+    },
+    {
+      "repo": "eelgaev/Strata-AC922",
+      "branch": "ac922",
+      "revision": "8eef05e18c48f5d509928079f7f75c46310109af",
+      "notes": "Existing QSA scoring reference. Branch tip predates the integrated V100 release."
+    },
+    {
+      "repo": "1CatAI/1Cat-vLLM",
+      "branch": "main",
+      "revision": "5b0b11ab775ca8ef7844ffd05724fe6a9ab1af3b",
+      "notes": "D128 Flash-V100 and folded-eight QSA routing use vLLM attention interfaces."
+    },
+    {
+      "repo": "unslothai/llama.cpp",
+      "branch": "master",
+      "revision": "4f633ded197444b49c01d89e7200d182b9215024",
+      "notes": "Shared MTP and PLE predecessor lookup references. ThunderLLM already uses a native MTP sink and indexed predecessor lookup. CUDA mapped buffers already obtain a device alias."
+    },
+    {
+      "repo": "haohervchb/sglang-V100",
+      "branch": "main",
+      "revision": "d85b3e2705411df781dadf9e8fa4db52c8f07a5a",
+      "notes": "All-reduce and block scaling reference."
+    },
+    {
+      "repo": "dnv2003/v100-skinny",
+      "branch": "main",
+      "revision": "5b589c0dc81223e0ba65bcb3e755874723f8b515",
+      "notes": "QPN8 kernel layout reference."
+    },
+    {
+      "repo": "ai-bond/flash-attention-v100",
+      "branch": "main",
+      "revision": "1446e6cb999eb16ba93133818e4f1e2910899791",
+      "notes": "Dense Volta attention reference."
+    },
+    {
+      "repo": "zhinianqin/flash-attention-v100",
+      "branch": "main",
+      "revision": "c2eda5e6115b98c3ba4bfd181570668742eece22",
+      "notes": "Dense Volta attention reference."
+    },
+    {
+      "repo": "dollarwong/ninfer-v100",
+      "branch": "master",
+      "revision": "f17d37fc98b78cc025a1037e8adb1f4fb83813fb",
+      "notes": "Skinny quantized GEMM design reference."
+    },
+    {
+      "repo": "1CatAI/1Cat-vLLM",
+      "branch": "feat/qwen4-35b-a3b-sm70",
+      "revision": "a218bc6db0db15f82fd9561115bad39c4971bf27",
+      "notes": "NVFP4 expert kernels and tensor-parallel MTP require a different runtime and weight format. Preserve the GGUF types."
+    }
+  ]
+}

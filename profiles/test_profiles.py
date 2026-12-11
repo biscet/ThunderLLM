@@ -27,6 +27,9 @@ class ProfileTests(unittest.TestCase):
                         '--port', '23456', '--library-dir', str(folder)]
                 for key in spec['artifacts']:
                     artifact = folder / ('sample ' + key)
+                    if name == 'qwen4-256k':
+                        artifact = folder / 'sample model-00001-of-00002.gguf'
+                        (folder / 'sample model-00002-of-00002.gguf').write_bytes(b'ple')
                     artifact.write_bytes(b'fixture')
                     argv.extend(['--' + key, str(artifact)])
                 if name == 'qwen131k':
@@ -37,7 +40,8 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index('--host') + 1], '127.0.0.1')
                 self.assertEqual(cmd[cmd.index('--port') + 1], '23456')
                 self.assertTrue(all('{' not in item and '}' not in item for item in cmd))
-                self.assertIn('--no-host', cmd)
+                if name != 'qwen4-256k':
+                    self.assertIn('--no-host', cmd)
                 self.assertFalse((folder / 'native.log').exists())
                 env = result['environment_overrides']
                 if name == 'qwen131k':
@@ -49,6 +53,23 @@ class ProfileTests(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index('--mmproj-device') + 1], 'CUDA1')
                     self.assertEqual(cmd[cmd.index('--spec-draft-n-max') + 1], '5')
                     self.assertEqual(len([k for k in env if k.startswith('QWEN38_')]), 8)
+                elif name == 'qwen4-256k':
+                    for key, expected in {
+                        '--parallel': '1', '--device': 'CUDA0', '--gpu-layers': 'all', '--fit': 'off',
+                        '--override-tensor': '^token_embd[.]weight$=CUDA0',
+                        '--ctx-size': '262656', '--ubatch-size': '2048', '--batch-size': '2048',
+                        '--cache-type-k': 'q8_0', '--cache-type-v': 'q8_0', '--cache-ram': '0',
+                        '--spec-type': 'draft-mtp', '--spec-draft-n-max': '3', '--spec-draft-window': '0',
+                        '--spec-draft-type-k': 'q8_0', '--spec-draft-type-v': 'q8_0',
+                        '--load-mode': 'dio', '--lazy-mode': 'on',
+                    }.items():
+                        self.assertEqual(cmd[cmd.index(key) + 1], expected)
+                    self.assertNotIn('--no-host', cmd)
+                    self.assertEqual(env['THUNDER_QWEN4_RESIDENT'], '1')
+                    self.assertEqual(env['GGML_CUDA_ROUTER_GRID'], '1')
+                    self.assertNotIn('--spec-draft-model', cmd)
+                    self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '7')
+                    self.assertEqual(set(spec['sha256']), {'model', 'model_part2'})
                 else:
                     self.assertEqual(cmd[cmd.index('-np') + 1], '1')
                     self.assertEqual(cmd[cmd.index('-c') + 1], '98304')
@@ -81,6 +102,68 @@ class ProfileTests(unittest.TestCase):
             path.write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError, 'SHA-256'):
                 launch.verify_artifacts(args, expected)
+
+    def test_split_model_integrity(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            blob = folder / 'blob'
+            blob.write_bytes(b'weights')
+            first = folder / 'model-00001-of-00002.gguf'
+            first.symlink_to(blob)
+            args = SimpleNamespace(model=launch.split_model_path(first))
+            with self.assertRaisesRegex(ValueError, 'Missing PLE'):
+                launch.model_part2(args.model)
+            other = folder / 'model-00002-of-00002.gguf'
+            other.write_bytes(b'table')
+            with self.assertRaisesRegex(ValueError, 'first GGUF'):
+                launch.model_part2(other)
+            expected = {'model': hashlib.sha256(b'weights').hexdigest(),
+                        'model_part2': hashlib.sha256(b'table').hexdigest()}
+            launch.verify_artifacts(args, expected)
+            other.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'model_part2'):
+                launch.verify_artifacts(args, expected)
+
+    @patch('launch.nvidia_rows')
+    def test_volta_memory(self, rows):
+        rows.return_value = [['primary', '32700'], ['small', '16200']]
+        launch.check_volta_memory('primary')
+        with self.assertRaisesRegex(ValueError, '31 GiB free'):
+            launch.check_volta_memory('small')
+
+    def test_host_memory_and_swap(self):
+        with tempfile.TemporaryDirectory() as work:
+            proc = Path(work) / 'proc'
+            root = Path(work) / 'cgroup'
+            group = root / 'slice' / 'job'
+            (proc / 'self').mkdir(parents=True)
+            group.mkdir(parents=True)
+            (proc / 'self/cgroup').write_text('0::/slice/job')
+            (proc / 'meminfo').write_text('MemAvailable: 13000000 kB')
+            (group / 'memory.max').write_text('max')
+            (group.parent / 'memory.max').write_text('max')
+            (group / 'memory.swap.current').write_text('0')
+            for setting in (None, 'max', '4096'):
+                if setting:
+                    (group / 'memory.swap.max').write_text(setting)
+                with self.assertRaisesRegex(ValueError, 'MemorySwapMax=0'):
+                    launch.check_ple_memory(proc, root)
+            (group / 'memory.swap.max').write_text('0')
+            launch.check_ple_memory(proc, root)
+            (group / 'memory.swap.current').write_text('4096')
+            with self.assertRaisesRegex(ValueError, 'already uses swap'):
+                launch.check_ple_memory(proc, root)
+            (group / 'memory.swap.current').write_text('0')
+            (group.parent / 'memory.max').write_text(str(12 * 1024**3))
+            (group.parent / 'memory.current').write_text(str(1024**3))
+            (group.parent / 'memory.stat').write_text('inactive_file 0')
+            with self.assertRaisesRegex(ValueError, 'available host memory'):
+                launch.check_ple_memory(proc, root)
+            (group.parent / 'memory.stat').write_text('inactive_file ' + str(1024**3))
+            launch.check_ple_memory(proc, root)
+            (proc / 'meminfo').write_text('MemAvailable: 11000000 kB')
+            with self.assertRaisesRegex(ValueError, 'available host memory'):
+                launch.check_ple_memory(proc, root)
 
     @unittest.skipUnless(os.environ.get('THUNDER_SERVER_HELP_BINARY'), 'optional compiled CLI check')
     def test_every_switch_is_in_compiled_help(self):

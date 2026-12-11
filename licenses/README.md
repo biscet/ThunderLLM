@@ -32,6 +32,7 @@ Strata 与 Strata-AC922 用同一份 MIT 许可（Copyright (c) 2026 Niko1221 an
 | 文件 / File | 参考 / Reference |
 |---|---|
 | `ggml/src/ggml-expert-store.cpp`, `ggml-expert-store.h`, `ggml/src/ggml-cuda/ggml-cuda-expert.cu`, `ggml-cuda-expert.cuh` | [Strata] expert cache and prefill ring: `include/strata/core/expert_cache.hpp`, `src/core/expert_cache.cpp`, `src/core/expert_source.cpp`, `src/prefill/prefill.cpp` |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` (Qwen4 F32 router grid) | [Strata qwen4-opt](https://github.com/alesha-pro/Strata/tree/3c7556d8b940b6547927767161afed78926ca7e6), Volta variant of the LFUSE projection using the GGML reduction order |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` (HC fusion matching) | [Strata] `src/kernels/cuda/fused_gr.cu` |
 | `common/speculative.cpp` (MTP draft window) | [Strata] `src/core/mtp.cpp` (`first_needed`) |
 | `ggml/src/ggml.c`, `tests/test-backend-ops.cpp` (BF16 to F16 clamp rule) | [Strata] `src/prefill/gemm.cu` (`bf16_to_f16_kernel`) |

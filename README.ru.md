@@ -25,6 +25,7 @@ build/bin/llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8080
 
 | Модель | Видеокарты | Режим |
 | --- | --- | --- |
+| [Qwen4 35B A3B](profiles/README.md#qwen4-35b-a3b-ud-q4_k_m-on-a-32-gib-v100) | V100 32 GiB | Вход 256K, native MTP, KV в Q8_0, таблица PLE закреплена в RAM |
 | [Qwen3.8 27B](profiles/README.md#qwen38-27b-q6_k-with-dflash2) | V100 + RTX 3060 | DFlash2, обработка изображений, два слота с общим KV-кэшем |
 | [GLM 5.3 Flash](profiles/README.md#glm-53-flash-q5_k_m-with-n-gram-speculation) | V100 | Спекулятивное декодирование по n-граммам |
 
