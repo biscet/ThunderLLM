@@ -1,3 +1,6 @@
+// Qwen3VL image batching adapted from mistrjirka/llama.cpp b6186f8 and 9af35ec.
+// MIT license in licenses/LICENSE-llama.cpp.
+
 #include "mtmd-subcontext.h"
 #include "models/models.h"
 #include "mtmd-impl.h"
@@ -4580,6 +4583,19 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
     }
 
     auto & first_chunk = batch->entries[0];
+    if (ctx->model.proj_type == PROJECTOR_TYPE_QWEN3VL) {
+        const auto still = [](const mtmd_input_chunk * c) {
+            return c->tokens_image && !c->tokens_image->batch_f32.is_video &&
+                c->tokens_image->batch_f32.entries.size() == 1;
+        };
+        if (!still(first_chunk) || !still(chunk)) {
+            return 3;
+        }
+        if (mtmd_input_chunk_get_n_tokens(chunk) > 256 || mtmd_input_chunk_get_n_tokens(first_chunk) > 256 ||
+                batch->entries.size() >= 4) {
+            return 2;
+        }
+    }
     if (first_chunk->can_batch_with(*chunk)) {
         batch->entries.push_back(chunk);
         return 0;
@@ -4604,6 +4620,10 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(batch->entries[0]));
     if (batch_chunk->tokens_image) {
         auto & b0_f32 = batch_chunk->tokens_image->batch_f32;
+        if (batch->entries.size() > 1 && batch->ctx->proj_type_v() == PROJECTOR_TYPE_QWEN3VL) {
+            // Account for each independent image, unlike a temporal pair.
+            batch_chunk->tokens_image->n_temporal_merge = 1;
+        }
         // copy all entries from other chunks into the first chunk's batch_f32
         // note: skip first entry because it's already in batch_chunk
         for (size_t ic = 1; ic < batch->entries.size(); ic++) {

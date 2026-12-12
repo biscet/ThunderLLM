@@ -1,3 +1,6 @@
+// Qwen3VL image batching adapted from mistrjirka/llama.cpp b6186f8 and 9af35ec.
+// MIT license in licenses/LICENSE-llama.cpp.
+
 #include "mtmd-graph.h"
 #include "models/models.h"
 
@@ -67,6 +70,14 @@ mtmd_graph::mtmd_graph(const mtmd_graph & parent) :
 }
 
 ggml_tensor * mtmd_graph::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    // Flatten only the independent image dimension for shared 2D weights.
+    // Restore it before attention, where mixing images would change output.
+    if (model.small_image_batch && img_batch && !img_batch->is_video && n_batch > 1 && x->ne[2] == n_batch &&
+            x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(x)) {
+        auto * flat = ggml_reshape_2d(ctx0, x, x->ne[0], x->ne[1]*n_batch);
+        auto * out = ggml_mul_mat(ctx0, w, flat);
+        return ggml_reshape_3d(ctx0, out, out->ne[0], x->ne[1], n_batch);
+    }
     return ggml_mul_mat(ctx0, w, x);
 }
 
@@ -368,8 +379,8 @@ ggml_tensor * mtmd_graph::build_inp_temporal_merge() {
     const size_t nb1 = ggml_row_size(inp_raw->type, img.nx());
     const size_t nb2 = ggml_row_size(inp_raw->type, img.nx() * img.ny());
 
-    if (n_batch == 1) {
-        // still image input
+    if (n_batch == 1 || (model.small_image_batch && img_batch && !img_batch->is_video)) {
+        // Project both temporal halves from each still image separately.
         return ggml_add(ctx0,
             ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1),
             ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1));

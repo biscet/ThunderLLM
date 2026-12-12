@@ -1625,8 +1625,11 @@ struct mtmd_model_loader {
             const int cc = mtmd_vision::device_query(dev, "ggml_backend_cuda_device_get_cc");
             const int mode = mtmd_vision::device_query(dev, "ggml_backend_cuda_device_vision_d72_mode");
             const char * cast = std::getenv("LLAMA_VISION_BF16_PRECONVERT");
+            const char * batch = std::getenv("LLAMA_VISION_BATCH");
             model.vision_d72 = cc == 700 && mode > 0;
             preconvert = cc == 700 && cast && std::strcmp(cast, "1") == 0;
+            model.small_image_batch = ((cc == 700 && mode == 2) || cc == 750) &&
+                (batch && std::strcmp(batch, "1") == 0);
         }
 
         // helper function

@@ -210,6 +210,10 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
         }
     }
 
+    if (model.small_image_batch) {
+        // AUTO may have fallen back to the regular attention graph during reservation.
+        support_batch = flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED && info.fattn;
+    }
     is_allocated = true; // mark buffers as allocated
 
     LOG_INF("%s: flash attention is %s\n", __func__,
