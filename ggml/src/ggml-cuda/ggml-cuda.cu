@@ -1,3 +1,6 @@
+// D72 vision dispatch adapted from mistrjirka/llama.cpp ab514de and 9af35ec.
+// MIT license in licenses/LICENSE-llama.cpp.
+
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -5,6 +8,7 @@
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/allreduce-push.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/vision.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -13723,7 +13727,28 @@ static int ggml_cuda_expert_residency_proc(ggml_tensor * weight, int32_t * out) 
     return ggml_cuda_expert_residency(weight, out);
 }
 
+// Optional device capability queries, also usable by dynamic-backend clients.
+static int ggml_backend_cuda_device_get_cc(ggml_backend_dev_t dev) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(dev);
+    return 0;
+#else
+    const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    return ggml_cuda_info().devices[ctx->device].cc;
+#endif
+}
+
+static int ggml_backend_cuda_device_vision_d72_mode(ggml_backend_dev_t dev) {
+    return ggml_cuda_vision_d72_mode(ggml_backend_cuda_device_get_cc(dev));
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_cuda_device_get_cc") == 0) {
+        return (void *) ggml_backend_cuda_device_get_cc;
+    }
+    if (strcmp(name, "ggml_backend_cuda_device_vision_d72_mode") == 0) {
+        return (void *) ggml_backend_cuda_device_vision_d72_mode;
+    }
     GGML_UNUSED(reg);
 
 
