@@ -589,6 +589,9 @@ ggml_tensor * mtmd_graph::build_attn(
         GGML_ASSERT(!kq_mask || kq_mask->type == GGML_TYPE_F16);
 
         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
+        if (model.vision_d72 && img_batch && !img_batch->is_video && !kq_mask && !sinks) {
+            ggml_flash_attn_ext_set_vision(cur, true);
+        }
         ggml_prec_set_acc(cur, GGML_PREC_F32);
         if (sinks != nullptr) {
             ggml_flash_attn_ext_add_sinks(cur, sinks);

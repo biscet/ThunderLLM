@@ -7,6 +7,8 @@
 #include "mtmd-helper.h"
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
+#include "mtmd-vision-volta.h"
+
 #include "models/models.h"
 
 #include "chat-tts-norm.h"
@@ -22,7 +24,9 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -61,6 +65,29 @@ struct test_registry {
 //
 // mtmd_image
 //
+
+MAKE_TEST(test_vision_bf16_preconvert) {
+    auto eligible = [](float x, size_t count = 1) {
+        std::vector<ggml_bf16_t> data(count, ggml_fp32_to_bf16(x));
+        std::istringstream input(std::string(reinterpret_cast<const char *>(data.data()), count*sizeof(data[0])));
+        return mtmd_vision::convert_matrix(input, count);
+    };
+    t.assert_true("finite across chunk boundary", eligible(1.25f, 65537));
+    t.assert_true("zero matrix", eligible(0.0f));
+    t.assert_true("overflow", !eligible(1e8f));
+    t.assert_true("underflow", !eligible(1e-10f));
+    t.assert_true("NaN", !eligible(std::numeric_limits<float>::quiet_NaN()));
+    t.assert_true("infinity", !eligible(std::numeric_limits<float>::infinity()));
+    std::istringstream empty;
+    bool caught = false;
+    try {
+        mtmd_vision::convert_matrix(empty, 1);
+    } catch (const std::runtime_error &) {
+        caught = true;
+    }
+    t.assert_true("short read", caught);
+    t.assert_equal("missing backend", 0, mtmd_vision::device_query(nullptr, "ggml_backend_cuda_device_get_cc"));
+}
 
 MAKE_TEST(test_image_preprocessor_longest_edge) {
     mtmd_hparams hparams;

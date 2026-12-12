@@ -1,5 +1,9 @@
+// Qwen3VL projector loading adapted from mistrjirka/llama.cpp 704c099 and 9af35ec.
+// MIT license in licenses/LICENSE-llama.cpp.
+
 #include "mtmd-impl.h"
 #include "mtmd-model.h"
+#include "mtmd-vision-volta.h"
 #include "models/models.h"
 
 #include "ggml.h"
@@ -1610,6 +1614,21 @@ struct mtmd_model_loader {
             throw std::runtime_error(mtmd_format("%s: failed to init ggml context\n", __func__));
         }
 
+        // A split projector can place individual tensors on different GPUs.
+        // Never infer its capabilities from the first device alone.
+        bool preconvert = false;
+        size_t converted = 0, rejected = 0;
+        if (model.proj_type == PROJECTOR_TYPE_QWEN3VL && devices.size() <= 1 &&
+                hparams.n_head == 16 && hparams.n_head_kv == 16 && hparams.n_embd == 16*72 &&
+                (hparams.n_embd_head == 0 || hparams.n_embd_head == 72) && hparams.n_merge == 2) {
+            auto dev = ggml_backend_buft_get_device(buft);
+            const int cc = mtmd_vision::device_query(dev, "ggml_backend_cuda_device_get_cc");
+            const int mode = mtmd_vision::device_query(dev, "ggml_backend_cuda_device_vision_d72_mode");
+            const char * cast = std::getenv("LLAMA_VISION_BF16_PRECONVERT");
+            model.vision_d72 = cc == 700 && mode > 0;
+            preconvert = cc == 700 && cast && std::strcmp(cast, "1") == 0;
+        }
+
         // helper function
         std::unordered_set<std::string> loaded_tensor_names;
         auto get_tensor = [&](const std::string & name, bool required = true) {
@@ -1623,7 +1642,16 @@ struct mtmd_model_loader {
             }
             if (cur) {
                 tensors_to_load.push_back(cur);
-                ggml_tensor * data_tensor = ggml_dup_tensor(model.ctx_data.get(), cur);
+                bool convert = false;
+                if (preconvert && !no_alloc && cur->type == GGML_TYPE_BF16 && ggml_n_dims(cur) == 2) {
+                    fin.seekg(tensor_offset.at(name), std::ios::beg);
+                    convert = mtmd_vision::convert_matrix(fin, ggml_nelements(cur));
+                    converted += convert;
+                    rejected += !convert;
+                }
+                ggml_tensor * data_tensor = convert ?
+                    ggml_new_tensor_2d(model.ctx_data.get(), GGML_TYPE_F16, cur->ne[0], cur->ne[1]) :
+                    ggml_dup_tensor(model.ctx_data.get(), cur);
                 ggml_set_name(data_tensor, cur->name);
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
@@ -4542,7 +4570,10 @@ struct mtmd_model_loader {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buffer_is_host(cur->buffer)) {
+                    if (t->type == GGML_TYPE_BF16 && cur->type == GGML_TYPE_F16) {
+                        GGML_ASSERT(preconvert && num_bytes == ggml_nbytes(t));
+                        mtmd_vision::convert_matrix(fin, ggml_nelements(t), cur);
+                    } else if (ggml_backend_buffer_is_host(cur->buffer)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {
@@ -4558,6 +4589,10 @@ struct mtmd_model_loader {
                             throw std::runtime_error(mtmd_format("%s: model loading cancelled by progress_callback\n", __func__));
                         }
                     }
+                }
+                if (converted || rejected) {
+                    LOG_INF("%s: Qwen3VL matrices converted to F16: %zu, kept in BF16: %zu\n",
+                            __func__, converted, rejected);
                 }
                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
             } else {
