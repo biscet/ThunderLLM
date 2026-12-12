@@ -8,6 +8,7 @@ This repository is released under GPL-3.0 from 2.0.0 on (see `LICENSE` in the re
 
 | 文件 / File | 来源 / Source | 许可 / License | 许可原文 / License text |
 |---|---|---|---|
+| Perplexity protocol v4 conversion and tests, independent Decision evaluation in `src/` and `tools/server/`, CUDA D72 dispatch and Qwen3VL support in `tools/mtmd/` | [mistrjirka/llama.cpp](https://github.com/mistrjirka/llama.cpp/tree/9af35ec5abb6ebd23fe8356a2796411f59f440be) ([port notes](../research/validation/volta-vision-decision.md)) | MIT | `licenses/LICENSE-llama.cpp` |
 | `ggml/src/ggml-cuda/fused-expert.cu`, `fused-expert.cuh` | [Strata-AC922] `src/kernels/cuda/fused_expert.cu` | MIT | `licenses/LICENSE-strata` |
 | `ggml/src/ggml-cuda/lightning-indexer.cu` (Volta scoring path) | [Strata-AC922] `src/kernels/cuda/qsa_select.cu` (`scores_volta_kernel`) | MIT | `licenses/LICENSE-strata` |
 | `ggml/src/ggml-cuda/qsa.cu` (top-k, decode and prompt attention kernels) | [Strata] `src/kernels/cuda/qsa_select.cu`, `qsa_decode_attn.cu`, `qsa_prompt_attn.cu` | MIT | `licenses/LICENSE-strata` |
