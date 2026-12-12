@@ -333,6 +333,10 @@ struct llama_memory_hybrid_idx::kpool_layout {
 
         std::vector<int32_t>  slots;
 
+        // Host inputs for complete pools. The slots above already hold pool_cells.
+        mutable std::vector<int32_t>   input_idxs;
+        mutable std::vector<llama_pos> input_ends;
+
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
 
@@ -864,6 +868,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
     uint32_t n_pool_pad  = 1;
     uint32_t n_new       = 0;
+    uint32_t first_new   = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
     bool     cache_safe  = true;
 };
@@ -927,6 +932,10 @@ void kpool_seq_update(llama_memory_hybrid_idx::kpool_layout::seq & sq, const lla
         }
         sq.pools.resize(n_pool_keep);
         sq.slots.resize(std::min(sq.slots.size(), n_pool_keep));
+        if (sq.input_ends.size() > n_pool_keep) {
+            sq.input_ends.resize(n_pool_keep);
+            sq.input_idxs.resize(n_pool_keep*kpool);
+        }
         sq.j_next = sq.pools.empty() ? 0 : sq.pools.back() + kpool;
         sq.cells.resize(n_keep);
 
@@ -2121,6 +2130,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     st.n_pool_pad  = mem->kpool_n_pool(lay.n_pool_real, full);
     st.cache_safe  = lay.cache_safe;
     st.n_new       = 0;
+    st.first_new   = st.n_pool_real;
     if (++st.generation == 0) {
         std::fill(st.is_new.begin(),  st.is_new.end(),  0);
         std::fill(st.rep_gen.begin(), st.rep_gen.end(), 0);
@@ -2139,6 +2149,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         if (st.rep_gen[rep] != st.generation) {
             st.rep_gen[rep] = st.generation;
             st.is_new[pool_start[s] + k] = st.generation;
+            st.first_new = std::min(st.first_new, pool_start[s] + (uint32_t) k);
             ++st.n_new;
         }
     };
@@ -2343,8 +2354,11 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // pools are laid out per sequence
     std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
-    std::vector<llama_pos> pool_end;
-    pool_end.reserve(n_pool);
+    const auto & single = lay.seqs[0];
+    const bool reuse = ks && by_order && st.cache_safe && mem->get_idx_cells()->get_n_seq_max() == 1 &&
+        ubatch->n_seqs_unq == 1 && ubatch->seq_id_unq[0] == 0 && single.pools.size() == st.n_pool_real;
+    std::vector<llama_pos> local_end;
+    auto & pool_end = reuse ? single.input_ends : local_end;
 
     int32_t * pcell = (int32_t *) pool_cells->data;
     int32_t * pidx  = (int32_t *) pool_idxs->data;
@@ -2356,14 +2370,25 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         std::fill(npos, npos + 4*n_new_g, 0);
     }
 
+    // A graph rebuild can replace or recycle the input buffers. Always populate this graph's copy.
+    const size_t prefix = std::min<size_t>(pool_end.size(), st.first_new);
+    if (reuse) {
+        pool_end.resize(prefix);
+        single.input_idxs.resize(prefix*kpool);
+        std::copy_n(single.slots.begin(), prefix, pcell);
+        std::copy(single.input_idxs.begin(), single.input_idxs.end(), pidx);
+    } else {
+        pool_end.reserve(n_pool);
+    }
+
     uint32_t i_new = 0;
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
         const auto & sq = lay.seqs[s];
-        seq_pool_start[s] = (uint32_t) pool_end.size();
+        seq_pool_start[s] = s == 0 ? 0 : (uint32_t) pool_end.size();
 
         const bool inert = n_stream_kv > 1 && !seq_in_ub[s];
 
-        for (size_t pi = 0; pi < sq.pools.size(); ++pi) {
+        for (size_t pi = s == 0 ? prefix : 0; pi < sq.pools.size(); ++pi) {
             const uint32_t j  = sq.pools[pi];
             const uint32_t ip = (uint32_t) pool_end.size();
             GGML_ASSERT(ip + 1 < n_pool);
@@ -2401,6 +2426,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
     GGML_ASSERT(i_new == n_new);
+    if (reuse && prefix < pool_end.size()) {
+        single.input_idxs.insert(single.input_idxs.end(), pidx + prefix*kpool, pidx + pool_end.size()*kpool);
+    }
 
     if (ks) {
 
