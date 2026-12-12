@@ -375,6 +375,49 @@ def test_systemone_d1_parallel():
             assert_answers_close(a[qid], b[qid], 1e-6)
 
 
+@pytest.mark.parametrize("pack", [None, "0", "1"])
+def test_systemone_independent_decisions(monkeypatch, pack):
+    global server
+    if pack is None:
+        monkeypatch.delenv("LLAMA_NONCAUSAL_PACK_EQUAL", raising=False)
+    else:
+        monkeypatch.setenv("LLAMA_NONCAUSAL_PACK_EQUAL", pack)
+    server = ServerPreset.tinydecision("vllm-d3")
+    server.n_slots = 4
+    server.start()
+
+    def decide(questions):
+        res = server.make_request("POST", "/v1/systemone", data={
+            "state": "red green blue gold",
+            "questions": questions,
+        })
+        assert res.status_code == 200
+        assert res.body["usage"]["output_tokens"] == 0
+        return res.body
+
+    # Three equal lengths and one longer prompt. Interleave them and
+    # reverse the order to exercise slot reuse without prefix sharing.
+    questions = {
+        key: {"type": "choice", "instructions": text, "criteria": {"red": "red", "blue": "blue"}}
+        for key, text in [("a", "Pick the first color"), ("b", "Pick the third color"),
+                          ("c", "Pick the final color"), ("d", "Pick the other color")]
+    }
+    single = {k: decide({k: q}) for k, q in questions.items()}
+    lengths = [res["usage"]["input_tokens"] for res in single.values()]
+    assert lengths[0] == lengths[2] == lengths[3] != lengths[1]
+    for order in ("acdb", "bdca", "adcb"):
+        result = decide({k: questions[k] for k in order})
+        assert result["usage"]["input_tokens"] == sum(lengths)
+        for k in order:
+            actual = result["answers"][k]
+            expected = single[k]["answers"][k]
+            if pack == "1":
+                assert actual["choice"] == expected["choice"]
+                assert_answers_close(actual, expected, 5e-4)
+            else:
+                assert actual == expected
+
+
 def test_systemone_noncausal_parallel():
     global server
     server = ServerPreset.tinydecision("vllm-d3")

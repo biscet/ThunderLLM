@@ -549,6 +549,25 @@ static std::string escaped(const std::string & name) {
     return "<\xC2\xA6" + name + "\xC2\xA6>";
 }
 
+static void test_decision_isolation(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_PPLX_DECIDER;
+    t.assert_true("legacy causal prefix", ctx.can_share_prompt());
+    ctx.independent_noncausal = true;
+    t.assert_true("unversioned noncausal prefix", !ctx.can_share_prompt());
+    ctx.pplx_protocol_v4 = true;
+    t.assert_true("v4 prefix", !ctx.can_share_prompt());
+    ctx.type = COMMON_DECISION_TYPE_VLLM_D3;
+    t.assert_true("D3 prefix", !ctx.can_share_prompt());
+
+    server_task task(SERVER_TASK_TYPE_DECISION);
+    t.assert_true("ordinary decision", !task.is_stateless());
+    task.decision.stateless = true;
+    t.assert_true("independent decision", task.is_stateless());
+    task.type = SERVER_TASK_TYPE_COMPLETION;
+    t.assert_true("chat still stateful", !task.is_stateless());
+}
+
 static void test_decision_escape(testing & t) {
     t.test("cases", [](testing & t) {
         const std::vector<std::pair<std::string, std::string>> cases = {
@@ -956,6 +975,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_pipe",   test_server_pipe);
+    t.test("decision_isolation", test_decision_isolation);
     t.test("decision_escape", test_decision_escape);
     t.test("rerank_template", test_rerank_template);
     t.test("decision_class_scores", test_decision_class_scores);

@@ -1,3 +1,6 @@
+// Noncausal Decision support adapted from mistrjirka/llama.cpp 263ec08 and 55a3197.
+// MIT license in licenses/LICENSE-llama.cpp.
+
 #pragma once
 
 #include "common.h"
@@ -216,6 +219,8 @@ struct server_task {
         int32_t                  pointer = -1;
         // if set, the prompt must be the only sequence of its batch
         bool                     no_batching = false;
+        bool                     stateless   = false; // question-dependent context; never reuse it
+        bool                     pack_equal  = false; // complete independent equal-length decision sequences
 
         // if set, the outputs are the pooled embeddings of the sequence, one score per class
         bool                     pooled = false;
@@ -347,7 +352,8 @@ struct server_task {
 
     // embedding and rerank tasks always process their whole prompt, their state is never reused
     bool is_stateless() const {
-        return type == SERVER_TASK_TYPE_EMBEDDING || type == SERVER_TASK_TYPE_RERANK;
+        return type == SERVER_TASK_TYPE_EMBEDDING || type == SERVER_TASK_TYPE_RERANK ||
+               (type == SERVER_TASK_TYPE_DECISION && decision.stateless);
     }
 };
 

@@ -1,3 +1,6 @@
+// Equal-length Decision packing adapted from mistrjirka/llama.cpp b6186f8 and 55a3197.
+// MIT license in licenses/LICENSE-llama.cpp.
+
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -7,6 +10,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-decision.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -3633,6 +3638,41 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// split_equal must be able to consume the entire noncausal batch in one
+// pass. Check sequence order as well as length for non-unified KV streams.
+static bool llama_can_pack_decisions(const llama_batch_ext & batch, const llama_memory_i & mem, uint32_t outputs) {
+    struct seq_state {
+        uint32_t count = 0;
+        llama_pos last = -1;
+        bool complete = false;
+    };
+    std::unordered_map<llama_seq_id, seq_state> seqs;
+    llama_seq_id previous = -1;
+    for (const auto & t : batch.tokens) {
+        if (t.seq_ids.size() != 1 || t.decision_order || t.decision_group ||
+                t.has_state || t.embd_row >= 0 || t.state_row >= 0) {
+            return false;
+        }
+        const llama_seq_id id = *t.seq_ids.begin();
+        auto & seq = seqs[id];
+        if (!seq.count) {
+            if ((previous >= 0 && id != previous + 1) || t.pos[0] != 0 || mem.seq_pos_max(id) >= 0) {
+                return false;
+            }
+            previous = id;
+        }
+        if (seq.complete || t.pos[0] < seq.last) {
+            return false;
+        }
+        ++seq.count;
+        seq.last = t.pos[0];
+        seq.complete = t.output;
+    }
+    return seqs.size() == outputs && std::all_of(seqs.begin(), seqs.end(), [&](const auto & item) {
+        return item.second.complete && item.second.count == seqs.begin()->second.count;
+    });
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -3753,10 +3793,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 model.hparams.f_max_alibi_bias == 0.0f);
     }
 
+    bool pack_decisions = !cparams.causal_attn && !output_all && n_outputs_all > 1 &&
+        model.arch == LLM_ARCH_QWEN35 && !hparams.causal_attn && !has_samplers &&
+        cparams.n_rs_seq == 0 && n_tokens_all <= cparams.n_ubatch &&
+        dynamic_cast<llama_memory_hybrid *>(memory.get()) && llama_pack_equal_enabled() &&
+        llama_independent_decision(&model) && llama_can_pack_decisions(batch_inp, *memory, n_outputs_all);
+
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all && !pack_decisions);
+        if (pack_decisions) {
+            // No computation has started. Retry with split_seq if the allocator
+            // could not preserve every complete, independent sequence.
+            if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS ||
+                    mctx->get_ubatch().n_tokens != n_tokens_all ||
+                    mctx->get_ubatch().n_seqs_unq != n_outputs_all ||
+                    !mctx->get_ubatch().equal_seqs()) {
+                pack_decisions = false;
+                mctx.reset();
+                continue;
+            }
+            LLAMA_LOG_DEBUG("%s: packed %u independent decisions, %u tokens\n", __func__, n_outputs_all, n_tokens_all);
+        }
         if (!mctx) {
             return -2;
         }
