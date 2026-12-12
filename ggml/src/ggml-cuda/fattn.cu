@@ -1,6 +1,10 @@
+// D72 vision dispatch adapted from mistrjirka/llama.cpp ab514de and 9af35ec.
+// MIT license in licenses/LICENSE-llama.cpp.
+
 #include <cstdlib>
 #include <cstring>
 #include "common.cuh"
+#include "vision.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-sm70-d256.cuh"
@@ -729,6 +733,33 @@ static bool ggml_cuda_flash_attn_ext_mma_f16_volta_fits(const int device, const 
         ggml_cuda_info().devices[device].smpbo;
 }
 
+// Only Qwen3VL opts into the internally padded 80-wide MMA tiles.
+// A text graph with identical dimensions keeps its regular dispatch.
+static bool ggml_cuda_vision_d72_supported(int cc, const ggml_tensor * dst) {
+    if (!ggml_flash_attn_ext_get_vision(dst)) {
+        return false;
+    }
+    const int d72_mode = ggml_cuda_vision_d72_mode(cc);
+    const auto * Q = dst->src[0];
+    const auto * K = dst->src[1];
+    const auto * V = dst->src[2];
+    const auto d72_aligned = [](const ggml_tensor * t) {
+        return t->nb[0] == ggml_type_size(t->type) &&
+            t->nb[1] % 16 == 0 && t->nb[2] % 16 == 0 && t->nb[3] % 16 == 0 &&
+            t->view_offs % 16 == 0;
+    };
+    return
+        d72_mode != 0 && Q->ne[0] == 72 && K->ne[0] == 72 && V->ne[0] == 72 &&
+        Q->type == GGML_TYPE_F32 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+        d72_aligned(Q) && d72_aligned(K) && d72_aligned(V) &&
+        Q->ne[1] >= 128 && Q->ne[1] == K->ne[1] && V->ne[1] == K->ne[1] &&
+        Q->ne[2] == 16 && K->ne[2] == 16 && V->ne[2] == 16 &&
+        (Q->ne[3] == 1 || (d72_mode == 2 && Q->ne[3] >= 2 && Q->ne[3] <= 4)) &&
+        K->ne[3] == Q->ne[3] && V->ne[3] == Q->ne[3] &&
+        !dst->src[3] && !dst->src[4] && !dst->src[5] && !ggml_flash_attn_ext_has_indexed_bias(dst) &&
+        ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f;
+}
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -922,7 +953,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         gqa_ratio_eff *= 2;
     }
 
-    if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+    if (volta_mma_available(cc) && Q->ne[0] != 40 &&
+            (Q->ne[0] != 72 || ggml_cuda_vision_d72_supported(cc, dst))) {
         if (can_use_vector_kernel && Q->ne[1] * gqa_ratio_eff <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }

@@ -9491,6 +9491,9 @@ struct test_flash_attn_ext : public test_case {
         }
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
+        if (hsk == 72 && hsv == 72 && nh == 16 && !mask && !sinks && nb == kv) {
+            ggml_flash_attn_ext_set_vision(out, true);
+        }
         ggml_flash_attn_ext_add_sinks(out, s);
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
         ggml_prec_set_acc(out, prec);
@@ -14300,6 +14303,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
     }
+
+    // Native D72 Volta vision attention: complete and partial tiles, with
+    // both dense and head/position-permuted Q/K/V layouts. Run with
+    // GGML_CUDA_VOLTA_D72_FA=2 to exercise the opt-in MMA route.
+    for (int64_t n : {129, 511, 1024}) {
+        for (auto perm : {std::array<int32_t, 4>{0, 1, 2, 3}, std::array<int32_t, 4>{0, 2, 1, 3}}) {
+            test_cases.emplace_back(new test_flash_attn_ext(72, 72, 16, {1, 1}, n, n, false, false, 0, 0,
+                        GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, perm, false));
+        }
+    }
+
+    test_cases.emplace_back(new test_flash_attn_ext(72, 72, 16, {1, 4}, 256, 256, false, false, 0, 0,
+                GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
 
     return test_cases;
 }
