@@ -6,6 +6,7 @@
 - [Model Improvement Lab](https://github.com/biscet/Model-Improvement-Lab#evaluate-a-draft) compares token sequences, draft acceptance and latency.
 - [Native probes](probes/README.md) check logits, recurrent state, long-context attention and top-1 selection.
 - [Runtime checks](validation/README.md) cover the local build and client integrations.
+- [Qwen4 QSA pool reuse](validation/qwen4-qsa.md) compares host preparation, GPU transfers and paired generation rates at 8K, 128K and 256K.
 
 ## Paired measurements
 

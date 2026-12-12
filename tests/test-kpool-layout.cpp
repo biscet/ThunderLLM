@@ -596,10 +596,10 @@ static bool logits_match(kpool_case & tc, kpool_case & ref, const char * what) {
 
 
 
-static test_status test_states(const common_params & params, llama_model * model) {
+static test_status test_states(const common_params & params, llama_model * model, bool single = false) {
     kpool_case tc;
     test_status res = test_status::SKIP;
-    if (!make_case(tc, params, model, "states", 2, true, res)) {
+    if (!make_case(tc, params, model, single ? "single-states" : "states", single ? 1 : 2, true, res)) {
         return res;
     }
 
@@ -653,6 +653,24 @@ static test_status test_states(const common_params & params, llama_model * model
         return test_status::FAIL;
     }
 
+
+    if (single) {
+        std::vector<uint8_t> saved(llama_state_seq_get_size(tc.ctx.get(), 0));
+        if (saved.empty() || llama_state_seq_get_data(tc.ctx.get(), saved.data(), saved.size(), 0) != saved.size()) {
+            return test_status::FAIL;
+        }
+        // Reuse the slot, then restore across a pool boundary with a different batch shape.
+        llama_memory_clear(tc.mem_i(), true);
+        const auto tail = tc.toks(6, p_cont, p_cont + kpool + 2);
+        if (!tc.decode_toks(0, 0, tc.toks(3, 0, p_cont + kpool), "slot reuse") ||
+            llama_state_seq_set_data(tc.ctx.get(), saved.data(), saved.size(), 0) != saved.size() ||
+            !tc.check_edit("single restore", 0) ||
+            !tc.decode_toks(0, p_cont, tail, "restored tail") || !ref.decode_toks(0, p_cont, tail, "restored tail") ||
+            !logits_match(tc, ref, "restored tail")) {
+            return test_status::FAIL;
+        }
+        return test_status::PASS;
+    }
 
     if (!llama_memory_seq_rm(tc.mem_i(), 1, -1, -1)) {
         LOG_ERR("%s: clearing sequence 1 failed\n", __func__);
@@ -775,7 +793,7 @@ static test_results run_tests_for_model(const std::string & model_path, const co
     res.shared  = test_shared(params, model);
     res.many    = test_many(params, model);
     res.grain   = test_grain(params, model);
-    res.states  = test_states(params, model);
+    res.states  = merge_status(test_states(params, model), test_states(params, model, true));
     res.copy    = test_copy_streams(params, model);
     return res;
 }
