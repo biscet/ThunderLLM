@@ -1155,6 +1155,7 @@ struct mtmd_model {
     // runtime requirements declared by the model, applied by mtmd_subcontext
     int max_nodes        = 8192;
     bool vision_d72 = false;
+    bool small_image_batch = false;
     bool flash_attn_auto = true; // false: MTMD_FLASH_ATTN_TYPE_AUTO resolves to disabled
 
     // weights
