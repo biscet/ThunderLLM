@@ -1724,6 +1724,7 @@ void llm_graph_result::reset() {
 
     t_logits_topk     = nullptr;
     t_logits_topk_ids = nullptr;
+    t_logits_sum      = nullptr;
 
     t_draft_top1 = nullptr;
     t_draft_ptop = nullptr;
@@ -1800,7 +1801,7 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     for (auto * tensor : t_sampling_all) {
         if (tensor != nullptr) { ggml_set_output(tensor); }
     }
-    for (auto * tensor : { t_logits_topk, t_logits_topk_ids, t_draft_top1, t_draft_ptop }) {
+    for (auto * tensor : { t_logits_topk, t_logits_topk_ids, t_logits_sum, t_draft_top1, t_draft_ptop }) {
         if (tensor != nullptr) {
             ggml_set_output(tensor);
         }
@@ -5453,6 +5454,13 @@ void llm_graph_context::build_logits_topk() const {
 
     ggml_build_forward_expand(gf, ids);
     ggml_build_forward_expand(gf, vals);
+
+    // A non-finite logit may be absent from top-k. Check the original rows too.
+    if (cparams.logits_topk_check_finite && n_rows > 1 && n_rows <= 16) {
+        res->t_logits_sum = ggml_sum_rows(ctx0, res->t_logits);
+        cb(res->t_logits_sum, "logits_sum", -1);
+        ggml_build_forward_expand(gf, res->t_logits_sum);
+    }
 }
 
 void llm_graph_context::build_logits() const {

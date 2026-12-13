@@ -3,11 +3,13 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-ple-reader.h"
+#include "llama-qsa.h"
 
 #include "ggml-alloc.h"
 
 #include <algorithm>
 #include <cinttypes>
+#include <tuple>
 
 
 
@@ -966,7 +968,10 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->set_input_kring(k_ring_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, nullptr, tail_idxs, nullptr, false, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos, pool_rng);
+                              ubatch, new_pool_pos, pool_rng, all_ids ? 0 : n_linear);
+        if (all_ids && all_ids->buffer) {
+            llama_qsa_select_all(pool_rng, pool_idxs, tail_idxs, all_ids);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -985,6 +990,8 @@ public:
 
         res &= n_kv               == mctx->get_attn()->get_n_kv();
         res &= n_new              == mctx->get_n_kpool_new();
+        // A longer identity prefix can still use the current graph's shorter one.
+        res &= n_linear == 0 || n_linear <= mctx->get_n_kpool_linear();
 
         return res;
     }
@@ -992,15 +999,19 @@ public:
     ggml_tensor * k_ring_idxs   = nullptr;
     ggml_tensor * pool_cells    = nullptr;
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, -1 for the padded blocks
+    ggml_tensor * sel_cells     = nullptr;
+    ggml_tensor * sel_idxs      = nullptr;
     ggml_tensor * pool_rng      = nullptr;
     ggml_tensor * tail_idxs     = nullptr;
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   raw-key ring rows of the members of the blocks pooled this ubatch
     ggml_tensor * new_pool_rep  = nullptr;
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * all_ids       = nullptr;
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
+    uint32_t n_linear = 0;
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
 };
@@ -1031,10 +1042,22 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->pool_rng);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
+    // Generate the verified identity prefix once per graph. Upload the remaining rows,
+    // including every padded sentinel, from the normal host inputs.
+    inp->n_linear  = n_tokens < QSA_SEL_POOL_MIN_TOKENS ? mctx_hyb->get_n_kpool_linear() : 0;
+    std::tie(inp->sel_cells, inp->sel_idxs) = llama_qsa_linear_inputs(ctx0, inp->pool_cells, inp->pool_idxs, inp->n_linear);
+
     inp->n_kv  = mctx_hyb->get_attn()->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+    // The last pool is padding. If every real pool fits, QSA emits all visible members
+    // in pool order, followed by the tail. Share these exact IDs across the layers.
+    if (n_tokens <= 4 && n_pool - 1 <= hparams.indexer_top_k / kpool) {
+        inp->all_ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_sel, n_tokens);
+        ggml_set_input(inp->all_ids);
+        ggml_set_name(inp->all_ids, "kpool_inp_all_ids");
+    }
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1096,6 +1119,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their slots, then let the selection read all n_pool of them in place through
     // pool_cells. The scatter is expanded first, so it runs before the selection.
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    if (inp_kpool->all_ids) {
+        return inp_kpool->all_ids;
+    }
     ggml_tensor * pooled = kpool_cache.pooled_table();
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
@@ -1113,13 +1139,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
 
 
-        ggml_tensor * pools = ggml_qsa_select_pool(ctx0, q, pooled, inp_kpool->pool_cells, inp_kpool->pool_rng,
+        ggml_tensor * pools = ggml_qsa_select_pool(ctx0, q, pooled, inp_kpool->sel_cells, inp_kpool->pool_rng,
                 1.0f/sqrtf((float) idx_dim), (int32_t) n_top_pool, -1);
         cb(pools, "indexer_sel_pool", il);
-        ids = ggml_qsa_expand(ctx0, pools, inp_kpool->pool_idxs, inp_kpool->tail_idxs, -1);
+        ids = ggml_qsa_expand(ctx0, pools, inp_kpool->sel_idxs, inp_kpool->tail_idxs, -1);
     } else {
 
-        ids = ggml_qsa_select(ctx0, q, pooled, inp_kpool->pool_cells, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+        ids = ggml_qsa_select(ctx0, q, pooled, inp_kpool->sel_cells, inp_kpool->sel_idxs, inp_kpool->tail_idxs,
                 inp_kpool->pool_rng, 1.0f/sqrtf((float) idx_dim), (int32_t) n_top_pool, -1);
     }
     GGML_ASSERT(ids->ne[0] == inp_kpool->n_sel);

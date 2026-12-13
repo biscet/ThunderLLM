@@ -74,6 +74,7 @@ struct llama_cparams {
     int32_t logits_topk_shard_off[LLAMA_MAX_DEVICES] = {0};
 
     bool    logits_topk_active = false;
+    bool    logits_topk_check_finite = false;
 
 
 

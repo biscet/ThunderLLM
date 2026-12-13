@@ -12,6 +12,7 @@
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
 #include "llama-decision.h"
+#include "llama-checked-topk.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1555,7 +1556,37 @@ float * llama_context::get_logits_ith(int32_t i) {
     }
 }
 
+bool llama_context::try_checked_topk(int32_t k) {
+    if (model.arch != LLM_ARCH_QWEN4EXP || model.split_mode() != LLAMA_SPLIT_MODE_NONE ||
+            cparams.n_seq_max != 1 || cparams.logits_topk_only || model.devices.empty() ||
+            k <= 0 || k >= 64 || cparams.logits_topk > 64 || model.vocab.n_tokens() <= 1024) {
+        return false;
+    }
+    const auto device = model.devices.front().dev;
+    const auto reg = device ? ggml_backend_dev_backend_reg(device) : nullptr;
+    if (!reg || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+        return false;
+    }
+
+    set_logits_topk(k + 1);
+    checked_topk = k;
+    if (!cparams.logits_topk_check_finite) {
+        cparams.logits_topk_check_finite = true;
+        sched_need_reserve = true;
+    }
+    return true;
+}
+
+bool llama_try_checked_topk(llama_context * ctx, int32_t k) {
+    return ctx->try_checked_topk(k);
+}
+
+bool llama_has_checked_topk(const llama_context * ctx) {
+    return ctx->has_checked_topk();
+}
+
 void llama_context::set_logits_topk(int32_t k) {
+    checked_topk = 0;
     const int64_t n_vocab = model.vocab.n_tokens();
 
     k = (int32_t) std::min<int64_t>(std::max<int32_t>(k, 0), n_vocab);
@@ -3871,7 +3902,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const bool logits_host_off = cparams.logits_topk_only ||
         (cparams.logits_topk > 0 && cparams.logits_topk_active && n_outputs_all > 1 && cparams.n_seq_max == 1);
-    logits_full = !logits_host_off;
+    logits_full = !logits_host_off || checked_topk > 0;
 
 
     outputs_ready       = false;
@@ -3953,8 +3984,36 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             t_embd = res->get_embd_pooled();
         }
 
+        // Keep full rows for multiple microbatches or a graph without the check.
+        // Decide before returning from extract_outputs, while the graph still owns the original logits.
+        bool copied_topk = false;
+        if (checked_topk > 0 && !use_pipeline && n_outputs > 1 && (uint32_t) n_outputs == n_outputs_all &&
+                res->t_logits_sum && res->t_logits_topk && res->t_logits_topk_ids && topk_logits.data &&
+                n_outputs <= 16 && cparams.logits_topk_shards == 1) {
+            float sums[16];
+            const int32_t count = cparams.logits_topk;
+            const size_t rows = (size_t) n_outputs*count;
+            GGML_ASSERT(rows <= topk_logits.size && rows <= topk_ids.size);
+            auto copy = [&](ggml_tensor * src, void * dst, size_t size) {
+                auto * backend = ggml_backend_sched_get_tensor_backend(sched_res, src);
+                post_tensor_get_async(sched_res, backend, src, dst, 0, size);
+            };
+            copy(res->t_logits_sum, sums, n_outputs*sizeof(float));
+            copy(res->t_logits_topk, topk_logits.data, rows*sizeof(float));
+            copy(res->t_logits_topk_ids, topk_ids.data, rows*sizeof(int32_t));
+            ggml_backend_sched_synchronize(sched_res);
+            copied_topk = true;
+            logits_full = false;
+            for (int32_t row = 0; row < n_outputs; ++row) {
+                if (!llama_topk_row_is_unique(topk_logits.data + row*count, count, checked_topk, sums[row])) {
+                    logits_full = true;
+                    break;
+                }
+            }
+        }
+
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers) && !logits_host_off) {
+        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers) && logits_full) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_res, t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3970,14 +4029,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // extract the top-k logits
-        if (topk_logits.data && res->t_logits_topk && n_outputs > 0) {
+        if (!copied_topk && topk_logits.data && res->t_logits_topk && n_outputs > 0) {
             const size_t n = (size_t) cparams.logits_topk*cparams.logits_topk_shards;
             GGML_ASSERT((n_outputs_prev + n_outputs)*n <= topk_logits.size);
             ggml_backend_t backend_topk = ggml_backend_sched_get_tensor_backend(sched_res, res->t_logits_topk);
             post_tensor_get_async(sched_res, backend_topk, res->t_logits_topk,     topk_logits.data + n_outputs_prev*n, 0, n_outputs*n*sizeof(float));
             post_tensor_get_async(sched_res, backend_topk, res->t_logits_topk_ids, topk_ids.data    + n_outputs_prev*n, 0, n_outputs*n*sizeof(int32_t));
 
-            ev_outputs_backend = backend_topk;
+            // Small, single-device verification outputs are consumed on the host immediately.
+            // Finish these copies together without recording a separate output event.
+            const auto device = ggml_backend_get_device(backend_topk);
+            const auto reg = device ? ggml_backend_dev_backend_reg(device) : nullptr;
+            if (logits_host_off && !cparams.logits_topk_only && !use_pipeline && !checked_topk &&
+                    model.arch == LLM_ARCH_QWEN4EXP && model.split_mode() == LLAMA_SPLIT_MODE_NONE &&
+                    cparams.logits_topk_shards == 1 && n_outputs > 1 && n_outputs <= 16 &&
+                    (uint32_t) n_outputs == n_outputs_all && reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
+                ggml_backend_sched_synchronize(sched_res);
+            } else {
+                ev_outputs_backend = backend_topk;
+            }
         }
 
 

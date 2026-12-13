@@ -18,6 +18,8 @@
 #include "lightning-indexer.cuh"
 
 #include <cfloat>
+#include <cstdlib>
+#include <cstring>
 
 #define QSA_HD 256  // head size
 
@@ -1386,7 +1388,7 @@ struct qsa_prompt_smem {
     int   cell[QSA_PROMPT_CH];
 };
 
-template <int QSA_G, ggml_type TK, ggml_type TV>
+template <int QSA_G, ggml_type TK, ggml_type TV, bool warp_vmax = false>
 static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_kernel(
         const float * __restrict__ q, const int64_t s_qh, const int64_t s_qt,
         const qsa_kv kv, const int32_t * __restrict__ ids, const int n_sel, const int n_tps, const float scale_log2,
@@ -1595,7 +1597,19 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
         {
             const int vg = 2*warp + (qp >> 1); // the 32-value scale group of this thread's dims
             float vmax = 1.0f;
-            if constexpr (TV == GGML_TYPE_Q8_0) {
+            if constexpr (warp_vmax) {
+                // Adapt the quad-pair max reduction from NInfer's volta_hmma_q16.cu.
+                // Bit 3 selects the V scale group. The other four bits index
+                // 16 lanes, each with two cells. Keep both MMA chains unchanged.
+                static_assert(CH == 32 && TV == GGML_TYPE_Q8_0, "expected 32 Q8_0 rows");
+                const int c = (lane & 7) + ((lane & 16) >> 1);
+                vmax = fmaxf(0.0f, fmaxf(S.vs[c][vg], S.vs[c + 16][vg]));
+#pragma unroll
+                for (int mask = 1; mask <= 4; mask <<= 1) {
+                    vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, mask));
+                }
+                vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, 16));
+            } else if constexpr (TV == GGML_TYPE_Q8_0) {
                 vmax = 0.0f;
                 for (int c = 0; c < CH; ++c) {
                     vmax = fmaxf(vmax, S.vs[c][vg]);
@@ -1749,15 +1763,30 @@ static void qsa_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     if (prompt) {
         const int smem = (int) sizeof(qsa_prompt_smem<QSA_G, TK, TV>);
+        auto kernel = qsa_attn_prompt_kernel<QSA_G, TK, TV>;
+        if constexpr (QSA_G == 8 && TK == GGML_TYPE_Q8_0 && TV == GGML_TYPE_Q8_0) {
+            static const bool enabled = [] {
+                const char * value = std::getenv("GGML_CUDA_SM70_QSA_VMAX");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            if (enabled && cc == GGML_CUDA_CC_VOLTA) {
+                kernel = qsa_attn_prompt_kernel<QSA_G, TK, TV, true>;
+                static const bool announced = [] {
+                    GGML_LOG_INFO("SM70 QSA HMMA warp V max active (8:1, Q8_0)\n");
+                    return true;
+                }();
+                GGML_UNUSED(announced);
+            }
+        }
         static bool attr_set[GGML_CUDA_MAX_DEVICES] = { false };
         const int device = ggml_cuda_get_device();
         if (!attr_set[device]) {
-            CUDA_CHECK(cudaFuncSetAttribute(qsa_attn_prompt_kernel<QSA_G, TK, TV>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
             attr_set[device] = true;
         }
         const float scale_log2 = 1.4426950408889634f*scale;
         GGML_ASSERT(n_tokens <= 65535);
-        qsa_attn_prompt_kernel<QSA_G, TK, TV><<<dim3((unsigned) n_tokens, (unsigned) n_head_kv), QSA_PROMPT_THREADS, smem, stream>>>(
+        kernel<<<dim3((unsigned) n_tokens, (unsigned) n_head_kv), QSA_PROMPT_THREADS, smem, stream>>>(
             q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale_log2, dst_d, s_dh, s_dt);
     } else {
         const int n_chunks = (n_sel + QSA_CHUNK - 1)/QSA_CHUNK;

@@ -129,6 +129,8 @@ struct llama_context {
     float * get_logits_ith(int32_t i);
 
     void    set_logits_topk(int32_t k);
+    bool    try_checked_topk(int32_t k);
+    bool    has_checked_topk() const { return checked_topk > 0 && !logits_full; }
     void    set_logits_topk_only(bool only);
     void    reserve_if_needed();
     int32_t get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** logits);
@@ -591,6 +593,7 @@ private:
 
 
     bool logits_full = true;
+    int32_t checked_topk = 0;
 
 
 

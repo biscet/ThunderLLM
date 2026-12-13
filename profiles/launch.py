@@ -10,7 +10,7 @@ import shutil
 import subprocess
 
 HERE = Path(__file__).resolve().parent
-PROFILES = ('qwen131k', 'glm98k', 'qwen4-256k', 'qwen4-512k-vision')
+PROFILES = ('qwen131k', 'glm98k', 'qwen4-256k', 'qwen4-512k-vision', 'qwen4-256k-dflash2')
 
 
 def load_profile(name):
@@ -55,6 +55,8 @@ def build_plan(args, profile):
     values = {key: str(getattr(args, key)) for key in profile['artifacts']}
     if 'model_part2' in profile['sha256']:
         model_part2(args.model)
+    if hasattr(args, 'draft_length'):
+        values['draft_length'] = str(args.draft_length)
     values['port'] = str(args.port if args.port is not None else profile['port'])
     if hasattr(args, 'log'):
         logfile = args.log.expanduser().resolve()
@@ -152,6 +154,13 @@ def check_volta_memory(uuid):
         raise ValueError('Qwen4 requires an idle 32 GiB Volta GPU with at least 31 GiB free.')
 
 
+def check_gpu_ple_memory(uuid):
+    free = dict(nvidia_rows(['uuid', 'memory.free']))
+    # 10,986.57 MiB for PLE, plus the CUDA context and a margin for work buffers.
+    if int(free.get(uuid, '0')) < 11500:
+        raise ValueError('The auxiliary GPU needs at least 11500 MiB free for Qwen4 PLE.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest='profile', required=True)
@@ -163,6 +172,9 @@ def main():
         for artifact in profile['artifacts']:
             split = artifact == 'model' and 'model_part2' in profile['sha256']
             sub.add_argument('--' + artifact, required=True, type=split_model_path if split else file_path)
+        if name == 'qwen4-256k-dflash2':
+            sub.add_argument('--draft-length', type=int, choices=(2, 3), default=3,
+                             help='maximum DFlash2 proposals per step (default 3)')
         if name == 'qwen131k':
             sub.add_argument('--log', required=True, type=Path)
         sub.add_argument('--library-dir', type=Path, action='append', default=[])
@@ -188,6 +200,12 @@ def main():
             check_ple_memory(max_swap_bytes=max_swap_bytes)
         env['CUDA_VISIBLE_DEVICES'] = ','.join(selected)
         blocked = {'GGML_CUDA_ENABLE_UNIFIED_MEMORY', 'GGML_CUDA_DEVICES', 'GGML_SCHED_DEBUG', 'NVIDIA_VISIBLE_DEVICES'}
+        if args.profile == 'qwen4-256k-dflash2':
+            check_volta_memory(selected[0])
+            check_gpu_ple_memory(selected[1])
+            # This profile puts the embedding table on CUDA1. The native profiles pin it on the host.
+            blocked.update({'THUNDER_QWEN4_RESIDENT', 'GGML_CUDA_DISABLE_GRAPHS', 'LLAMA_GRAPH_REUSE_DISABLE',
+                            'GGML_CUDA_VOLTA_GRAPH_REPLAY', 'GGML_CUDA_SM70_QSA_VMAX', 'THUNDER_MTP_REUSE_ACCEPTED'})
         inherited = {key: value for key, value in os.environ.items()
                      if key not in blocked and not key.startswith(('LLAMA_ARG_', 'QWEN38_'))}
         os.execve(command[0], command, {**inherited, **env})

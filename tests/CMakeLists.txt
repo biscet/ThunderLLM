@@ -485,5 +485,8 @@ if (GGML_CUDA)
     target_link_libraries(test-cuda-host-register PRIVATE CUDA::cudart)
 endif()
 
+llama_build_and_test(test-qsa-inputs.cpp LABEL behavior LINK ggml)
+target_include_directories(test-qsa-inputs PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 llama_build_and_test(test-sched-select.cpp LINK ggml)
 set_tests_properties(test-sched-select PROPERTIES SKIP_RETURN_CODE 77)

@@ -1159,6 +1159,7 @@ public:
 
     ggml_tensor * t_logits_topk     = nullptr;
     ggml_tensor * t_logits_topk_ids = nullptr;
+    ggml_tensor * t_logits_sum      = nullptr;
 
 
 

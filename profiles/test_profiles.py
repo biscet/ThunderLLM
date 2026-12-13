@@ -53,6 +53,27 @@ class ProfileTests(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index('--mmproj-device') + 1], 'CUDA1')
                     self.assertEqual(cmd[cmd.index('--spec-draft-n-max') + 1], '5')
                     self.assertEqual(len([k for k in env if k.startswith('QWEN38_')]), 8)
+                elif name == 'qwen4-256k-dflash2':
+                    for key, expected in {
+                        '--device': 'CUDA0', '--fit': 'off', '--gpu-layers': 'all', '--lazy-mode': 'off',
+                        '--override-tensor': '^per_layer_token_embd[.]weight$=CUDA1,^token_embd[.]weight$=CUDA0',
+                        '--ctx-size': '262656', '--cache-type-k': 'q8_0', '--cache-type-v': 'q8_0',
+                        '--spec-type': 'draft-dflash', '--spec-draft-n-max': '3', '--spec-draft-device': 'CUDA0',
+                        '--spec-draft-model': str((folder / 'sample draft').resolve()),
+                        '--spec-draft-ngl': 'all', '--spec-draft-override-tensor': '.*=CUDA0',
+                        '--spec-draft-type-k': 'q8_0', '--spec-draft-type-v': 'q8_0', '--spec-draft-sampling': 'greedy',
+                    }.items():
+                        self.assertEqual(cmd[cmd.index(key) + 1], expected)
+                    fast = json.loads(subprocess.check_output([*argv, '--draft-length', '2'], text=True))
+                    expected_cmd = list(cmd)
+                    expected_cmd[cmd.index('--spec-draft-n-max') + 1] = '2'
+                    self.assertEqual(fast['command'], expected_cmd)
+                    self.assertEqual(fast['environment_overrides'], env)
+                    self.assertNotIn('THUNDER_QWEN4_RESIDENT', env)
+                    self.assertEqual(env['GGML_CUDA_SM70_MOE_DOWN'], '1')
+                    self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '7,3')
+                    self.assertEqual(spec['compute_capabilities'], ['7.0', '8.6'])
+                    self.assertEqual(set(spec['sha256']), {'model','model_part2','draft'})
                 elif name.startswith('qwen4-'):
                     vision = name == 'qwen4-512k-vision'
                     if vision:
@@ -135,6 +156,14 @@ class ProfileTests(unittest.TestCase):
         launch.check_volta_memory('primary')
         with self.assertRaisesRegex(ValueError, '31 GiB free'):
             launch.check_volta_memory('small')
+
+    @patch('launch.nvidia_rows')
+    def test_auxiliary_ple_memory(self, rows):
+        rows.return_value = [['aux', '12000'], ['small', '11000']]
+        launch.check_gpu_ple_memory('aux')
+        for device in ('small', 'missing'):
+            with self.assertRaisesRegex(ValueError, '11500 MiB'):
+                launch.check_gpu_ple_memory(device)
 
     def test_host_memory_and_swap(self):
         with tempfile.TemporaryDirectory() as work:

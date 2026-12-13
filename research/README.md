@@ -6,6 +6,8 @@
 - [Model Improvement Lab](https://github.com/biscet/Model-Improvement-Lab#evaluate-a-draft) compares token sequences, draft acceptance and latency.
 - [Native probes](probes/README.md) check logits, recurrent state, long-context attention and top-1 selection.
 - [Runtime checks](validation/README.md) cover the local build and client integrations.
+- [Qwen4 MTP-3 decode](validation/qwen4-decode.md) compares checked GPU sampling and QSA input preparation through 512K with token-level replay.
+- [DFlash2 and Volta](validation/volta-dflash2.md) covers the 256K text profile, optional CUDA paths and a separate FP8 experiment.
 - [Qwen4 QSA pool reuse](validation/qwen4-qsa.md) compares host preparation, GPU transfers and paired generation rates at 8K, 128K and 256K.
 - [Volta Vision and Decision](validation/volta-vision-decision.md) compares Qwen4 output tokens, image latency, memory and independent Decision results on CUDA.
 

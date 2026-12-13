@@ -7918,7 +7918,7 @@ static bool ggml_cuda_graph_debug_enabled() {
 
 
 
-static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * has_staging) {
+static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * has_staging, bool * direct_replay) {
 
     bool use_cuda_graph = true;
     *has_staging = false;
@@ -7934,8 +7934,10 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * has_s
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-
-
+            // Expert stores can change their staging policy without rebuilding the graph.
+            if (*direct_replay && (!node->src[0]->buffer || !ggml_backend_buft_is_cuda(node->src[0]->buffer->buft))) {
+                *direct_replay = false;
+            }
             if (ggml_cuda_expert_mmid_stages(node, cc)) {
                 *has_staging = true;
             }
@@ -8003,8 +8005,23 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
 
 
 
-static size_t ggml_cuda_graph_identity(const ggml_cgraph * cgraph, bool has_staging) {
-    return ((size_t) cgraph->n_nodes << 1) | (has_staging ? 1 : 0);
+static size_t ggml_cuda_graph_identity(const ggml_cgraph * cgraph, bool has_staging, bool direct_replay) {
+    return ((size_t) cgraph->n_nodes << 2) | (has_staging ? 1 : 0) | (direct_replay ? 2 : 0);
+}
+
+// A scheduler UID identifies an unchanged split. Only reuse a fully checked,
+// captured decode graph. The normal launch still refreshes its eviction time.
+static bool ggml_cuda_graph_can_replay(const ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph) {
+    if (cgraph->uid == 0 || cgraph->n_nodes == 0 || ctx->assist || ggml_cuda_routing_trace_device_enabled()) {
+        return false;
+    }
+    const auto it = ctx->cuda_graphs.find(ggml_cuda_graph_get_key(cgraph));
+    if (it == ctx->cuda_graphs.end()) {
+        return false;
+    }
+    const ggml_cuda_graph & graph = *it->second;
+    return graph.is_enabled() && graph.warmup_complete && graph.instance && !graph.has_assist &&
+        graph.uid == cgraph->uid && graph.num_nodes == ggml_cuda_graph_identity(cgraph, false, true);
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, size_t identity) {
@@ -12034,8 +12051,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #ifdef USE_CUDA_GRAPH
 
 
+    static const bool replay_enabled = ggml_cuda_env_flag("GGML_CUDA_VOLTA_GRAPH_REPLAY");
+    bool direct_replay = replay_enabled && !cuda_ctx->graph_uncached &&
+        ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_VOLTA;
     ggml_cuda_graph * graph = nullptr;
-    if (!cuda_ctx->graph_uncached && !ggml_cuda_graph_prefill_sized(cgraph)) {
+    if (direct_replay && ggml_cuda_graph_can_replay(cuda_ctx, cgraph)) {
+        graph_key = ggml_cuda_graph_get_key(cgraph);
+        use_cuda_graph = true;
+        static const bool reported = [] {
+            GGML_LOG_INFO("GGML_CUDA_VOLTA_GRAPH_REPLAY: reused a validated decode graph\n");
+            return true;
+        }();
+        (void) reported;
+    } else if (!cuda_ctx->graph_uncached && !ggml_cuda_graph_prefill_sized(cgraph)) {
         graph_key = ggml_cuda_graph_get_key(cgraph);
 
         ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
@@ -12044,10 +12072,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
     if (graph != nullptr && graph->is_enabled()) {
         bool has_staging = false;
-        const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph, &has_staging);
+        const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph, &has_staging, &direct_replay);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph,
-                ggml_cuda_graph_identity(cgraph, has_staging));
+                ggml_cuda_graph_identity(cgraph, has_staging, direct_replay));
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call

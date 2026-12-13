@@ -26,7 +26,7 @@ Execution requires an idle SM70 GPU with at least 31 GiB free, at least 11900 Mi
 
 ### Verification on SM70
 
-The profile uses batch and microbatch sizes of 2048. It enables `GGML_CUDA_ROUTER_GRID=1` for 1–4 token F32 router projections. Each of the 256 rows has its own CUDA block. The existing fused top-8 selection, expert dispatch and shared gate keep their graph positions. Other profiles leave this switch off. No GGUF files are rewritten.
+The profile uses batch and microbatch sizes of 2048. It enables `GGML_CUDA_ROUTER_GRID=1` for 1–4 token F32 router projections. Each of the 256 rows has its own CUDA block. The existing fused top-8 selection, expert dispatch and shared gate keep their graph positions. The 512K vision and 256K DFlash2 profiles also enable the router grid. No GGUF files are rewritten.
 
 Use a CUDA 12.8 build with `CMAKE_CUDA_ARCHITECTURES=70`, `GGML_CUDA=ON` and `LLAMA_BUILD_TESTS=ON`. From the repository root with a single idle V100 visible and the CUDA libraries on the loader path, run
 
@@ -58,6 +58,20 @@ At 262144 tokens, prompt processing fell from 165.90 s to 126.18 s. A follow-up 
 For the isolated router test both variants used batches of 2048 and identical populated target and draft states. Three repetitions at each depth yielded matching greedy output hashes and acceptance counts. Median decode speed rose by 0.4–1.0% across counting and prose. This is a small gain. Changing batch size can change floating-point results, draft acceptance and free-form text. Synthetic recall and throughput do not establish general model quality.
 
 The full LFUSE reordered graph operations and changed greedy prose even with its combined kernel disabled. Fused 256×8 selection and resident grouping showed no repeatable improvement over the existing backend. Extending Q8_INPLACE to the hyper-connection matrices slowed prompt processing. QFUSE was compared against the same MMVQ path with QPN8 disabled in both runs. QPN8 remained faster. Placing PLE on an RTX 3060 used a second GPU with little change in decode speed. The V100 alone cannot hold the complete PLE and the model even before allocating KV. These alternatives are excluded.
+
+## Qwen4 256K with DFlash2 and GPU-resident PLE
+
+This opt-in text profile uses a V100 32 GiB for inference and an RTX 3060 12 GiB for the per-layer embedding table. Select the V100 first. The launcher checks both UD-Q4_K_M shards and the [DFlash2 Q8_0 draft](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/90c21e219ee542ceaf02bb5e55adaf34688e7c56). It requires 31 GiB and 11,500 MiB of free VRAM respectively.
+
+```sh
+systemd-run --user --scope -p MemorySwapMax=0 \
+  python3 launch.py qwen4-256k-dflash2 --server "$SERVER" --devices "$MAIN_GPU,$AUX_GPU" \
+    --model "$MODEL" --draft "$DRAFT" --execute
+```
+
+Omit `--execute` to print the plan. Use a server built with CUDA support for SM70. The default combines three greedy proposals, Q8_0 KV and the fused top-8 down projection. In the [256K text trials](../research/validation/volta-dflash2.md), `--draft-length 2` gave higher median decode speed. It can change greedy continuations relative to native MTP with three proposals. Use temperature zero to reproduce the measurements. The generic `draft-dflash` argument detects DFlash2 from its selector. Verify 42/42 target and 6/6 draft layers on CUDA0, a 10,986.57 MiB CUDA1 model buffer, zero host weights and KV, and the `SM70 MoE fused top-8 down active` marker. The 512K vision profile uses a different memory layout.
+
+Для текстового профиля 256K укажите сначала V100, затем RTX 3060. Таблица PLE занимает 10 986,57 МиБ на второй карте. Веса модели и черновика, оба кеша KV и эксперты остаются на видеокартах. Перед запуском проверяются SHA-256 обеих частей модели и черновика. Для повторения замеров укажите температуру 0. По умолчанию длина черновика равна трём. С `--draft-length 2` скорость выше, но продолжения могут отличаться.
 
 ## Qwen3.8 27B Q6_K with DFlash2
 

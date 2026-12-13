@@ -8,6 +8,7 @@ This repository is released under GPL-3.0 from 2.0.0 on (see `LICENSE` in the re
 
 | 文件 / File | 来源 / Source | 许可 / License | 许可原文 / License text |
 |---|---|---|---|
+| SM70 MoE projection in `mmvq.cu`, QSA V scale reduction in `qsa.cu`, graph replay in `ggml-cuda.cu`, MTP row reuse in `common/speculative.cpp` and the standalone `volta-kv` experiment | [NInfer Volta](https://github.com/drcain1/ninfer-volta/tree/ccad49ba1236aeff0fc82e5d806bde1aa9250775) ([adaptations](../research/validation/volta-dflash2.md)) | Apache-2.0 | [LICENSE-ninfer-volta](LICENSE-ninfer-volta) |
 | Perplexity protocol v4 conversion and tests, independent Decision evaluation in `src/` and `tools/server/`, CUDA D72 dispatch and Qwen3VL support in `tools/mtmd/` | [mistrjirka/llama.cpp](https://github.com/mistrjirka/llama.cpp/tree/9af35ec5abb6ebd23fe8356a2796411f59f440be) ([port notes](../research/validation/volta-vision-decision.md)) | MIT | `licenses/LICENSE-llama.cpp` |
 | `ggml/src/ggml-cuda/fused-expert.cu`, `fused-expert.cuh` | [Strata-AC922] `src/kernels/cuda/fused_expert.cu` | MIT | `licenses/LICENSE-strata` |
 | `ggml/src/ggml-cuda/lightning-indexer.cu` (Volta scoring path) | [Strata-AC922] `src/kernels/cuda/qsa_select.cu` (`scores_volta_kernel`) | MIT | `licenses/LICENSE-strata` |

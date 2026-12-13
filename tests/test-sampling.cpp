@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "llama.h"
+#include "../src/llama-checked-topk.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -8,6 +9,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -335,9 +338,92 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+static void test_checked_topk() {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float scores[] = {4, 3, 2, 1, 1};
+    GGML_ASSERT( llama_topk_row_is_unique(scores, 5, 3, 11));
+    GGML_ASSERT(!llama_topk_row_is_unique(scores, 5, 4, 11));
+    GGML_ASSERT(!llama_topk_row_is_unique(scores, 3, 3, 11));
+    GGML_ASSERT(!llama_topk_row_is_unique(scores, 5, 3, inf));
+    GGML_ASSERT(!llama_topk_row_is_unique(scores, 5, 3, nan));
+    const float tied[] = {4, 4, 3, 2};
+    const float zero[] = {1, 0.0f, -0.0f};
+    const float unsorted[] = {1, 2, 0};
+    const float hidden[] = {4, 3, 2, 4};
+    const float subnormal[] = {std::numeric_limits<float>::denorm_min(), 0};
+    GGML_ASSERT(!llama_topk_row_is_unique(tied, 4, 3, 13));
+    GGML_ASSERT(!llama_topk_row_is_unique(zero, 3, 2, 1));
+    GGML_ASSERT(!llama_topk_row_is_unique(unsorted, 3, 2, 3));
+    GGML_ASSERT(!llama_topk_row_is_unique(hidden, 4, 2, 13));
+    GGML_ASSERT(!llama_topk_row_is_unique(subnormal, 2, 1, 0));
+
+    // Alternate clear winners and ties. Match the sampler's next draw as well as this one.
+    std::mt19937 rng(31);
+    for (int k : {1, 2, 20, 40, 63}) {
+        auto chain = [k]() {
+            auto * s = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(s, llama_sampler_init_top_k(k));
+            llama_sampler_chain_add(s, llama_sampler_init_top_p(0.9f, 1));
+            llama_sampler_chain_add(s, llama_sampler_init_min_p(0.05f, 1));
+            llama_sampler_chain_add(s, llama_sampler_init_temp(0.65f));
+            llama_sampler_chain_add(s, llama_sampler_init_dist(2311));
+            return s;
+        };
+        auto * control = chain();
+        auto * checked = chain();
+        for (int trial = 0; trial < 100; ++trial) {
+            std::vector<llama_token_data> full(4096);
+            for (int i = 0; i < (int) full.size(); ++i) {
+                full[i] = { i, -(i + 1) / 64.0f, 0.0f };
+            }
+            if (trial % 3 == 1) {
+                full[k].logit = full[k - 1].logit;
+            } else if (trial % 3 == 2) {
+                full[1].logit = full[0].logit;
+            }
+            std::shuffle(full.begin(), full.end(), rng);
+            for (int i = 0; i < (int) full.size(); ++i) {
+                full[i].id = i;
+            }
+            auto shortlist = full;
+            std::partial_sort(shortlist.begin(), shortlist.begin() + 64, shortlist.end(),
+                    [](const llama_token_data & a, const llama_token_data & b) {
+                        return a.logit != b.logit ? a.logit > b.logit : a.id < b.id;
+                    });
+            float top[64];
+            for (int i = 0; i < 64; ++i) {
+                top[i] = shortlist[i].logit;
+            }
+            const bool valid = llama_topk_row_is_unique(top, 64, k, -1.0f);
+            GGML_ASSERT(valid == (trial % 3 == 0));
+            if (valid) {
+                shortlist.resize(64);
+            } else {
+                shortlist = full;
+            }
+            llama_token_data_array a = { full.data(), full.size(), -1, false };
+            llama_token_data_array b = { shortlist.data(), shortlist.size(), -1, valid };
+            llama_sampler_apply(control, &a);
+            llama_sampler_apply(checked, &b);
+            GGML_ASSERT(a.selected == b.selected && a.size == b.size);
+            for (size_t i = 0; i < a.size; ++i) {
+                GGML_ASSERT(a.data[i].id == b.data[i].id && a.data[i].p == b.data[i].p);
+            }
+        }
+        // With k=1, equal tokens alone do not prove equal random state.
+        auto * dist_a = llama_sampler_chain_get(control, llama_sampler_chain_n(control) - 1);
+        auto * dist_b = llama_sampler_chain_get(checked, llama_sampler_chain_n(checked) - 1);
+        GGML_ASSERT(llama_sampler_dist_draw_u(dist_a) == llama_sampler_dist_draw_u(dist_b));
+        llama_sampler_free(control);
+        llama_sampler_free(checked);
+    }
+}
+
 int main(void) {
     ggml_time_init();
 
+    test_checked_topk();
     test_dist_singleton_rng();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);

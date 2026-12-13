@@ -3403,6 +3403,8 @@ struct common_speculative_impl_draft_mtp_v100 : public common_speculative_impl {
 
 
     bool ring_mode = false;
+    bool reuse_accepted = false;
+    bool pending_captured = false;
 
     int32_t n_embd = 0;
 
@@ -3542,6 +3544,9 @@ struct common_speculative_impl_draft_mtp_v100 : public common_speculative_impl {
             llama_set_logits_topk_only(ctx_dft, true);
         }
         SPC_MTP("draft sampling: topk_device=%d ring_mode=%d\n", (int) topk_device, (int) ring_mode);
+        const char * reuse = std::getenv("THUNDER_MTP_REUSE_ACCEPTED");
+        reuse_accepted = reuse && std::strcmp(reuse, "1") == 0 &&
+            n_seq == 1 && !chain_heads && !is_mem_shared;
 
 
 
@@ -3606,6 +3611,7 @@ struct common_speculative_impl_draft_mtp_v100 : public common_speculative_impl {
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
+        pending_captured = false;
         common_sampler_reset(smpls[seq_id].get());
 
 
@@ -3670,6 +3676,7 @@ struct common_speculative_impl_draft_mtp_v100 : public common_speculative_impl {
     }
 
     bool process(const common_batch & batch_in) override {
+        pending_captured = false;
         if (batch_in.size() <= 0) {
             return true;
         }
@@ -3872,6 +3879,7 @@ struct common_speculative_impl_draft_mtp_v100 : public common_speculative_impl {
             SPC_ERR("%s", "failed to capture the pending h rows\n");
             return false;
         }
+        pending_captured = reuse_accepted && any_capture;
 
         return true;
     }
@@ -4278,7 +4286,7 @@ struct common_speculative_impl_draft_mtp_v100 : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
@@ -4289,9 +4297,19 @@ struct common_speculative_impl_draft_mtp_v100 : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
-
-
-
+        // process() has already queued the last row and recorded the read event.
+        // Reuse it only on a full match. A rollback must capture the accepted prefix.
+        const bool same_row = pending_captured && !is_other && n_rows > 1 &&
+            n_accepted == n_rows - 1 && pending_src[seq_id] == verify_h_cols[seq_id][i_h];
+        pending_captured = false;
+        if (same_row) {
+            static const bool reported = [] {
+                LOG_INF("THUNDER_MTP_REUSE_ACCEPTED: reused the verified hidden row\n");
+                return true;
+            }();
+            (void) reported;
+            return;
+        }
         pending_src[seq_id] = verify_h_cols[seq_id][i_h];
 
 

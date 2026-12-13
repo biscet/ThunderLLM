@@ -1,4 +1,5 @@
 #include "src/llama-model.h"
+#include "src/llama-checked-topk.h"
 #include <numeric>
 #include "server-fast-top1.h"
 #include <cstdlib>
@@ -332,6 +333,7 @@ struct server_slot {
 
 
     bool spec_greedy_topk = false;
+    bool spec_checked_topk = false;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -469,6 +471,7 @@ struct server_slot {
         spec_is_replay = false;
         spec_use_rejection = false;
         spec_greedy_topk = false;
+        spec_checked_topk = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -2381,9 +2384,29 @@ private:
                 } else if (slot.spec_greedy_topk) {
                     k = common_sampler_greedy_topk_k(slot.smpl.get());
                 }
-                llama_set_logits_topk(ctx_tgt, k);
-                SLT_DBG(slot, "verification top-k output: k = %d (rejection = %d, greedy top-k = %d)\n",
-                        k, (int) slot.spec_use_rejection, (int) slot.spec_greedy_topk);
+                const auto & sampling = task.params.sampling;
+                // Replaying a checkpoint or a probabilistic draft can require the complete distribution.
+                slot.spec_checked_topk = k == 0 && spec && spec_mtp_draft && !slot.spec_use_rejection &&
+                    (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                    !params_base.speculative.draft.probabilistic &&
+                    std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), [](auto type) {
+                        return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                    }) &&
+                    ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                    (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                        common_speculative_n_max(spec.get()) <= (int32_t) llama_n_rs_seq(ctx_tgt)) &&
+                    params_base.n_parallel == 1 && !use_backend_sampling && !need_pre_sample_logits &&
+                    sampling.top_k > 0 && sampling.temp > 0.0f && sampling.penalty_repeat == 1.0f &&
+                    sampling.penalty_freq == 0.0f && sampling.penalty_present == 0.0f &&
+                    common_speculative_get_synth_probs(spec.get()).empty() &&
+                    common_sampler_sparse_k(slot.smpl.get()) == sampling.top_k &&
+                    llama_try_checked_topk(ctx_tgt, sampling.top_k);
+                if (!slot.spec_checked_topk) {
+                    llama_set_logits_topk(ctx_tgt, k);
+                }
+                SLT_DBG(slot, "verification top-k output: k = %d (rejection = %d, greedy = %d, checked = %d)\n",
+                        slot.spec_checked_topk ? sampling.top_k : k, (int) slot.spec_use_rejection,
+                        (int) slot.spec_greedy_topk, (int) slot.spec_checked_topk);
             }
         } else {
             slot.smpl.reset();
@@ -5636,7 +5659,11 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5662,8 +5689,8 @@ private:
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
-                } else if (slot.spec_greedy_topk) {
-
+                } else if (slot.spec_greedy_topk || (slot.spec_checked_topk && llama_has_checked_topk(slot.ctx_tgt))) {
+                    // This helper still runs the original sampler chain, including its RNG.
                     accepted = common_sampler_greedy_topk_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
@@ -5672,11 +5699,6 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {

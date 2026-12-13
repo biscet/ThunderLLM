@@ -1,6 +1,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "mmvq.cuh"
+#include "convert.cuh"
 #include "ggml-cuda-expert.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -2550,6 +2551,65 @@ static mmvq_moe_src0 mmvq_moe_src0_resolve(const ggml_tensor * src0, const char 
     return r;
 }
 
+// NInfer Volta's vector_down assigns one warp per selected route. Use ggml's
+// Q8_1 activation and dot products, keeping the original FP32 router sum order.
+static bool sm70_moe_down_supported(const ggml_tensor * down, const int cc) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_CUDA_SM70_MOE_DOWN");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!enabled || cc != GGML_CUDA_CC_VOLTA || ggml_mul_mat_id_is_expert_parallel(down)) {
+        return false;
+    }
+    const ggml_tensor * bank = down->src[0];
+    const ggml_tensor * act  = down->src[1];
+    const ggml_tensor * ids  = down->src[2];
+    // A temporary bank may share recycled graph storage with the result.
+    if (!bank->buffer || ggml_backend_buffer_get_usage(bank->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    return (bank->type == GGML_TYPE_Q5_K || bank->type == GGML_TYPE_Q6_K) &&
+        bank->ne[0] == 512 && bank->ne[1] == 2048 && bank->ne[2] == 256 &&
+        down->ne[1] == 8 && down->ne[2] >= 1 && down->ne[2] <= 4 &&
+        act->ne[1] == 8 && ggml_is_contiguous(act) && ggml_is_contiguous(bank) &&
+        ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0 &&
+        ids->nb[1] / sizeof(int32_t) <= INT32_MAX / 4 && !ggml_cuda_expert_is_store(bank);
+}
+
+template <ggml_type type>
+static __global__ void sm70_moe_down(const mmvq_moe_reduce_args a, const block_q8_1 * xq, const int stride) {
+    constexpr int rows = 4;
+    const int route = threadIdx.y;
+    const int token = blockIdx.y;
+    const int row   = blockIdx.x * rows;
+    const int el    = ggml_cuda_expert_local(a.lut, a.ids[token*a.ids_stride + route]);
+    __shared__ float partial[8][rows];
+    float tmp[rows] = {};
+    if (el >= 0) {
+        const int base = el*a.stride_channel_x + row*a.stride_row_x;
+        // K = 512 is one iteration of the Q5_K and Q6_K per-warp dot loop.
+        mmvq_moe_rows<type, rows>(a.vx, xq + (8*token + route)*stride, base, a.stride_row_x, 512/QK_K, tmp);
+    }
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+        if (threadIdx.x == i) {
+            partial[route][i] = tmp[i];
+        }
+    }
+    __syncthreads();
+    if (route == 0 && threadIdx.x < rows) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int slot = token*8 + i;
+            const float scale = a.expert_scale ? a.expert_scale[slot] : 1.0f;
+            const float value = partial[i][threadIdx.x]*scale;
+            sum = i == 0 ? value*a.weights[slot] : sum + value*a.weights[slot];
+        }
+        a.dst[token*a.stride_col_dst + row + threadIdx.x] = sum;
+    }
+}
+
 bool ggml_cuda_mmvq_moe_reduce_supported(const ggml_tensor * down, const ggml_tensor * weights,
         const ggml_tensor * expert_scale, const ggml_tensor * dst) {
     const ggml_tensor * src0 = down->src[0];
@@ -2572,8 +2632,9 @@ bool ggml_cuda_mmvq_moe_reduce_supported(const ggml_tensor * down, const ggml_te
     const int64_t n_tokens = down->ne[2];
     const int64_t n_used   = down->ne[1];
     if (n_used > MMVQ_MOE_REDUCE_MAX_USED || src0->ne[0] % QK8_1 != 0 ||
-            !ggml_cuda_mmvq_moe_compact_supported(src0->type, src0->ne[0], src0->ne[1], n_tokens, n_used,
-                src0->ne[2], mmvq_moe_n_expert_total(down), false, cc)) {
+            !(sm70_moe_down_supported(down, cc) ||
+              ggml_cuda_mmvq_moe_compact_supported(src0->type, src0->ne[0], src0->ne[1], n_tokens, n_used,
+                  src0->ne[2], mmvq_moe_n_expert_total(down), false, cc))) {
         return false;
     }
 
@@ -2700,6 +2761,28 @@ void ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx, const ggml_
     a.ids_stride       = (int) (ids->nb[1] / ggml_type_size(ids->type));
     a.lut              = ggml_cuda_mul_mat_id_lut(ctx, down);
     GGML_ASSERT(a.lut.n >= src0->ne[2]);
+    if (sm70_moe_down_supported(down, ggml_cuda_info().devices[ctx.device].cc)) {
+        static const bool announced = [] {
+            GGML_LOG_INFO("SM70 MoE fused top-8 down active (K=512, M=2048)\n");
+            return true;
+        }();
+        GGML_UNUSED(announced);
+        const float * x = (const float *) a.act;
+        ggml_cuda_pool_alloc<float> converted(ctx.pool());
+        if (act_h != nullptr || src1->type == GGML_TYPE_F16) {
+            converted.alloc(ggml_nelements(src1));
+            ggml_get_to_fp32_cuda(GGML_TYPE_F16)(a.act, converted.get(), ggml_nelements(src1), ctx.stream());
+            x = converted.get();
+        }
+        const int padded = GGML_PAD(a.ncols_x, MATRIX_ROW_PADDING);
+        ggml_cuda_pool_alloc<block_q8_1> xq(ctx.pool(), a.n_tokens*8*(padded/QK8_1));
+        quantize_row_q8_1_cuda(x, xq.get(), a.ncols_x, a.ncols_x, 8*a.ncols_x, 8*a.ncols_x*a.n_tokens,
+                              padded, 8, a.n_tokens, 1, ctx.stream());
+        auto kernel = src0->type == GGML_TYPE_Q5_K ? sm70_moe_down<GGML_TYPE_Q5_K> : sm70_moe_down<GGML_TYPE_Q6_K>;
+        kernel<<<dim3(a.nrows_x/4, a.n_tokens), dim3(WARP_SIZE, 8), 0, ctx.stream()>>>(a, xq.get(), padded/QK8_1);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (act_h != nullptr || src1->type == GGML_TYPE_F16) {
         mul_mat_vec_q_moe_reduce_switch_type<half>(src0->type, a, ctx.stream());
     } else {
