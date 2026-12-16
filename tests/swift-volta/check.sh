@@ -13,7 +13,7 @@ for key in ${!THUNDER_SWIFT_@}; do
     unset "$key"
 done
 export GGML_CUDA_VOLTA_GRAPH_REPLAY=1 GGML_CUDA_SM70_MOE_DOWN=1 GGML_CUDA_SM70_DOWN_HALF_Q8=1
-export THUNDER_SWIFT_VOLTA=1
+export THUNDER_SWIFT_VOLTA=1 THUNDER_SWIFT_VOLTA_V2=0
 
 # Hold earlier optimizations constant and compare the three new kernels
 # against their original paths in the same build.

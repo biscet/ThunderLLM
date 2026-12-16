@@ -1,3 +1,5 @@
+#include "swift-config.cuh"
+#include <cstdlib>
 #include "gated_delta_net.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common.cuh"
@@ -372,6 +374,156 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
     };
 }
 
+// Only the SM70 4-token single-slot verifier. Each group of 8 lanes still
+// owns exactly one column. The state commit precedes the four attention
+// outputs and the next pending rows are committed by a separate kernel.
+struct swift_gdn11_args {
+    const float *   q, *k, *v, *g, *beta;
+    const float *   pk, *pv, *pgb;
+    const int32_t * nr;
+    float *         state, *attn;
+    float           scale;
+    int             v_stride;
+};
+
+// Pack four rows in the order one lane traverses the dot product.
+// Consecutive lanes in an 8-lane segment retain adjacent row numbers.
+static __device__ __forceinline__ float4 swift_gdn11_pack(const float * src, int i) {
+    const int a = (i & 7) + (i >> 3) * 32;
+    return make_float4(src[a], src[a + 8], src[a + 16], src[a + 24]);
+}
+
+template <int Fma> static __device__ __forceinline__ float swift_gdn11_update(float g, float s, float k, float d) {
+    if constexpr (Fma == 1) {
+        return __fmaf_rn(g, s, __fmul_rn(k, d));
+    }
+    if constexpr (Fma == 2) {
+        return __fmaf_rn(k, d, __fmul_rn(g, s));
+    }
+    return g * s + k * d;
+}
+
+template <int Threads, bool Staged, int Fma>
+static __global__ void __launch_bounds__(Threads, 2) swift_gdn11(swift_gdn11_args a) {
+    constexpr int cols = Threads / 8;
+    const int     tid = threadIdx.x, lane = tid & 7, h = blockIdx.x;
+    const int     offset = blockIdx.y * cols;
+    const int     col    = offset + tid / 8;
+    const int     qkhead = (h & 15) * 128;
+    const int     vi     = h * 128 + col;
+    const int     si     = vi * 128 + lane;
+    ggml_cuda_pdl_sync();
+    const int nr = a.nr[0];
+    float     s[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        s[r] = a.state[si + 8 * r];
+    }
+
+    __shared__ float4 qq[4][32], kk[8][32];
+    __shared__ float  vv[8][cols];
+    __shared__ float  decay[8], betas[8];
+    if constexpr (Staged) {
+        if (tid < 128) {
+            const int t = tid >> 5, j = tid & 31;
+            const int base = qkhead + t * 2048;
+            qq[t][j]       = swift_gdn11_pack(a.q + base, j);
+            kk[4 + t][j]   = swift_gdn11_pack(a.k + base, j);
+            if (t < nr) {
+                kk[t][j] = swift_gdn11_pack(a.pk + base, j);
+            }
+        }
+        // Exactly 8 planes of cols scalars per block, current and pending.
+        const int t  = tid / cols;
+        const int vc = h * 128 + offset + tid % cols;
+        if (t >= 4) {
+            vv[t][tid % cols] = a.v[(t - 4) * a.v_stride + vc];
+        } else if (t < nr) {
+            vv[t][tid % cols] = a.pv[t * 4096 + vc];
+        }
+        if (tid < 4) {
+            const int i    = tid * 32 + h;
+            decay[4 + tid] = expf(a.g[i]);
+            betas[4 + tid] = a.beta[i];
+            if (tid < nr) {
+                decay[tid] = expf(a.pgb[i]);
+                betas[tid] = a.pgb[i + 128];
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t == 4 && nr > 0) {
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                a.state[si + r * 8] = s[r];
+            }
+        }
+        if (t < 4 && t >= nr) {
+            continue;
+        }
+        float k[16], q[16];
+        float g, b, v;
+        if constexpr (Staged) {
+            g = decay[t];
+            b = betas[t];
+            v = vv[t][tid / 8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float4 u = kk[t][lane + 8 * j];
+                k[4 * j]       = u.x;
+                k[4 * j + 1]   = u.y;
+                k[4 * j + 2]   = u.z;
+                k[4 * j + 3]   = u.w;
+                if (t >= 4) {
+                    const float4 z = qq[t - 4][lane + 8 * j];
+                    q[4 * j]       = z.x;
+                    q[4 * j + 1]   = z.y;
+                    q[4 * j + 2]   = z.z;
+                    q[4 * j + 3]   = z.w;
+                }
+            }
+        } else {
+            const int u   = t & 3;
+            const int idx = u * 32 + h;
+            g             = expf(t >= 4 ? a.g[idx] : a.pgb[idx]);
+            b             = t >= 4 ? a.beta[idx] : a.pgb[idx + 128];
+            v             = t >= 4 ? a.v[u * a.v_stride + vi] : a.pv[u * 4096 + vi];
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                const int i = u * 2048 + qkhead + 8 * r + lane;
+                k[r]        = (t >= 4 ? a.k : a.pk)[i];
+                if (t >= 4) {
+                    q[r] = a.q[i];
+                }
+            }
+        }
+        float dot = 0.f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            dot += s[r] * k[r];
+        }
+        const float kv    = warp_reduce_sum<8>(dot);
+        const float d     = (v - g * kv) * b;
+        float       value = 0.f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            s[r] = swift_gdn11_update<Fma>(g, s[r], k[r], d);
+            if (t >= 4) {
+                value += s[r] * q[r];
+            }
+        }
+        if (t >= 4) {
+            const float attn = warp_reduce_sum<8>(value);
+            if (lane == 0) {
+                a.attn[(t - 4) * 4096 + vi] = attn * a.scale;
+            }
+        }
+    }
+}
+
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
     ggml_tensor * src_q     = dst->src[0];
@@ -478,6 +630,31 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 rep.st3[i] = cache->in_nb3[i];
             }
         }
+    }
+
+    static const int mode11 = [] {
+        const char * s = swift_cuda_v2_setting("THUNDER_SWIFT_GDN11", "2");
+        return s && s[0] == '2' && !s[1] ? 2 : 0;
+    }();
+    if (mode11 && cache && src_pend && rep.keep && rep.n_pend == 4 && !kda && K == 1 && n_tokens == 4 && H == 32 &&
+        n_seqs == 1 && S_v == 128 && neqk1 == 16 && state_d == s_d && cache->slot_stride == 0 && !rep.st[0] &&
+        !rep.st[1] && !rep.st[2] && !rep.st[3] && neq0 == 128 && neq2 == 4 && neq3 == 1 && nek0 == 128 && nek2 == 4 &&
+        sq1 == 128 && sq2 == 2048 && sv1 == 128 && (sv2 == 4096 || sv2 == 8192) && sb1 == 1 && sb2 == 32 &&
+        rep.sk1 == 128 && rep.sk2 == 2048 && rep.sv1 == 128 && rep.sv2 == 4096 && rep.sg1 == 1 && rep.sg2 == 32 &&
+        ggml_nelements(src_state) == 524288 && ggml_nelements(src_pend) == 8192 &&
+        ggml_nelements(dst->src[7]) == 16384 && ggml_nelements(dst->src[8]) == 256 && ggml_nelements(src_g) == 128 &&
+        ggml_nelements(src_beta) == 128 && ggml_nelements(dst) == 540672 && ggml_is_contiguous(dst) &&
+        ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
+        const swift_gdn11_args a{ q_d,     k_d,       v_d,     g_d,   b_d,   rep.pk,  rep.pv,
+                                  rep.pgb, rep.n_rep, state_d, dst_d, scale, int(sv2) };
+        swift_gdn11<256, true, 0><<<dim3(32, 4), 256, 0, stream>>>(a);
+        CUDA_CHECK(cudaGetLastError());
+        static const bool notice = []() {
+            GGML_LOG_WARN("THUNDER_SWIFT_GDN11=%d: SM70 verifier replay active\n", mode11);
+            return true;
+        }();
+        GGML_UNUSED(notice);
+        return;
     }
 
 #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \

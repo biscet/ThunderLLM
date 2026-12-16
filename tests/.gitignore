@@ -3,6 +3,7 @@
 !snapshots/
 !fusion/
 !swift-volta/
+!swift-volta/v2/
 !llama-context/
 *.o
 ggml-common.h

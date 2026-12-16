@@ -449,6 +449,162 @@ __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 
     }
 }
 
+// The single CTA reads every row before writing any output. The ggml
+// allocator is allowed to reuse logits storage for IDs or probabilities.
+// Retain the original softmax, including the per-lane order of addition.
+template <int mode>
+static __device__ __forceinline__ void swift_router10_body(const float * logits,
+                                                           float *       weights,
+                                                           int32_t *     ids,
+                                                           float         clamp_val,
+                                                           float         scale_val) {
+    const int row  = threadIdx.y;
+    const int lane = threadIdx.x;
+    float     wt[8];
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        wt[i] = logits[256 * row + 32 * i + lane];
+    }
+    __syncthreads();
+    softmax_warp_inplace<8, false>(wt, 256, lane);
+    int order[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (__isnanf(wt[i])) {
+            wt[i] = -FLT_MAX;
+        }
+        order[i] = lane + 32 * i;
+    }
+    if constexpr (mode == 2) {
+        // Odd-even transposition only exchanges adjacent out-of-order pairs.
+        // Equal values therefore remain in ascending expert-ID order.
+#pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+#pragma unroll
+            for (int p = pass & 1; p < 7; p += 2) {
+                float a = wt[p], b = wt[p + 1];
+                int   ia = order[p], ib = order[p + 1];
+                bool  take   = b > a;
+                wt[p]        = take ? b : a;
+                wt[p + 1]    = take ? a : b;
+                order[p]     = take ? ib : ia;
+                order[p + 1] = take ? ia : ib;
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+    float selected = 0.f;
+    float sum      = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float local  = wt[0];
+        int   expert = order[0];
+        if constexpr (mode != 2) {
+            topk_moe_lane_argmax<8>(wt, local, expert);
+        }
+        // The common case needs only one float shuffle per reduction
+        // level. Only tied maxima require an independent ID reduction.
+        const float        best       = warp_reduce_max<32>(local);
+        bool               take       = local == best;
+        const unsigned int candidates = (unsigned int) ggml_cuda_ballot(take);
+        if ((candidates & (candidates - 1)) != 0) {
+            int id = take ? expert : 256;
+#pragma unroll
+            for (int bit = 16; bit > 0; bit >>= 1) {
+                id = min(id, ggml_cuda_shfl_xor(id, bit, 32));
+            }
+            take = expert == id;
+        }
+        if (lane == k) {
+            selected = best;
+        }
+        // The original lane, not the output rank, owns the running sum.
+        if (take) {
+            ids[row * 256 + k] = expert;
+            sum += best;
+        }
+        if constexpr (mode == 2) {
+#pragma unroll
+            for (int p = 0; p < 7; ++p) {
+                wt[p]    = take ? wt[p + 1] : wt[p];
+                order[p] = take ? order[p + 1] : order[p];
+            }
+            if (take) {
+                wt[7] = -INFINITY;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (take && i == (expert >> 5)) {
+                    wt[i] = -INFINITY;
+                }
+            }
+        }
+    }
+    sum             = warp_reduce_sum<32>(sum);
+    sum             = max(sum, clamp_val);
+    const float inv = 1.f / sum;
+    if (lane < 8) {
+        weights[row * 8 + lane] = (selected * inv) * scale_val;
+    }
+}
+
+template <int mode>
+static __global__ void swift_router9(const float * logits,
+                                     float *       weights,
+                                     int32_t *     ids,
+                                     float         clamp_val,
+                                     float         scale_val) {
+    swift_router10_body<mode>(logits, weights, ids, clamp_val, scale_val);
+}
+
+// CTA 0 sees all four router rows, as before. Other CTAs consume the
+// disjoint FFN activation, each writing four complete Q8_1 blocks. Keep
+// quantize.cu's SM70 rounding and scale-times-integer-sum in ds.y.
+static __global__ void swift_route10(const float * logits,
+                                     float *       weights,
+                                     int32_t *     ids,
+                                     float         clamp_val,
+                                     const float * x,
+                                     block_q8_1 *  xq) {
+    if (blockIdx.x == 0) {
+        swift_router10_body<2>(logits, weights, ids, clamp_val, 1.f);
+        return;
+    }
+    const int    block = 4 * (blockIdx.x - 1) + threadIdx.y;
+    const int    lane  = threadIdx.x;
+    const float  xi    = x[32 * block + lane];
+    const float  amax  = warp_reduce_max<QK8_1>(fabsf(xi));
+    const float  d     = amax / 127.f;
+    const int8_t q     = amax == 0.f ? 0 : roundf(xi / d);
+    const int    sum   = warp_reduce_sum<QK8_1>((int) q);
+    xq[block].qs[lane] = q;
+    if (lane == 0) {
+        xq[block].ds = make_half2(d, d * sum);
+    }
+}
+
+void swift_route10_launch(ggml_backend_cuda_context & ctx,
+                          const float *               logits,
+                          float *                     weights,
+                          int32_t *                   ids,
+                          float                       clamp_val,
+                          const float *               x,
+                          block_q8_1 *                xq);
+
+void swift_route10_launch(ggml_backend_cuda_context & ctx,
+                          const float *               logits,
+                          float *                     weights,
+                          int32_t *                   ids,
+                          float                       clamp_val,
+                          const float *               x,
+                          block_q8_1 *                xq) {
+    const ggml_cuda_kernel_launch_params lp(dim3(65), dim3(32, 4), 0, ctx.stream());
+    ggml_cuda_kernel_launch(swift_route10, lp, logits, weights, ids, clamp_val, x, xq);
+}
+
 template<bool has_bias>
 static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                                  const float *               logits,
@@ -512,6 +668,22 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                 }();
                 if (enabled && n_expert_used == 8 && n_rows <= 4 && quant.n_blocks == 0 && !config.n_groups &&
                     ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
+                    static const int mode9 = []() {
+                        const char * f = swift_cuda_v2_setting("THUNDER_SWIFT_ROUTER9", "2");
+                        return f && f[0] >= '1' && f[0] <= '2' && !f[1] ? int(f[0] - '0') : 0;
+                    }();
+                    if (mode9 && n_rows >= 1 && warp_size == 32 && !config.use_sigmoid && !config.use_sqrt_softplus &&
+                        config.with_norm && !config.delayed_softmax) {
+                        const ggml_cuda_kernel_launch_params lp(dim3(1), dim3(32, n_rows), 0, stream);
+                        const auto                           kernel = mode9 == 2 ? swift_router9<2> : swift_router9<1>;
+                        ggml_cuda_kernel_launch(kernel, lp, logits, weights, ids, clamp_val, scale_val);
+                        static const bool notice9 = []() {
+                            GGML_LOG_WARN("Swift router9: SM70 softmax 8/256 mode %d\n", mode9);
+                            return true;
+                        }();
+                        GGML_UNUSED(notice9);
+                        break;
+                    }
                     ggml_cuda_kernel_launch(topk_moe_cuda<256, false, true>, launch_params, logits, weights, ids, bias,
                                             n_rows, n_expert_used, clamp_val, scale_val, config, quant);
                     static const bool once = []() {

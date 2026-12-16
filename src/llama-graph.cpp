@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "llama-graph.h"
 
 #include "llama-impl.h"
@@ -4899,6 +4900,40 @@ ggml_tensor * llm_graph_context::build_rs(
     // one gather of the states i0..n_rs (ubatch states then extra states), sized by n_rs so the reserve covers every split
     // {state_size, rs_size} -> {state_size, n_rs - i0}
     const int64_t i0 = n_rs - state_copy->ne[0];
+
+    // Single-cell, single-sequence replay during Swift verification. No
+    // extra cells exist and the only valid row is 0. Keep the clear above.
+    // The convolution reads its window before storing it, and all pending
+    // inputs remain read-only until the replay kernel has completed.
+    static const bool direct8 = [] {
+        const char * p  = std::getenv("THUNDER_SWIFT_RS8");
+        const char * v2 = std::getenv("THUNDER_SWIFT_VOLTA_V2");
+        if (v2 && std::strcmp(v2, "0") == 0) {
+            return false;
+        }
+        if (!p) {
+            p = std::getenv("THUNDER_SWIFT_VOLTA");
+        }
+        return p && std::strcmp(p, "1") == 0;
+    }();
+    if (direct8 && cparams.rs_replay && cparams.n_rs_seq == 3 && ubatch.n_seq_tokens == 4 && !get_state_rows &&
+        n_seqs == 1 && n_rs == 1 && rs_size == 1 && rs_head == 0 && rs_zero < 0 && i0 == 0 &&
+        s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_is_matrix(s) && s->ne[0] == state_size &&
+        s->ne[1] == 1 &&
+        ((state_size == 524288 && std::strncmp(s->name, "cache_s_l", 9) == 0) ||
+         (state_size == 57344 && std::strncmp(s->name, "cache_r_l", 9) == 0) ||
+         (state_size == 8192 && std::strncmp(s->name, "cache_spk_l", 11) == 0) ||
+         (state_size == 16384 && std::strncmp(s->name, "cache_spv_l", 11) == 0) ||
+         (state_size == 256 && std::strncmp(s->name, "cache_spgb_l", 12) == 0))) {
+        static const bool once = [] {
+            LLAMA_LOG_WARN("Swift RS8: single-cell recurrent cache views active\n");
+            return true;
+        }();
+        (void) once;
+        ggml_build_forward_expand(gf, state_copy);
+        ggml_build_forward_expand(gf, states);
+        return states;
+    }
 
     ggml_tensor * states_all = ggml_get_rows(ctx0, states, state_copy);
 

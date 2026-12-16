@@ -1115,6 +1115,523 @@ __global__ void swift_head_exact(const uint8_t * __restrict__ codes,
 #    endif
 }
 
+template <int m, int k = 2048>
+__global__ void swift_tail10_down(const uint8_t * __restrict__ codes,
+                                  const half * __restrict__ scales,
+                                  const half * __restrict__ input,
+                                  float *       output,
+                                  int           n,
+                                  const float * residual,
+                                  const float * side) {
+    constexpr int  NAcc = 1, RowTiles = 1, SplitK = 16;
+    constexpr bool PrefetchCodes = false, M1Only = m == 1;
+    static_assert(m == 4 || m == 1, "unsupported batch");
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    static_assert(RowTiles == 1 || RowTiles == 2, "Q8 skinny supports one or two 8-row tiles");
+    static_assert(!M1Only || RowTiles == 1, "Q8 skinny M=1 specialization uses one row tile");
+    __shared__ float partials[SplitK][m * 32];
+
+    const int     lane            = threadIdx.x & 31;
+    const int     warp            = threadIdx.x >> 5;
+    const int     tile            = blockIdx.x;
+    const int     quadpair        = (lane >> 2) & 3;
+    const int     row             = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int     groups_k16      = k >> 4;
+    const int     groups_per_warp = groups_k16 / SplitK;
+    const int     group_begin     = warp * groups_per_warp;
+    const uint4 * code_ptr        = reinterpret_cast<const uint4 *>(codes) + (size_t) tile * groups_k16 * 32 + lane;
+    const half *  scale_ptr       = scales + tile * 32 + lane;
+
+    float accum[RowTiles][NAcc][8];
+#        pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+        for (int chain = 0; chain < NAcc; ++chain) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                accum[row_tile][chain][i] = 0.0f;
+            }
+        }
+    }
+    int   loaded_scale_group = -1;
+    half  loaded_scale       = __float2half(0.0f);
+    uint4 prefetched         = make_uint4(0, 0, 0, 0);
+    if constexpr (PrefetchCodes) {
+        prefetched = __ldcs(code_ptr + (size_t) group_begin * 32);
+    }
+
+#        pragma unroll 8
+    for (int group = group_begin; group < group_begin + groups_per_warp; ++group) {
+        const int scale_group = group >> 1;
+        if (scale_group != loaded_scale_group) {
+            loaded_scale       = __ldg(scale_ptr + (size_t) scale_group * n);
+            loaded_scale_group = scale_group;
+        }
+
+        const uint4 packed = PrefetchCodes ? prefetched : __ldcs(code_ptr + (size_t) group * 32);
+        uint4       next   = make_uint4(0, 0, 0, 0);
+        if constexpr (PrefetchCodes) {
+            if (group + 1 < group_begin + groups_per_warp) {
+                next = __ldcs(code_ptr + (size_t) (group + 1) * 32);
+            }
+        }
+        half2 weights[8];
+        s8x8_to_half2x4(make_uint2(packed.x, packed.y), weights);
+        s8x8_to_half2x4(make_uint2(packed.z, packed.w), weights + 4);
+
+        const half2 scale2 = __halves2half2(loaded_scale, loaded_scale);
+#        pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            weights[i] = __hmul2(weights[i], scale2);
+        }
+
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+#        pragma unroll
+        for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+            uint4     input01       = make_uint4(0, 0, 0, 0);
+            uint4     input23       = make_uint4(0, 0, 0, 0);
+            const int input_row_idx = row_tile * 8 + row;
+            if (input_row_idx < m) {
+                const half * input_row = input + (size_t) input_row_idx * k;
+                input01                = *reinterpret_cast<const uint4 *>(input_row + group * 16);
+                input23                = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 8);
+            }
+
+            const unsigned * a0 = reinterpret_cast<const unsigned *>(&input01);
+            const unsigned * a1 = reinterpret_cast<const unsigned *>(&input23);
+            Q8_SKINNY_MMA_8N8K4(accum[row_tile][0], a0[0], a0[1], b[0], b[1]);
+            Q8_SKINNY_MMA_8N8K4(accum[row_tile][1 % NAcc], a0[2], a0[3], b[2], b[3]);
+            Q8_SKINNY_MMA_8N8K4(accum[row_tile][2 % NAcc], a1[0], a1[1], b[4], b[5]);
+            Q8_SKINNY_MMA_8N8K4(accum[row_tile][3 % NAcc], a1[2], a1[3], b[6], b[7]);
+        }
+        if constexpr (PrefetchCodes) {
+            prefetched = next;
+        }
+    }
+
+#        pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+        for (int chain = 1; chain < NAcc; ++chain) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                accum[row_tile][0][i] += accum[row_tile][chain][i];
+            }
+        }
+    }
+
+    if constexpr (M1Only) {
+        if ((lane & 17) == 0) {
+#        pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+#        pragma unroll
+                for (int offset = 0; offset < 2; ++offset) {
+                    const int i                               = pair * 4 + offset;
+                    const int output_col                      = offset | (((lane >> 1) & 1) << 1) | (pair << 2);
+                    partials[warp][quadpair * 8 + output_col] = accum[0][0][i];
+                }
+            }
+        }
+    } else {
+#        pragma unroll
+        for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int output_row = row_tile * 8 + (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+                const int output_col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+                if (output_row < m) {
+                    partials[warp][output_row * 32 + quadpair * 8 + output_col] = accum[row_tile][0][i];
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // fixed reduction order over the split-K warps keeps the result reproducible
+    constexpr int kOutputElements = m * 32;
+    for (int element = threadIdx.x; element < kOutputElements; element += blockDim.x) {
+        float value = 0.0f;
+#        pragma unroll
+        for (int k_warp = 0; k_warp < SplitK; ++k_warp) {
+            value += partials[k_warp][element];
+        }
+        if constexpr (M1Only) {
+            output[tile * 32 + element] = value;
+        } else {
+            const int output_row = element >> 5;
+            const int output_col = element & 31;
+            if (output_row < m) {
+                const size_t idx = (size_t) output_row * n + tile * 32 + output_col;
+                {
+                    const float s = ggml_cuda_op_sigmoid_single(side[output_row]);
+                    value         = __fadd_rn(residual[idx], __fmul_rn(value, s));
+                }
+                output[idx] = value;
+            }
+        }
+    }
+#    else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(codes, scales, input, output, n, k, m);
+#    endif
+}
+
+// HC-up, K=256 M=4 N=8192. Each 16-code group keeps its own accumulator
+// (identical to swift_head_exact<4,256> with SplitK=16). A warp can load
+// several neighbouring groups, sharing a Q8 scale between two of them.
+// Write the MMA accumulators in float4s, then read the output permutation
+// with one thread per column, one warp per output row.
+template <int Groups>
+static __global__ void swift_up9(const uint8_t * __restrict__ codes,
+                                 const half * __restrict__ scales,
+                                 const half * __restrict__ input,
+                                 float * __restrict__ output) {
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    static_assert(Groups == 1 || Groups == 2 || Groups == 4, "bad group count");
+    __shared__ __align__(16) float partials[16][128];
+    const int                      tid = threadIdx.x, lane = tid & 31;
+    const int                      tile = blockIdx.x;
+    const int                      base = (tid >> 5) * Groups;
+    const auto *                   c    = reinterpret_cast<const uint4 *>(codes) + tile * 512 + lane;
+    const auto *                   s    = scales + tile * 32 + lane;
+    const auto *                   x    = reinterpret_cast<const uint4 *>(input) + (lane & 3) * 32;
+    uint4                          packed[Groups];
+    uint4                          lo[Groups], hi[Groups];
+    half2                          d[(Groups + 1) / 2];
+#        pragma unroll
+    for (int j = 0; j < (Groups + 1) / 2; ++j) {
+        const half scale = __ldg(s + ((base >> 1) + j) * 8192);
+        d[j]             = __halves2half2(scale, scale);
+    }
+#        pragma unroll
+    for (int j = 0; j < Groups; ++j) {
+        packed[j] = __ldcs(c + (base + j) * 32);
+        lo[j] = hi[j] = make_uint4(0, 0, 0, 0);
+        if (lane < 16) {
+            lo[j] = x[2 * (base + j)];
+            hi[j] = x[2 * (base + j) + 1];
+        }
+    }
+    float acc[Groups][8] = {};
+#        pragma unroll
+    for (int j = 0; j < Groups; ++j) {
+        const uint4 q = packed[j];
+        half2       weights[8];
+        s8x8_to_half2x4(make_uint2(q.x, q.y), weights);
+        s8x8_to_half2x4(make_uint2(q.z, q.w), weights + 4);
+#        pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            weights[i] = __hmul2(weights[i], d[j >> 1]);
+        }
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+        Q8_SKINNY_MMA_8N8K4(acc[j], lo[j].x, lo[j].y, b[0], b[1]);
+        Q8_SKINNY_MMA_8N8K4(acc[j], lo[j].z, lo[j].w, b[2], b[3]);
+        Q8_SKINNY_MMA_8N8K4(acc[j], hi[j].x, hi[j].y, b[4], b[5]);
+        Q8_SKINNY_MMA_8N8K4(acc[j], hi[j].z, hi[j].w, b[6], b[7]);
+    }
+    if (lane < 16) {
+#        pragma unroll
+        for (int j = 0; j < Groups; ++j) {
+            const float4 v0 = make_float4(acc[j][0], acc[j][1], acc[j][4], acc[j][5]);
+            const float4 v2 = make_float4(acc[j][2], acc[j][3], acc[j][6], acc[j][7]);
+            ggml_cuda_memcpy_1<16>(&partials[base + j][4 * lane], &v0);
+            ggml_cuda_memcpy_1<16>(&partials[base + j][4 * lane + 64], &v2);
+        }
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const int row         = tid >> 5;
+        const int source_lane = ((lane & 24) >> 1) | (lane & 2) | (row & 1);
+        const int pos         = 4 * source_lane + ((row & 2) << 5) + ((lane & 4) >> 1) + (lane & 1);
+        float     sum         = 0.f;
+#        pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            sum += partials[p][pos];
+        }
+        output[row * 8192 + tile * 32 + lane] = sum;
+    }
+#    else
+    GGML_UNUSED_VARS(codes, scales, input, output);
+    NO_DEVICE_CODE;
+#    endif
+}
+
+// Each Volta quad pair computes eight independent channels. Assign
+// one HC stream per pair for the same eight channels. Move its 8 Q8
+// code vectors and scales together, preserving the existing MMA and
+// increasing split-K reduction order. One warp then owns all four gates.
+template <int Groups, bool Chain>
+static __global__ void swift_up_pre10(const uint8_t * __restrict__ codes,
+                                      const half * __restrict__ scales,
+                                      const half * __restrict__ input,
+                                      float * __restrict__ gate,
+                                      const float * __restrict__ norm,
+                                      float * __restrict__ mixed,
+                                      const float scale_mix) {
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+    static_assert(Groups == 1 || Groups == 2 || Groups == 4, "bad group count");
+    __shared__ __align__(16) float partials[16][128];
+    const int                      tid = threadIdx.x, lane = tid & 31;
+    const int                      tile        = (blockIdx.x >> 2) + ((lane >> 2) & 3) * 64;
+    const int                      weight_lane = (lane & 19) + ((blockIdx.x & 3) << 2);
+    const int                      base        = (tid >> 5) * Groups;
+    const auto *                   c           = reinterpret_cast<const uint4 *>(codes) + tile * 512 + weight_lane;
+    const auto *                   s           = scales + tile * 32 + weight_lane;
+    const int                      row         = tid >> 5;
+    const int                      col         = blockIdx.x * 8 + (lane & 7);
+    const int                      idx         = row * 8192 + (lane >> 3) * 2048 + col;
+    const float                    xn          = tid < 128 ? norm[idx] : 0.f;
+    const auto *                   x           = reinterpret_cast<const uint4 *>(input) + (lane & 3) * 32;
+    uint4                          packed[Groups];
+    uint4                          lo[Groups], hi[Groups];
+    half2                          d[(Groups + 1) / 2];
+#        pragma unroll
+    for (int j = 0; j < (Groups + 1) / 2; ++j) {
+        const half scale = __ldg(s + ((base >> 1) + j) * 8192);
+        d[j]             = __halves2half2(scale, scale);
+    }
+#        pragma unroll
+    for (int j = 0; j < Groups; ++j) {
+        packed[j] = __ldcs(c + (base + j) * 32);
+        lo[j] = hi[j] = make_uint4(0, 0, 0, 0);
+        if (lane < 16) {
+            lo[j] = x[2 * (base + j)];
+            hi[j] = x[2 * (base + j) + 1];
+        }
+    }
+    float acc[Groups][8] = {};
+#        pragma unroll
+    for (int j = 0; j < Groups; ++j) {
+        const uint4 q = packed[j];
+        half2       weights[8];
+        s8x8_to_half2x4(make_uint2(q.x, q.y), weights);
+        s8x8_to_half2x4(make_uint2(q.z, q.w), weights + 4);
+#        pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            weights[i] = __hmul2(weights[i], d[j >> 1]);
+        }
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+        Q8_SKINNY_MMA_8N8K4(acc[j], lo[j].x, lo[j].y, b[0], b[1]);
+        Q8_SKINNY_MMA_8N8K4(acc[j], lo[j].z, lo[j].w, b[2], b[3]);
+        Q8_SKINNY_MMA_8N8K4(acc[j], hi[j].x, hi[j].y, b[4], b[5]);
+        Q8_SKINNY_MMA_8N8K4(acc[j], hi[j].z, hi[j].w, b[6], b[7]);
+    }
+    if (lane < 16) {
+#        pragma unroll
+        for (int j = 0; j < Groups; ++j) {
+            const float4 v0 = make_float4(acc[j][0], acc[j][1], acc[j][4], acc[j][5]);
+            const float4 v2 = make_float4(acc[j][2], acc[j][3], acc[j][6], acc[j][7]);
+            ggml_cuda_memcpy_1<16>(&partials[base + j][4 * lane], &v0);
+            ggml_cuda_memcpy_1<16>(&partials[base + j][4 * lane + 64], &v2);
+        }
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const int source_lane = ((lane & 24) >> 1) | (lane & 2) | (row & 1);
+        const int pos         = 4 * source_lane + ((row & 2) << 5) + ((lane & 4) >> 1) + (lane & 1);
+        float     sum         = 0.f;
+#        pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            sum += partials[p][pos];
+        }
+        if (gate) {
+            gate[idx] = sum;
+        }
+        const float weight  = 1.0f / (1.0f + expf(-sum));
+        // Recreate swift_hc_pre8 in the exact order c=0,1,2,3.
+        // Every lane participates in all shuffles before the store.
+        float       acc_mix = 0.f;
+#        pragma unroll
+        for (int c0 = 0; c0 < 4; ++c0) {
+            const int src = (lane & 7) + 8 * c0;
+            if constexpr (Chain) {
+                const float partial = acc_mix + xn * weight;
+                acc_mix             = __shfl_sync(0xffffffffu, partial, src);
+            } else {
+                const float x0 = __shfl_sync(0xffffffffu, xn, src);
+                const float w0 = __shfl_sync(0xffffffffu, weight, src);
+                acc_mix += x0 * w0;
+            }
+        }
+        if (lane < 8) {
+            mixed[row * 2048 + col] = scale_mix * acc_mix;
+        }
+    }
+#    else
+    GGML_UNUSED_VARS(codes, scales, input, gate, norm, mixed, scale_mix);
+    NO_DEVICE_CODE;
+#    endif
+}
+
+template <bool Fold> static __device__ __forceinline__ void swift_hcu11_decode(uint2 v, half2 * out) {
+    if constexpr (!Fold) {
+        s8x8_to_half2x4(v, out);
+    } else {
+        const unsigned bias_bits = 0x64806480u;
+        const half2    bias      = *reinterpret_cast<const half2 *>(&bias_bits);
+#    pragma unroll
+        for (int i = 0; i < 4; i++) {
+            // Keep each byte intact until after the permutation. Drop the
+            // unused bytes and convert the retained signed int8s via LOP3.
+            const unsigned p = (__byte_perm(v.x, v.y, 0x0400u + 0x0101u * i) & 0x00ff00ffu) ^ 0x64806480u;
+            out[i]           = __hsub2(*reinterpret_cast<const half2 *>(&p), bias);
+        }
+    }
+}
+
+template <int Groups, bool Fold>
+static __global__ void swift_hc_up11(const uint8_t * __restrict__ codes,
+                                     const half * __restrict__ scales,
+                                     const half * __restrict__ input,
+                                     float * __restrict__ gate,
+                                     const float * __restrict__ norm,
+                                     float * __restrict__ mixed,
+                                     const float scale_mix) {
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+    static_assert(Groups == 1 || Groups == 2 || Groups == 4, "bad group count");
+    __shared__ __align__(16) float partials[16][128];
+    const int                      tid = threadIdx.x, lane = tid & 31;
+    const int                      tile        = (blockIdx.x >> 2) + ((lane >> 2) & 3) * 64;
+    const int                      weight_lane = (lane & 19) + ((blockIdx.x & 3) << 2);
+    const int                      base        = (tid >> 5) * Groups;
+    const auto *                   c           = reinterpret_cast<const uint4 *>(codes) + tile * 512 + weight_lane;
+    const auto *                   s           = scales + tile * 32 + weight_lane;
+    const int                      row         = tid >> 5;
+    const int                      col         = blockIdx.x * 8 + (lane & 7);
+    const int                      idx         = row * 8192 + (lane >> 3) * 2048 + col;
+    const float                    xn          = tid < 128 ? norm[idx] : 0.f;
+    const auto *                   x           = reinterpret_cast<const uint4 *>(input) + (lane & 3) * 32;
+    uint4                          packed[Groups];
+    uint4                          lo[Groups], hi[Groups];
+    half2                          d[(Groups + 1) / 2];
+#        pragma unroll
+    for (int j = 0; j < (Groups + 1) / 2; ++j) {
+        const half scale = __ldg(s + ((base >> 1) + j) * 8192);
+        d[j]             = __halves2half2(scale, scale);
+    }
+#        pragma unroll
+    for (int j = 0; j < Groups; ++j) {
+        packed[j] = __ldcs(c + (base + j) * 32);
+        lo[j] = hi[j] = make_uint4(0, 0, 0, 0);
+        if (lane < 16) {
+            lo[j] = x[2 * (base + j)];
+            hi[j] = x[2 * (base + j) + 1];
+        }
+    }
+    float acc[Groups][8] = {};
+#        pragma unroll
+    for (int j = 0; j < Groups; ++j) {
+        const uint4 q = packed[j];
+        half2       weights[8];
+        swift_hcu11_decode<Fold>(make_uint2(q.x, q.y), weights);
+        swift_hcu11_decode<Fold>(make_uint2(q.z, q.w), weights + 4);
+#        pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            weights[i] = __hmul2(weights[i], d[j >> 1]);
+        }
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+        Q8_SKINNY_MMA_8N8K4(acc[j], lo[j].x, lo[j].y, b[0], b[1]);
+        Q8_SKINNY_MMA_8N8K4(acc[j], lo[j].z, lo[j].w, b[2], b[3]);
+        Q8_SKINNY_MMA_8N8K4(acc[j], hi[j].x, hi[j].y, b[4], b[5]);
+        Q8_SKINNY_MMA_8N8K4(acc[j], hi[j].z, hi[j].w, b[6], b[7]);
+    }
+    if (lane < 16) {
+        // Bit 3 is otherwise lost in the bank number of a float4.
+        // Fold it into the bit that the fixed output row holds constant.
+        const int swizzle = lane ^ (lane >> 3);
+#        pragma unroll
+        for (int j = 0; j < Groups; ++j) {
+            const float4 v0 = make_float4(acc[j][0], acc[j][1], acc[j][4], acc[j][5]);
+            const float4 v2 = make_float4(acc[j][2], acc[j][3], acc[j][6], acc[j][7]);
+            ggml_cuda_memcpy_1<16>(&partials[base + j][4 * swizzle], &v0);
+            ggml_cuda_memcpy_1<16>(&partials[base + j][4 * swizzle + 64], &v2);
+        }
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const int source_lane = ((lane & 24) >> 1) | (lane & 2) | (row & 1);
+        const int pos = 4 * (source_lane ^ (source_lane >> 3)) + ((row & 2) << 5) + ((lane & 4) >> 1) + (lane & 1);
+        float     sum = 0.f;
+#        pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            sum += partials[p][pos];
+        }
+        if (gate) {
+            gate[idx] = sum;
+        }
+        const float weight  = 1.0f / (1.0f + expf(-sum));
+        // Recreate swift_hc_pre8 in the exact order c=0,1,2,3.
+        // Every lane participates in all shuffles before the store.
+        float       acc_mix = 0.f;
+#        pragma unroll
+        for (int c0 = 0; c0 < 4; ++c0) {
+            const int   src     = (lane & 7) + 8 * c0;
+            const float partial = acc_mix + xn * weight;
+            acc_mix             = __shfl_sync(0xffffffffu, partial, src);
+        }
+        if (lane < 8) {
+            mixed[row * 2048 + col] = scale_mix * acc_mix;
+        }
+    }
+#    else
+    GGML_UNUSED_VARS(codes, scales, input, gate, norm, mixed, scale_mix);
+    NO_DEVICE_CODE;
+#    endif
+}
+
+void swift_up_mix10(const void *  weight,
+                    const half *  input,
+                    float *       gate,
+                    const float * norm,
+                    float *       mixed,
+                    float         scale,
+                    int           mode,
+                    cudaStream_t  stream);
+
+void swift_up_mix10(const void *  weight,
+                    const half *  input,
+                    float *       gate,
+                    const float * norm,
+                    float *       mixed,
+                    float         scale,
+                    int           mode,
+                    cudaStream_t  stream) {
+    const auto *     codes  = (const uint8_t *) weight;
+    const auto *     scales = (const half *) (codes + 256 * 8192);
+    static const int hcu11  = []() {
+        const char * f = swift_cuda_v2_setting("THUNDER_SWIFT_HCU11", "4");
+        return f && f[0] >= '1' && f[0] <= '4' && !f[1] ? int(f[0] - '0') : 0;
+    }();
+    if (mode == 3 && hcu11) {
+        if (hcu11 == 2) {
+            swift_hc_up11<2, true><<<256, 256, 0, stream>>>(codes, scales, input, gate, norm, mixed, scale);
+        } else if (hcu11 == 3) {
+            swift_hc_up11<4, true><<<256, 128, 0, stream>>>(codes, scales, input, gate, norm, mixed, scale);
+        } else if (hcu11 == 4) {
+            swift_hc_up11<1, true><<<256, 512, 0, stream>>>(codes, scales, input, gate, norm, mixed, scale);
+        } else {
+            swift_hc_up11<2, false><<<256, 256, 0, stream>>>(codes, scales, input, gate, norm, mixed, scale);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        static const bool notice = []() {
+            GGML_LOG_WARN("THUNDER_SWIFT_HCU11=%d: bank-swizzled HC up active\n", hcu11);
+            return true;
+        }();
+        GGML_UNUSED(notice);
+        return;
+    }
+    if (mode == 2) {
+        swift_up_pre10<2, false><<<256, 256, 0, stream>>>(codes, scales, input, gate, norm, mixed, scale);
+    } else if (mode == 4) {
+        swift_up_pre10<4, false><<<256, 128, 0, stream>>>(codes, scales, input, gate, norm, mixed, scale);
+    } else if (mode == 3) {
+        swift_up_pre10<2, true><<<256, 256, 0, stream>>>(codes, scales, input, gate, norm, mixed, scale);
+    } else {
+        swift_up_pre10<1, false><<<256, 512, 0, stream>>>(codes, scales, input, gate, norm, mixed, scale);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static void q8_skinny_mul_mat_launch(const uint8_t * codes, const half * scales, const half * input,
                                      float * output, int n, int k, int m, cudaStream_t stream) {
     if (k == 256 && n == 8192 && m == 4) {
@@ -1123,6 +1640,27 @@ static void q8_skinny_mul_mat_launch(const uint8_t * codes, const half * scales,
             return f && f[0] == '1' && !f[1];
         }();
         if (enabled) {
+            static const int up9 = [] {
+                const char * s = swift_cuda_v2_setting("THUNDER_SWIFT_UP9", "2");
+                return s && (s[0] == '1' || s[0] == '2' || s[0] == '4') && !s[1] ? int(s[0] - '0') : 0;
+            }();
+            if (up9 && !((uintptr_t(codes) | uintptr_t(input)) & 15) &&
+                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+                if (up9 == 4) {
+                    swift_up9<4><<<256, 128, 0, stream>>>(codes, scales, input, output);
+                } else if (up9 == 2) {
+                    swift_up9<2><<<256, 256, 0, stream>>>(codes, scales, input, output);
+                } else {
+                    swift_up9<1><<<256, 512, 0, stream>>>(codes, scales, input, output);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                static const bool notice = []() {
+                    GGML_LOG_WARN("THUNDER_SWIFT_UP9=%d: SM70 HC up active\n", up9);
+                    return true;
+                }();
+                GGML_UNUSED(notice);
+                return;
+            }
             swift_head_exact<4, 256><<<n / 32, 512, 0, stream>>>(codes, scales, input, output, n);
             CUDA_CHECK(cudaGetLastError());
             static const bool log = []() {
@@ -1130,6 +1668,25 @@ static void q8_skinny_mul_mat_launch(const uint8_t * codes, const half * scales,
                 return true;
             }();
             GGML_UNUSED(log);
+            return;
+        }
+    }
+
+    if (k == 2048 && n == 120864 && m == 1) {
+        static const bool draft9 = [] {
+            const char * s = swift_cuda_v2_setting("THUNDER_SWIFT_DRAFT9", "1");
+            return s && s[0] == '1' && !s[1];
+        }();
+        if (draft9 && !((uintptr_t(codes) | uintptr_t(input)) & 15) &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+            // Same split=16, one accumulator, no prefetch, single output.
+            swift_head_exact<1, 2048><<<3777, 512, 0, stream>>>(codes, scales, input, output, n);
+            CUDA_CHECK(cudaGetLastError());
+            static const bool notice = []() {
+                GGML_LOG_WARN("THUNDER_SWIFT_DRAFT9: SM70 Q8 120864 active\n");
+                return true;
+            }();
+            GGML_UNUSED(notice);
             return;
         }
     }
@@ -2236,9 +2793,465 @@ void ggml_cuda_q8_skinny_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_t
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int experts_per_thread, bool use_limit>
+__device__ void swift_soft11(float (&vals)[experts_per_thread], const int limit, const int lane) {
+    float max_val = -INFINITY;
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+#    pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        const int  idx    = lane + i * warp_size;
+        const bool active = !use_limit || (idx < limit);
+        if (active) {
+            max_val = max(max_val, vals[i]);
+        }
+    }
+
+    max_val = warp_reduce_max<warp_size>(max_val);
+
+    float sum = 0.f;
+
+#    pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        const int  idx    = lane + i * warp_size;
+        const bool active = !use_limit || (idx < limit);
+        if (active) {
+            const float val = expf(vals[i] - max_val);
+            vals[i]         = val;
+            sum += val;
+        } else {
+            vals[i] = 0.f;
+        }
+    }
+
+    sum = warp_reduce_sum<warp_size>(sum);
+
+    const float inv_sum = 1.0f / sum;
+
+#    pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        const int  idx    = lane + i * warp_size;
+        const bool active = !use_limit || (idx < limit);
+        if (active) {
+            vals[i] *= inv_sum;
+        }
+    }
+}
+
+template <int mode>
+static __device__ __forceinline__ void swift_select11(const float * logits,
+                                                      float *       weights,
+                                                      int32_t *     ids,
+                                                      float         clamp_val,
+                                                      float         scale_val) {
+    const int row  = (threadIdx.x / 32);
+    const int lane = threadIdx.x % 32;
+    float     wt[8];
+    ggml_cuda_pdl_sync();
+#    pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        wt[i] = logits[256 * row + 32 * i + lane];
+    }
+    __syncthreads();
+    swift_soft11<8, false>(wt, 256, lane);
+    int order[8];
+#    pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (__isnanf(wt[i])) {
+            wt[i] = -FLT_MAX;
+        }
+        order[i] = lane + 32 * i;
+    }
+    if constexpr (mode == 2) {
+        // Odd-even transposition only exchanges adjacent out-of-order pairs.
+        // Equal values therefore remain in ascending expert-ID order.
+#    pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+#    pragma unroll
+            for (int p = pass & 1; p < 7; p += 2) {
+                float a = wt[p], b = wt[p + 1];
+                int   ia = order[p], ib = order[p + 1];
+                bool  take   = b > a;
+                wt[p]        = take ? b : a;
+                wt[p + 1]    = take ? a : b;
+                order[p]     = take ? ib : ia;
+                order[p + 1] = take ? ia : ib;
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+    float selected = 0.f;
+    float sum      = 0.f;
+#    pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float              local      = wt[0];
+        int                expert     = order[0];
+        // The common case needs only one float shuffle per reduction
+        // level. Only tied maxima require an independent ID reduction.
+        const float        best       = warp_reduce_max<32>(local);
+        bool               take       = local == best;
+        const unsigned int candidates = (unsigned int) ggml_cuda_ballot(take);
+        if ((candidates & (candidates - 1)) != 0) {
+            int id = take ? expert : 256;
+#    pragma unroll
+            for (int bit = 16; bit > 0; bit >>= 1) {
+                id = min(id, ggml_cuda_shfl_xor(id, bit, 32));
+            }
+            take = expert == id;
+        }
+        if (lane == k) {
+            selected = best;
+        }
+        // The original lane, not the output rank, owns the running sum.
+        if (take) {
+            ids[row * 256 + k] = expert;
+            sum += best;
+        }
+        if constexpr (mode == 2) {
+#    pragma unroll
+            for (int p = 0; p < 7; ++p) {
+                wt[p]    = take ? wt[p + 1] : wt[p];
+                order[p] = take ? order[p + 1] : order[p];
+            }
+            if (take) {
+                wt[7] = -INFINITY;
+            }
+        } else {
+#    pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (take && i == (expert >> 5)) {
+                    wt[i] = -INFINITY;
+                }
+            }
+        }
+    }
+    sum             = warp_reduce_sum<32>(sum);
+    sum             = max(sum, clamp_val);
+    const float inv = 1.f / sum;
+    if (lane < 8) {
+        weights[row * 8 + lane] = (selected * inv) * scale_val;
+    }
+}
+
+template <int  SplitK,
+          int  NAcc,
+          int  Parts,
+          int  Depth,
+          int  InDepth,
+          bool Gated,
+          bool M1Only,
+          int  RowTiles,
+          int  Epilogue = Q8_SKINNY_EPI_F32>
+__global__ void __launch_bounds__((Gated ? 64 : 32) * (SplitK / Parts)) swift_both11(
+    const uint8_t * __restrict__ codes0,
+    const half * __restrict__ scales0,
+    const uint8_t * __restrict__ codes1,
+    const half * __restrict__ scales1,
+    const half * __restrict__ input,
+    float * __restrict__ output,
+    float * __restrict__ scratch,
+    unsigned int * __restrict__ counters,
+    int n,
+    int k,
+    int m,
+    half * __restrict__ output_f16        = nullptr,
+    float                       epi_scale = 0.0f,
+    const mmvf_narrow_side_rows side      = {},
+    const float *               logits    = nullptr,
+    float *                     weights   = nullptr,
+    int32_t *                   ids       = nullptr,
+    float                       clamp     = 0,
+    block_q8_1 *                q         = nullptr,
+    int                         mode      = 1) {
+    // All CTAs take a uniform branch. Projection counters and private activations
+    // are independent of the router. No cross-CTA ordering is required here.
+    if (blockIdx.x == 0) {
+        swift_select11<2>(logits, weights, ids, clamp, 1.f);
+        return;
+    }
+    const int id         = blockIdx.x - 1;
+    const int tile_block = mode == 2 ? id - 64 : id;
+    if (tile_block >= 66 || tile_block < 0) {
+        const int    block = (mode == 2 ? id : id - 66) * 4 + threadIdx.x / 32;
+        const int    lane  = threadIdx.x % 32;
+        const float  xi    = side.y[block * 32 + lane];
+        const float  amax  = warp_reduce_max<32>(fabsf(xi));
+        const float  d     = amax / 127.f;
+        const int8_t a     = amax == 0.f ? 0 : roundf(xi / d);
+        const int    sum   = warp_reduce_sum<32>((int) a);
+        q[block].qs[lane]  = a;
+        if (!lane) {
+            q[block].ds = make_half2(d, d * sum);
+        }
+        return;
+    }
+
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    static_assert(Parts > 1 && SplitK % Parts == 0, "Q8 skinny split: the parts must divide split-K");
+    if constexpr (Epilogue == Q8_SKINNY_EPI_F16) {
+        // The CTAs after those of the tiles run the narrow F32 projections that read the same input
+        // (the qwen4exp shared expert gate next to the shared expert gate/up pair), each warp one warp of
+        // their split GEMV (mmvf-narrow.cuh), so they are bitwise those of the separate launch.
+        const int n_main_ctas = (n / 32) * Parts;
+        if ((int) tile_block >= n_main_ctas) {
+            const int vwarp =
+                ((int) tile_block - n_main_ctas) * (int) (blockDim.x / WARP_SIZE) + (int) (threadIdx.x / WARP_SIZE);
+            mmvf_narrow_side_rows_warp(side, vwarp, (int) (threadIdx.x % WARP_SIZE));
+            return;
+        }
+    }
+    static_assert(RowTiles == 1 || RowTiles == 2, "Q8 skinny split supports one or two 8-row tiles");
+    static_assert(!M1Only || RowTiles == 1, "Q8 skinny split M=1 specialization uses one row tile");
+    constexpr int   kWarps    = SplitK / Parts;
+    constexpr int   kProj     = Gated ? 2 : 1;
+    constexpr int   kElements = M1Only ? 32 : RowTiles * 256;
+    __shared__ bool last_cta;
+
+    const int       lane            = threadIdx.x & 31;
+    const int       warp_in_block   = threadIdx.x >> 5;
+    const int       projection      = warp_in_block / kWarps;
+    const int       part            = tile_block % Parts;
+    const int       tile            = tile_block / Parts;
+    // the split-K warp of the single-CTA kernels this warp stands for
+    const int       warp            = part * kWarps + (warp_in_block - projection * kWarps);
+    const int       quadpair        = (lane >> 2) & 3;
+    const int       row             = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int       groups_k16      = k >> 4;
+    const int       groups_per_warp = groups_k16 / SplitK;
+    const int       group_begin     = warp * groups_per_warp;
+    const uint8_t * codes           = projection ? codes1 : codes0;
+    const half *    scales          = projection ? scales1 : scales0;
+    const uint4 *   code_ptr        = reinterpret_cast<const uint4 *>(codes) + (size_t) tile * groups_k16 * 32 + lane;
+    const half *    scale_ptr       = scales + tile * 32 + lane;
+
+    float accum[RowTiles][NAcc][8];
+#        pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+        for (int chain = 0; chain < NAcc; ++chain) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                accum[row_tile][chain][i] = 0.0f;
+            }
+        }
+    }
+    q8_skinny_warp_loop_ahead<NAcc, RowTiles, Depth, InDepth>(code_ptr, scale_ptr, n, input, k, m, row, group_begin,
+                                                              group_begin + groups_per_warp, accum);
+
+#        pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+        for (int chain = 1; chain < NAcc; ++chain) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                accum[row_tile][0][i] += accum[row_tile][chain][i];
+            }
+        }
+    }
+
+    // [tile][projection][split-K warp][element], the element order of the shared-memory partials
+    float * warp_partials = scratch + ((size_t) (tile * kProj + projection) * SplitK + warp) * kElements;
+    if constexpr (M1Only) {
+        if ((lane & 17) == 0) {
+#        pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+#        pragma unroll
+                for (int offset = 0; offset < 2; ++offset) {
+                    const int i                              = pair * 4 + offset;
+                    const int output_col                     = offset | (((lane >> 1) & 1) << 1) | (pair << 2);
+                    warp_partials[quadpair * 8 + output_col] = accum[0][0][i];
+                }
+            }
+        }
+    } else {
+#        pragma unroll
+        for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int output_row = row_tile * 8 + (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+                const int output_col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+                warp_partials[output_row * 32 + quadpair * 8 + output_col] = accum[row_tile][0][i];
+            }
+        }
+    }
+
+    // publish the partials, then count this CTA; the last one of the tile reduces
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        last_cta = atomicAdd(counters + tile, 1u) == (unsigned int) (Parts - 1);
+    }
+    __syncthreads();
+    if (!last_cta) {
+        return;
+    }
+    __threadfence();
+    const float * tile_partials = scratch + (size_t) tile * kProj * SplitK * kElements;
+    auto          partial       = [&](const int index) {
+        return __ldcg(tile_partials + index);
+    };
+
+    // fixed reduction order over the split-K warps, as in q8_skinny_kernel / q8_skinny_gated_kernel
+    for (int element = threadIdx.x; element < kElements; element += blockDim.x) {
+        float value = 0.0f;
+#        pragma unroll
+        for (int k_warp = 0; k_warp < SplitK; ++k_warp) {
+            value += partial(k_warp * kElements + element);
+        }
+        if constexpr (Gated) {
+            float up = 0.0f;
+#        pragma unroll
+            for (int k_warp = 0; k_warp < SplitK; ++k_warp) {
+                up += partial((SplitK + k_warp) * kElements + element);
+            }
+            const float gate = value;
+            const float silu = gate / (1.0f + __expf(-gate));
+            value            = silu * up;
+        }
+        int  out_index = tile * 32 + element;
+        bool out_valid = true;
+        if constexpr (!M1Only) {
+            const int output_row = element >> 5;
+            const int output_col = element & 31;
+            out_index            = output_row * n + tile * 32 + output_col;
+            out_valid            = output_row < m;
+        }
+        if (out_valid) {
+            if constexpr (Epilogue == Q8_SKINNY_EPI_SCALE_SILU_F16) {
+                // scale_silu_kernel, then the F32 -> F16 conversion
+                const float v         = epi_scale * value;
+                output_f16[out_index] = __float2half(ggml_cuda_op_silu_single(v));
+            } else if constexpr (Epilogue == Q8_SKINNY_EPI_F16) {
+                // the F32 -> F16 conversion
+                output_f16[out_index] = __float2half(value);
+            } else {
+                output[out_index] = value;
+            }
+        }
+    }
+    if (threadIdx.x == 0) {
+        counters[tile] = 0;
+    }
+#    else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(codes0, scales0, codes1, scales1, input, output, scratch, counters, n, k, m, output_f16, epi_scale,
+                     side);
+#    endif
+}
+
+static __global__ void swift_convert11(const float2 * x, half2 * y, unsigned * counters) {
+    const int i = blockDim.x * blockIdx.x + threadIdx.x;
+    y[i]        = __float22half2_rn(x[i]);
+    if (i < 17) {
+        counters[i] = 0;
+    }
+}
+
+void swift_pair11_launch(ggml_backend_cuda_context & ctx,
+                         float *                     work,
+                         const float *               logits,
+                         float *                     weights,
+                         int32_t *                   ids,
+                         float                       clamp,
+                         block_q8_1 *                xq,
+                         const ggml_tensor *         x,
+                         const ggml_tensor *         gate,
+                         const ggml_tensor *         up,
+                         const ggml_tensor *         side_w,
+                         int                         mode);
+void swift_pair11_tail(ggml_backend_cuda_context & ctx,
+                       float *                     work,
+                       const ggml_tensor *         down,
+                       const ggml_tensor *         res,
+                       ggml_tensor *               out);
+
+void swift_pair11_launch(ggml_backend_cuda_context & ctx,
+                         float *                     work,
+                         const float *               logits,
+                         float *                     weights,
+                         int32_t *                   ids,
+                         float                       clamp,
+                         block_q8_1 *                xq,
+                         const ggml_tensor *         x,
+                         const ggml_tensor *         gate,
+                         const ggml_tensor *         up,
+                         const ggml_tensor *         side_w,
+                         int                         mode) {
+    auto                  stream      = ctx.stream();
+    auto *                scratch     = work;
+    auto *                inp         = (half *) (work + 65536);
+    auto *                act         = inp + 8192;
+    auto *                counters    = (unsigned *) (work + 70656);
+    auto *                side_result = work + 70720;
+    mmvf_narrow_side_rows side        = {};
+    side.x                            = (const float *) side_w->data;
+    side.y                            = (const float *) x->data;
+    side.dst                          = side_result;
+    side.scratch                      = work + 70784;
+    side.counters                     = counters + 16;
+    side.stride_row                   = 2048;
+    side.ncols2                       = 1024;
+    side.stride_col_y2                = 1024;
+    side.stride_col_dst               = 1;
+    side.nrows                        = 1;
+    side.ncols_dst                    = 4;
+    static_assert(mmvf_narrow_split_warps == 8, "side CTAs");
+    const auto *g = (const uint8_t *) gate->data, *u = (const uint8_t *) up->data;
+    if (mode <= 2) {
+        swift_convert11<<<32, 128, 0, stream>>>((const float2 *) x->data, (half2 *) inp, counters);
+    }
+    const int blocks = mode == 4 ? 67 : 131;
+    swift_both11<8, 2, 4, 4, 4, true, false, 1, Q8_SKINNY_EPI_F16><<<blocks, 128, 0, stream>>>(
+        g, (const half *) (g + 512 * 2048), u, (const half *) (u + 512 * 2048), inp, nullptr, scratch, counters, 512,
+        2048, 4, act, 0.f, side, logits, weights, ids, clamp, xq, mode);
+    CUDA_CHECK(cudaGetLastError());
+    static const bool notice = [mode]() {
+        GGML_LOG_WARN("THUNDER_SWIFT_PAIR11=%d: joint router and projection active\n", mode);
+        return true;
+    }();
+    GGML_UNUSED(notice);
+}
+
+void swift_pair11_tail(ggml_backend_cuda_context & ctx,
+                       float *                     work,
+                       const ggml_tensor *         down,
+                       const ggml_tensor *         res,
+                       ggml_tensor *               out) {
+    const auto * d = (const uint8_t *) down->data;
+    swift_tail10_down<4, 512><<<64, 512, 0, ctx.stream()>>>(d, (const half *) (d + 512 * 2048), (half *) (work + 69632),
+                                                            (float *) out->data, 2048, (const float *) res->data,
+                                                            work + 70720);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool swift_mm10_tail_impl(ggml_backend_cuda_context &,
+                          const ggml_tensor *,
+                          const ggml_tensor *,
+                          const ggml_tensor *,
+                          const ggml_tensor *,
+                          ggml_tensor *,
+                          const ggml_tensor *,
+                          ggml_tensor *,
+                          const ggml_tensor *,
+                          ggml_tensor *);
 bool ggml_cuda_q8_skinny_gated_down(ggml_backend_cuda_context & ctx, const ggml_tensor * gate_w, const ggml_tensor * up_w,
                                     const ggml_tensor * src1, const ggml_tensor * down_w, ggml_tensor * dst,
                                     const ggml_tensor * side_w, ggml_tensor * side_dst) {
+    return swift_mm10_tail_impl(ctx, gate_w, up_w, src1, down_w, dst, side_w, side_dst, nullptr, nullptr);
+}
+
+bool swift_mm10_tail_impl(ggml_backend_cuda_context & ctx,
+                          const ggml_tensor *         gate_w,
+                          const ggml_tensor *         up_w,
+                          const ggml_tensor *         src1,
+                          const ggml_tensor *         down_w,
+                          ggml_tensor *               dst,
+                          const ggml_tensor *         side_w,
+                          ggml_tensor *               side_dst,
+                          const ggml_tensor *         residual,
+                          ggml_tensor *               tail_out) {
     if (!ggml_cuda_q8_skinny_is_repacked(gate_w) || !ggml_cuda_q8_skinny_is_repacked(up_w) ||
             !ggml_cuda_q8_skinny_is_repacked(down_w)) {
         return false;
@@ -2260,6 +3273,72 @@ bool ggml_cuda_q8_skinny_gated_down(ggml_backend_cuda_context & ctx, const ggml_
     }
     GGML_ASSERT(ctx.tile_counters != nullptr);
 
+    static const int mm10 = [] {
+        const char * s = swift_cuda_v2_setting("THUNDER_SWIFT_MM10", "5");
+        return s && s[0] == '5' && !s[1] ? 5 : 0;
+    }();
+    if (mm10 && k == 2048 && n == 512 && m == 4 && n_down == 2048 && src1->ne[0] == 2048 &&
+        (!side_w || (side_w->ne[1] == 1 && side_dst && side_dst->data != src1->data)) &&
+        ((uintptr_t(src1->data) | uintptr_t(gate_w->data) | uintptr_t(up_w->data) | uintptr_t(down_w->data)) & 15) ==
+            0 &&
+        ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
+        const auto *                gate   = (const uint8_t *) gate_w->data;
+        const auto *                up     = (const uint8_t *) up_w->data;
+        const auto *                down   = (const uint8_t *) down_w->data;
+        const auto                  stream = ctx.stream();
+        ggml_cuda_pool_alloc<half>  inp(ctx.pool(), 4 * 2048);
+        ggml_cuda_pool_alloc<half>  act(ctx.pool(), 4 * 512);
+        ggml_cuda_pool_alloc<float> extra(ctx.pool());
+        ggml_cuda_pool_alloc<float> scratch10(ctx.pool());
+        mmvf_narrow_side_rows       side = {};
+        if (side_w) {
+            auto * counters = ctx.tile_counters + ctx.curr_stream_no * GGML_CUDA_MAX_SPLIT_TILES;
+            q8_skinny_side_rows_set(side, extra, counters, 16, side_w, src1, side_dst, k, m);
+        }
+        const auto cvt = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+        GGML_ASSERT(cvt);
+        cvt(src1->data, inp.get(), 4 * 2048, stream);
+        scratch10.alloc(q8_skinny_split_scratch_floats(512, 8, true, 4));
+        auto *              counters = ctx.tile_counters + ctx.curr_stream_no * GGML_CUDA_MAX_SPLIT_TILES;
+        q8_skinny_split_out out      = { nullptr, act.get(), 0.f, Q8_SKINNY_EPI_F16, side };
+        q8_skinny_split_launch_m<8, 2, true>(gate, (const half *) (gate + 512 * 2048), up,
+                                             (const half *) (up + 512 * 2048), inp.get(), out, scratch10.get(),
+                                             counters, 512, 2048, 4, stream);
+        static const bool down10 = [] {
+            const char * s = swift_cuda_v2_setting("THUNDER_SWIFT_DOWN10", "1");
+            return s && s[0] == '1' && !s[1];
+        }();
+        const auto * scales = (const half *) (down + 512 * 2048);
+        if (tail_out) {
+            swift_tail10_down<4, 512><<<64, 512, 0, stream>>>(down, scales, act.get(), (float *) tail_out->data, 2048,
+                                                              (const float *) residual->data,
+                                                              (const float *) side_dst->data);
+            CUDA_CHECK(cudaGetLastError());
+            static const bool notice = []() {
+                GGML_LOG_WARN("THUNDER_SWIFT_TAIL10: fused shared expert sigmoid/mul/add active\n");
+                return true;
+            }();
+            GGML_UNUSED(notice);
+        } else if (down10) {
+            swift_head_exact<4, 512><<<64, 512, 0, stream>>>(down, scales, act.get(), (float *) dst->data, 2048);
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            const bool ok =
+                q8_skinny_mul_mat_dispatch(down, scales, act.get(), (float *) dst->data, 2048, 512, 4, stream);
+            GGML_ASSERT(ok);
+        }
+        static thread_local unsigned logged = 0;
+        const unsigned               bit    = side_w ? 2 : 1;
+        if (!(logged & bit)) {
+            GGML_LOG_WARN("THUNDER_SWIFT_MM10=%d DOWN10=%d side=%d: SM70 Q8 shared expert active\n", mm10, int(down10),
+                          int(side_w != nullptr));
+            logged |= bit;
+        }
+        return true;
+    }
+    if (tail_out) {
+        return false;
+    }
     ggml_cuda_pool_alloc<half> input(ctx.pool(), m * k);
     const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
     GGML_ASSERT(to_fp16 != nullptr);

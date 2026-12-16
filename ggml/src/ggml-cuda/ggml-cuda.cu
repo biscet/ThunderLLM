@@ -6652,8 +6652,16 @@ static __global__ void ggml_cuda_router_grid(const float * r, const float * x, f
     }
 }
 
-static bool ggml_cuda_try_router_grid(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
-                                       const ggml_tensor * x, ggml_tensor * dst) {
+#ifdef GGML_SWIFT_CUDA
+#    include "swift-grid.cuh"
+#endif
+
+static bool ggml_cuda_try_router_grid(ggml_backend_cuda_context & ctx,
+                                      const ggml_tensor *         w,
+                                      const ggml_tensor *         x,
+                                      ggml_tensor *               dst,
+                                      float *                     work    = nullptr,
+                                      int                         packing = 0) {
     static const bool enabled = [] {
         const char * v = getenv("GGML_CUDA_ROUTER_GRID");
         return v && strcmp(v, "1") == 0;
@@ -6668,6 +6676,65 @@ static bool ggml_cuda_try_router_grid(ggml_backend_cuda_context & ctx, const ggm
         return false;
     }
     const int n = (int) x->ne[1];
+#ifdef GGML_SWIFT_CUDA
+    static const int grid9 = []() {
+        const char * f = swift_cuda_v2_setting("THUNDER_SWIFT_GRID9", "1");
+        return f && f[0] >= '1' && f[0] <= '2' && !f[1] ? int(f[0] - '0') : 0;
+    }();
+    if (grid9 && n == 4 && dst->ne[0] == 256 && dst->ne[1] == 4 &&
+        ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
+        static const int lookahead = []() {
+            const char * f = swift_cuda_v2_setting("THUNDER_SWIFT_GRID10", "2");
+            return f && f[0] >= '1' && f[0] <= '3' && !f[1] ? int(*f - '0') : 0;
+        }();
+        if (work) {
+            if (lookahead != 2 || grid9 != 1) {
+                return false;
+            }
+            if (packing == 1) {
+                swift_pack11<3><<<272, 256, 0, ctx.stream()>>>((const float *) w->data, (const float *) x->data,
+                                                               (float *) dst->data, work);
+            } else {
+                swift_pack11<4><<<288, 256, 0, ctx.stream()>>>((const float *) w->data, (const float *) x->data,
+                                                               (float *) dst->data, work);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            static const bool notice = [packing]() {
+                GGML_LOG_WARN("THUNDER_SWIFT_PACK11=%d: packed projection active\n", packing);
+                return true;
+            }();
+            GGML_UNUSED(notice);
+            return true;
+        }
+        if (lookahead && grid9 == 1) {
+            const auto                           fn = lookahead == 1 ? swift_prefetch10<1> :
+                                                      lookahead == 2 ? swift_prefetch10<2> :
+                                                                       swift_prefetch10<3>;
+            const ggml_cuda_kernel_launch_params lp(dim3(256), dim3(256), 0, ctx.stream());
+            ggml_cuda_kernel_launch(fn, lp, (const float *) w->data, (const float *) x->data, (float *) dst->data);
+            static const bool notice = []() {
+                GGML_LOG_WARN("Swift prefetch10: SM70 projection mode %d\n", lookahead);
+                return true;
+            }();
+            GGML_UNUSED(notice);
+            return true;
+        }
+        const auto                           fn = grid9 == 2 ? swift_grid9<2> : swift_grid9<1>;
+        const ggml_cuda_kernel_launch_params lp(dim3(256 / grid9), dim3(256), 0, ctx.stream());
+        ggml_cuda_kernel_launch(fn, lp, (const float *) w->data, (const float *) x->data, (float *) dst->data);
+        static const bool notice = []() {
+            GGML_LOG_WARN("Swift grid9: SM70 projection, %d row(s) per CTA\n", grid9);
+            return true;
+        }();
+        GGML_UNUSED(notice);
+        return true;
+    }
+    // The ordinary grid writes logits only. Its caller must not consume
+    // the packed projection buffer when the packing path did not run.
+    if (work) {
+        return false;
+    }
+#endif
     const auto kernel = n == 1 ? ggml_cuda_router_grid<1> : n == 2 ? ggml_cuda_router_grid<2> :
                         n == 3 ? ggml_cuda_router_grid<3> : ggml_cuda_router_grid<4>;
     const ggml_cuda_kernel_launch_params launch = { dim3(256), dim3(256), 0, ctx.stream() };
@@ -10701,21 +10768,33 @@ static int ggml_cuda_moe_ffn_after_topk(const ggml_backend_cuda_context * cuda_c
     return j;
 }
 
-#include "swift-fusion.cuh"
+#ifdef GGML_SWIFT_CUDA
+#    include "swift-route.cuh"
+#    include "swift-fusion.cuh"
+#    include "swift-replay.cuh"
+#    include "swift-attention.cuh"
+#else
+struct swift_hc9_state {};
+#endif
 
-static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-
-
-
-
-
-
+static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+                              ggml_cgraph *               cgraph,
+                              int                         i,
+                              swift_hc9_state &           hc9) {
     cuda_ctx->moe_reduce_local_slots = nullptr;
 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
     }
 
+#ifdef GGML_SWIFT_CUDA
+    if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && swift_attn11_try(cuda_ctx, cgraph, i)) {
+        return 5;
+    }
+    if (cgraph->nodes[i]->op == GGML_OP_GET_ROWS && swift_index11_try(cuda_ctx, cgraph, i)) {
+        return 12;
+    }
+#endif
     if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID && ggml_mul_mat_id_is_expert_parallel(cgraph->nodes[i]) &&
             i + 1 < cgraph->n_nodes && ggml_node_get_use_count(cgraph, i) == 1 &&
             !(cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -10728,6 +10807,25 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+#ifdef GGML_SWIFT_CUDA
+    if (cgraph->nodes[i]->op == GGML_OP_CONT && swift_ple9_try(cuda_ctx, cgraph, i)) {
+        return 37;
+    }
+    if (cgraph->nodes[i]->op == GGML_OP_CONT && swift_conv8_try(cuda_ctx, cgraph, i)) {
+        return 2;
+    }
+
+    if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && swift_qknorm8_try(cuda_ctx, cgraph, i)) {
+        return 4;
+    }
+
+    if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET) {
+        const int n = swift_replay8_try(cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n;
+        }
+    }
+#endif
     const int n_conv_rollback = ggml_cuda_try_ssm_conv_rollback_fusion(cuda_ctx, cgraph, i);
     if (n_conv_rollback > 0) {
         return n_conv_rollback;
@@ -10740,18 +10838,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 
+#ifdef GGML_SWIFT_CUDA
     if (node->op == GGML_OP_RMS_NORM) {
-        const int n = swift_hc6_try(cuda_ctx, cgraph, i);
+        const int n = swift_hc6_try(cuda_ctx, cgraph, i, hc9);
         if (n > 0) {
             return n;
         }
     }
     if (node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY) {
-        const int n = swift_fuse_hc4(cuda_ctx, cgraph, i);
+        const int n = swift_fuse_hc4(cuda_ctx, cgraph, i, hc9);
         if (n > 0) {
             return n;
         }
     }
+#endif
     if (ggml_cuda_routing_trace_enabled() && node->op == GGML_OP_MUL_MAT_ID) {
         return 0;
     }
@@ -10976,6 +11076,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         ggml_cuda_run_moe_ffn(cuda_ctx, m, x_q8.get());
                         return j + m.count - 1 - i;
                     }
+#ifdef GGML_SWIFT_CUDA
+                    if (args.softmax && args.norm && !args.n_groups && !bias && !scale &&
+                        swift_try_route10(cuda_ctx, cgraph, i + (int) ops.size(), logits, weights, ids, clamp,
+                                          hc9.pair)) {
+                        return (int) ops.size() + 1;
+                    }
+#endif
                     ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, clamp, scale, bias, args);
                     return ops.size() - 1;
                 }
@@ -11426,6 +11533,67 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     const ggml_op gds_ops[]     = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
                     const int     gds_outputs[] = { i + 3, i_sg };
                     ggml_tensor * down = cgraph->nodes[i + 3];
+#ifdef GGML_SWIFT_CUDA
+                    static const bool tail10 = [] {
+                        const char * s = swift_cuda_v2_setting("THUNDER_SWIFT_TAIL10", "1");
+                        return s && s[0] == '1' && !s[1];
+                    }();
+                    if (tail10 && i_sg == i + 4 && i + 7 < cgraph->n_nodes &&
+                        !cuda_ctx->stream_context().concurrent_events.size() &&
+                        ggml_can_fuse_subgraph_ext(cgraph, gds_nodes, 5, gds_ops, gds_outputs, 2) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, gds_outputs, 2)) {
+                        auto *        sig         = cgraph->nodes[i + 5];
+                        auto *        mul         = cgraph->nodes[i + 6];
+                        auto *        add         = cgraph->nodes[i + 7];
+                        const int     all_nodes[] = { i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7 };
+                        const ggml_op all_ops[]   = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT,
+                                                      GGML_OP_MUL_MAT, GGML_OP_UNARY,   GGML_OP_MUL, GGML_OP_ADD };
+                        if (sig->op == GGML_OP_UNARY && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID &&
+                            sig->src[0] == shexp_gate && mul->op == GGML_OP_MUL && mul->src[0] == down &&
+                            mul->src[1] == sig && add->op == GGML_OP_ADD && add->src[1] == mul && add->src[0] &&
+                            add->src[0] != mul &&
+                            ggml_can_fuse_subgraph_ext(cgraph, all_nodes, 8, all_ops, all_nodes + 7, 1)) {
+                            auto * r  = add->src[0];
+                            bool safe = ggml_cuda_tensor_ready_before(cgraph, r, i) && ggml_are_same_shape(add, down) &&
+                                        ggml_are_same_shape(r, down) && ggml_are_same_shape(mul, down) &&
+                                        ggml_are_same_shape(shexp_gate, sig) && shexp_gate->ne[0] == 1 &&
+                                        ggml_nelements(shexp_gate) == 4 &&
+                                        ggml_cuda_fused_output_ranges_ok(add, { r, down }) &&
+                                        !ggml_cuda_cpy_ranges_overlap(shexp_gate, r) &&
+                                        !ggml_cuda_cpy_ranges_overlap(shexp_gate, add) &&
+                                        !ggml_cuda_cpy_ranges_overlap(shexp_gate, src1);
+                            for (auto * t : { sig, mul, add, r, shexp_gate, down }) {
+                                safe = safe && t->data && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+                                       t->buffer &&
+                                       t->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) &&
+                                       !(uintptr_t(t->data) % 4);
+                            }
+                            for (auto * t : { gate->src[0], up->src[0], down->src[0], shexp_gate->src[0] }) {
+                                safe = safe && !ggml_cuda_cpy_ranges_overlap(t, add) &&
+                                       !ggml_cuda_cpy_ranges_overlap(t, shexp_gate);
+                            }
+                            if (safe && hc9.pair.target == i && gate == cgraph->nodes[i] &&
+                                up == cgraph->nodes[i + 1]) {
+                                swift_pair11_tail(*cuda_ctx, hc9.pair.work.get(), down->src[0], r, add);
+                                hc9.pair.target          = -1;
+                                static const bool notice = []() {
+                                    GGML_LOG_WARN("Swift pair11: shared expert tail active\n");
+                                    return true;
+                                }();
+                                GGML_UNUSED(notice);
+                                fused_mul_mat_vec = true;
+                                fused_node_count  = 8;
+                                break;
+                            }
+                            if (safe && swift_mm10_tail_impl(*cuda_ctx, gate->src[0], up->src[0], src1, down->src[0],
+                                                             down, shexp_gate->src[0], shexp_gate, r, add)) {
+                                fused_mul_mat_vec = true;
+                                fused_node_count  = 8;
+                                break;
+                            }
+                        }
+                    }
+#endif
                     if (ggml_can_fuse_subgraph_ext(cgraph, gds_nodes, 5, gds_ops, gds_outputs, 2) &&
                             ggml_cuda_check_fusion_memory_ranges(cgraph, i, i_sg - i + 1, gds_outputs, 2) &&
                             ggml_cuda_q8_skinny_gated_down(*cuda_ctx, gate->src[0], up->src[0], src1, down->src[0], down,
@@ -11909,8 +12077,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
+#ifdef GGML_SWIFT_CUDA
+            swift_hc9_state hc9(cuda_ctx, cgraph);
+            hc9.pair.init(cuda_ctx, cgraph);
             swift_mm5_state      swift_mm5;
             const int            swift_mm5_enabled = swift_mm5_mode();
+#else
+            swift_hc9_state hc9;
+#endif
             [[maybe_unused]] int prev_i = 0;
 
             if (stream_ctx.concurrent_events.size() > 0) {
@@ -12019,13 +12193,33 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_cur_node = node;
 
+#ifdef GGML_SWIFT_CUDA
+                if (hc9.pair.grid(cuda_ctx, node)) {
+                    cuda_ctx->moe_reduce_local_slots = nullptr;
+                    continue;
+                }
+
+                if (swift_mm5_enabled && swift_window9_mode()) {
+                    if (node->op == GGML_OP_RMS_NORM && swift_mm5.pending == i + 5 &&
+                        swift_qknorm8_try(cuda_ctx, cgraph, i, &swift_mm5)) {
+                        i += 11;
+                        cuda_ctx->moe_reduce_local_slots = nullptr;
+                        continue;
+                    }
+                    if ((node->op == GGML_OP_GET_ROWS &&
+                         swift_window9_try(cuda_ctx, cgraph, i, swift_mm5, swift_mm5_enabled)) ||
+                        (node->op == GGML_OP_MUL_MAT && swift_gate9_try(cuda_ctx, cgraph, i, swift_mm5))) {
+                        cuda_ctx->moe_reduce_local_slots = nullptr;
+                        continue;
+                    }
+                }
                 if (swift_mm5_enabled && node->op == GGML_OP_MUL_MAT &&
                     swift_mm5_try(cuda_ctx, cgraph, i, swift_mm5, swift_mm5_enabled)) {
                     cuda_ctx->moe_reduce_local_slots = nullptr;
                     continue;
                 }
-                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
-
+#endif
+                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i, hc9);
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;

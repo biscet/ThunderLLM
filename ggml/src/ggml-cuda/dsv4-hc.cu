@@ -1,3 +1,5 @@
+#include "swift-config.cuh"
+#include <cstdlib>
 // DeepSeek-V4 hyper-connection ops. The gated post epilogue (2*sigmoid(inject/hc)) ports the
 // gate arithmetic of Strata's fused_gr kernels (MIT, https://github.com/Niko1221/Strata
 // src/kernels/cuda/fused_gr.cu, see licenses/LICENSE-strata).
@@ -260,6 +262,23 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             eps, n_iter);
 }
 
+// The four HC streams for each channel are adjacent planes, ordered 0..3.
+// Preserve the gated FP32 expression and accumulation order from dsv4_hc_pre_f32.
+static __global__ void swift_hc_pre8(const float * x, const float * weights, float * dst, const float scale) {
+    ggml_cuda_pdl_lc();
+    const int j = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int i = (j >> 11) * 8192 + (j & 2047);
+    ggml_cuda_pdl_sync();
+    float sum = 0.f;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float xv = x[i + c * 2048];
+        const float wv = 1.0f / (1.0f + expf(-weights[i + c * 2048]));
+        sum += xv * wv;
+    }
+    dst[j] = scale * sum;
+}
+
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, half * dst_f16) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
@@ -278,6 +297,25 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
+
+    static const int hc_pre8 = [] {
+        const char * mode = swift_cuda_v2_setting("THUNDER_SWIFT_PRE8", "3");
+        return mode && mode[0] >= '1' && mode[0] <= '3' && !mode[1] ? int(mode[0] - '0') : 0;
+    }();
+    if (hc_pre8 && gated && !dst_f16 && n_embd == 2048 && hc == 4 && (n_tokens == 4 || n_tokens == 1) &&
+        x->ne[3] == 1 && ggml_are_same_shape(x, weights) && ggml_is_contiguous(x) && ggml_is_contiguous(weights) &&
+        ggml_is_contiguous(dst) && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
+        const int threads = 32 << (hc_pre8 - 1);
+        swift_hc_pre8<<<2048 * int(n_tokens) / threads, threads, 0, ctx.stream()>>>(
+            (const float *) x->data, (const float *) weights->data, (float *) dst->data, scale);
+        CUDA_CHECK(cudaGetLastError());
+        static const bool logged = [] {
+            GGML_LOG_WARN("THUNDER_SWIFT_PRE8: SM70 gated HC pre active\n");
+            return true;
+        }();
+        GGML_UNUSED(logged);
+        return;
+    }
 
     const int block_size = 256;
     const int64_t nr = n_embd * n_tokens;

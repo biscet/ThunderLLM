@@ -4,15 +4,16 @@
 
 Run GGUF models locally on Volta and mixed NVIDIA GPUs. ThunderLLM builds on llama.cpp and includes an OpenAI-compatible HTTP server, a CLI and a quantizer.
 
-## What's new in v1.1.0
+## What's new in v2.0.0
 
 | Change | How it works |
 | --- | --- |
-| [Swift-Qwen4 on Volta](docs/swift-volta.md) | Set `THUNDER_SWIFT_VOLTA=1` to enable the SM70 optimizations. For four-position MTP verification, the V100 fuses RMS normalization with Q8_1 quantization and accelerates small indexer projections. The expert kernel reads all eight routing weights earlier and keeps the original arithmetic order. |
-| MTP draft vocabulary | The optional `THUNDER_SWIFT_DRAFT_IDS` setting points to a file of token IDs for the draft’s Q8_0 output projection. In the tests, the draft used 120,864 rows and the target verified proposals against all 248,320 tokens. |
-| Oboro VRAM | With one slot, two checkpoints and `--cache-ram 0`, the server can asynchronously copy the target model’s checkpoints to a second GPU. Requests with `cache_prompt=true` keep checkpoints in host RAM. |
-| Local Swift v6 and v7 comparison | On a V100 and RTX 3060, generation speed for Swift-Qwen4-35B-A3B Q4_K_M rose from **151.88 to 156.30 tokens/s (+2.9%)** across 12 tasks at T = 0. Timing started after the first token. Both builds used MTP-3 and Q8_0 KV caches. |
-| Output checks | All 4,608 output token IDs and MTP counts matched in each timed series. In a separate test, the final text matched exactly for all 78 answers. The longest prompt tested had 56,389 tokens. |
+| [Swift-Qwen4 on Volta](docs/swift-volta.md) | The `swift-512k` profile uses the new CUDA paths with either chat template. Set `THUNDER_SWIFT_VOLTA_V2=0` before launch to keep the previous kernel selection. |
+| Expert routing | The V100 prepares shared expert projections while selecting local experts. The gate and down projections reuse inputs across more output rows. |
+| Four-position MTP verification | Fused kernels read recurrent state, update the attention index, and write rotated keys and values to the Q8_0 cache. The target still verifies proposals with its full vocabulary. |
+| [Decode measurements](docs/swift-volta.md#v200-measurements) | Two runs of 12 fixed-length tasks on Swift-Qwen4-35B-A3B Q4_K_M averaged **200.92 tokens/s** with the original template and **206.27 tokens/s** with Russian guidance. The rates exclude prompt processing and vary with the workload. |
+| [CUDA tests](tests/swift-volta/v2/compare.sh) | 23 synthetic tests compare binary outputs between kernel selections. A separate model check matched all 79 answers and reasoning hashes against the previous optimization stage. |
+| Shared libraries | The libllama and libllama-common SONAME major version is now 2. Rebuild applications that link to these libraries and use a matching set of binaries. |
 
 ## What the fork adds
 

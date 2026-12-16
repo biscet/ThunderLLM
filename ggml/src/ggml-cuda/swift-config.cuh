@@ -16,3 +16,17 @@ static inline const char * swift_cuda_setting(const char * name, const char * pr
     return mode && std::strcmp(mode, "1") == 0 ? preset : nullptr;
 #endif
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#    define GGML_SWIFT_CUDA
+#endif
+
+// Keep the original Volta preset available for comparisons. The master
+// opt-out takes precedence over all individual v2 kernel settings.
+static inline const char * swift_cuda_v2_setting(const char * name, const char * preset) {
+    const char * enabled = std::getenv("THUNDER_SWIFT_VOLTA_V2");
+    if (enabled && std::strcmp(enabled, "0") == 0) {
+        return nullptr;
+    }
+    return swift_cuda_setting(name, preset);
+}

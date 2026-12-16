@@ -56,7 +56,41 @@ The profile sets the context to 524,800 tokens, uses Q8_0 for both KV caches, an
 | Transfers | [Oboro VRAM](../tools/oboro-vram/README.md) pipelines eligible transfers through pinned memory when direct peer access is unavailable. Each GPU retains its own allocations. The bridge does not add hardware peer access or combine CUDA cores into one device. |
 | Checkpoints | On eligible two-device configurations the server can keep up to two target checkpoint payloads on CUDA1, with staging on CUDA0. This needs one slot, two checkpoints and `--cache-ram 0`. Explicit prompt reuse, missing hooks or insufficient capacity keep the normal host path. Set `THUNDER_SWIFT_SNAP5=0` to disable checkpoint transfers. Disabling VMM or peer copies at build time omits the bridge. |
 
-## Validation
+## Switching kernel sets
+
+Both templates use the same CUDA preset. The launcher enables `THUNDER_SWIFT_VOLTA=1` for `swift-512k`. Other profiles do not select it. Set `THUNDER_SWIFT_VOLTA_V2=0` in the server environment before launch to disable the new kernels and single-cell recurrent state views. This retains the older Volta settings, the selected template, the target output format, the draft vocabulary and the checkpoint policy. Start a new process after changing these variables.
+
+The kernels specialize four-position verification on SM70. The router prepares the input to the local experts and schedules independent projections of the shared expert. Recurrent replay reads the previous state before committing the next one. Attention fuses four-row index pooling with normalization, key rotation with K/V writes, and the final rotation with output gating. The graph checks tensor shapes, layouts and consumers before skipping intermediate operations. Unsupported patterns follow the existing operators.
+
+## v2.0.0 measurements
+
+These measurements compare two stages of the Swift optimizations, v10 and v11. They use the same Swift-Qwen4-35B-A3B Q4_K_M weights, 32 GiB V100, RTX 3060, Q8_0 output head and 120,864-row draft vocabulary. The v11 kernels are the basis of the v2.0.0 preset. The v10 column refers to a development baseline.
+
+| Chat template | v10 decode, tokens/s | v11 decode, tokens/s | v11 individual runs | v11 including prompt processing and local HTTP, tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 190.12 | **200.92** | 201.04, 200.80 | 181.93 |
+| Russian guidance | 194.91 | **206.27** | 205.94, 206.61 | 180.93 |
+
+Each warmed run used 12 English and Russian tasks with 384 generated tokens per task, temperature zero, seed 41 and no prompt reuse. Each template had one baseline run and two candidate runs. Decode rate divides the number of tokens after the first token of each response by total decode time. End-to-end rate includes all generated tokens and the full local request time. The 18,432 generated token IDs and the MTP proposal and acceptance counts in the candidate runs matched the corresponding baseline runs.
+
+With natural stopping, the original template averaged 209.69 tokens/s on 64 requests at temperature 1.0. Russian guidance averaged 179.22 tokens/s on two runs of 14 different requests at temperature 0.5. The two sets cover different tasks. A separate retrieval request brought the total to 79 distinct cases. All final answers, reasoning hashes, lengths and stop reasons matched the development baseline. Both stages passed 20 of 20 factual checks and 33 of 34 Python tasks. Both failed MBPP 277. These checks cover only the tested inputs and seeds.
+
+On two longer inputs with the original template, v11 reached 217.49 tokens/s at 19,599 prompt tokens and 193.59 tokens/s at 56,389. Each length was measured once. The configured 524,800-token window was not filled. These numbers measure text generation and exclude vision processing.
+
+## Reproducing the CUDA checks
+
+Build the shared CUDA backend and select an idle V100 with `CUDA_VISIBLE_DEVICES`. From the repository root, run the following commands.
+
+```bash
+bash tests/swift-volta/v2/compare.sh build/bin build/bin
+bash tests/swift-volta/check.sh build
+```
+
+The first command runs both kernel selections against the same library. You may instead pass two ABI-compatible directories containing the reference and candidate CUDA libraries. It compiles 23 small graphs with generated inputs, compares 301,612,368 bytes of output per selection, and checks the activation messages. A separate router case disables the grid optimization to check the fallback. The second command runs six earlier comparisons with the v2 paths disabled.
+
+Run `python3 profiles/test_profiles.py` and `python3 profiles/test_swift_prepare.py` to test the launcher and the preparation tool. Install the local GGUF reader and set `THUNDER_SERVER_HELP_BINARY` to your server executable to include all checks.
+
+## Earlier measurements
 
 The figures below compare two local optimization stages of Swift on the same weights and hardware. Both already used the Q8_0 output head and the same draft vocabulary. These figures do not measure a general speedup over ThunderLLM v1.0.0 or a quality change from the original F16 head.
 
@@ -71,5 +105,3 @@ Each timed request used temperature zero, seed 41, no prompt reuse and 384 outpu
 The separate answer check compared 78 final texts without forcing an output length. All matched across v6 and v7. The scored subset passed 20 of 20 factual checks and 33 of 34 Python tasks. Both versions failed MBPP 277. Text agreement alone does not establish factual or grammatical correctness.
 
 The integrated v1.1.0 profile reproduced all 4,608 token IDs and MTP counts in a fresh 12-prompt run at 156.02 tok/s. The two longer requests reached 174.49 and 155.28 tok/s respectively, with matching token IDs and MTP counts. All six prompt-reuse requests, all 78 final answers, and a separate retrieval check matched v7. The Russian profile reached the test service’s 13 GiB memory limit without swapping or an out-of-memory kill. Leave enough host memory for other workloads. Model files, generated sidecars, chat transcripts and machine logs are excluded from this release.
-
-To run the synthetic kernel checks on an idle V100 with the shared CUDA build, set `CUDA_VISIBLE_DEVICES` to that GPU and run `bash tests/swift-volta/check.sh build`. The script compares the same deterministic inputs with the three latest kernel changes disabled and enabled. Check the launcher and generator with `python3 profiles/test_profiles.py` and `python3 profiles/test_swift_prepare.py`.
