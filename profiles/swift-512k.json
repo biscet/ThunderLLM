@@ -74,7 +74,7 @@
     "0.0",
     "--alias",
     "oboro-swift",
-    "--no-cache-prompt",
+    "--cache-prompt",
     "--n-predict",
     "-1",
     "--reasoning-budget",

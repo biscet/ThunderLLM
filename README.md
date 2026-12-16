@@ -4,6 +4,13 @@
 
 Run GGUF models locally on Volta and mixed NVIDIA GPUs. ThunderLLM builds on llama.cpp and includes an OpenAI-compatible HTTP server, a CLI and a quantizer.
 
+## What's new in v2.0.1
+
+| Change | How it works |
+| --- | --- |
+| [Swift KV cache](docs/swift-volta.md#run) | Both chat templates in `swift-512k` now reuse matching prompt prefixes by default. Update the profile, restart the server and remove any client override that sets `cache_prompt` to `false`. |
+| Cache hits | Read `usage.prompt_tokens_details.cached_tokens` in the response. For streaming, set `stream_options.include_usage` to `true`. The first request after a restart starts with an empty cache. |
+
 ## What's new in v2.0.0
 
 | Change | How it works |

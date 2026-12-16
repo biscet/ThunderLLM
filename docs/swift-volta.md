@@ -43,7 +43,9 @@ systemd-run --user --scope -p MemorySwapMax=0 \
 
 The model alias is `oboro-swift`. The default port is 8080. Use `--port` to change it. The original template uses temperature 1.0. With `--ru-template` the default becomes 0.5. The generated template inserts guidance only when there is a user message and no explicit system or developer message. Pass `swift_guidance=false` in the chat template arguments to suppress the insertion.
 
-The profile sets the context to 524,800 tokens, uses Q8_0 for both KV caches, and allows three MTP proposals per step. No separate generation or reasoning limit is set. The context and available memory still bound each request. The profile disables prompt reuse by default.
+The profile sets the context to 524,800 tokens, uses Q8_0 for both KV caches, and allows three MTP proposals per step. No separate generation or reasoning limit is set. The context and available memory still bound each request.
+
+Both templates reuse matching prompt prefixes by default. The first request after a restart starts with an empty slot. An unrelated request can replace the prefix. A follow-up may need to replay a few tokens after the last checkpoint. To check reuse, read `usage.prompt_tokens_details.cached_tokens` in the chat completion response. For streaming requests set `stream_options.include_usage` to `true`. For a cold benchmark, pass `"cache_prompt": false` on each request.
 
 ## Data paths and compatibility
 
@@ -54,7 +56,7 @@ The profile sets the context to 524,800 tokens, uses Q8_0 for both KV caches, an
 | Draft projection | `--draft-ids` sets `THUNDER_SWIFT_DRAFT_IDS`. Omit it for full-vocabulary proposals. The optional file contains sorted, unique little-endian 32-bit IDs. The tested set had 120,864 rows, adding about 252 MiB to the Q8_0 head. Only single-token top-1 draft proposals use it. Verification uses all 248,320 rows. A LoRA on the output matrix bypasses the compact projection. Changing the head type or proposal set can change output. |
 | Four-position verification | The Volta path groups projections, fuses eligible hyper-connection operations, specializes the indexer and Q8_0 writes, and reduces repeated expert weight reads. The optimized router reduction explicitly preserves the first rounded product and subsequent fused multiply-add order. |
 | Transfers | [Oboro VRAM](../tools/oboro-vram/README.md) pipelines eligible transfers through pinned memory when direct peer access is unavailable. Each GPU retains its own allocations. The bridge does not add hardware peer access or combine CUDA cores into one device. |
-| Checkpoints | On eligible two-device configurations the server can keep up to two target checkpoint payloads on CUDA1, with staging on CUDA0. This needs one slot, two checkpoints and `--cache-ram 0`. Explicit prompt reuse, missing hooks or insufficient capacity keep the normal host path. Set `THUNDER_SWIFT_SNAP5=0` to disable checkpoint transfers. Disabling VMM or peer copies at build time omits the bridge. |
+| Checkpoints | Requests with prompt reuse enabled store checkpoints in host memory. The separate RAM prompt cache stays disabled (`--cache-ram 0`). For requests with `cache_prompt` set to `false`, the server can keep up to two target checkpoint payloads on CUDA1, with staging on CUDA0. This needs one slot, two checkpoints, CUDA hooks and enough device memory. Set `THUNDER_SWIFT_SNAP5=0` to disable checkpoint transfers. Disabling VMM or peer copies at build time omits the bridge. |
 
 ## Switching kernel sets
 

@@ -88,12 +88,14 @@ class ProfileTests(unittest.TestCase):
                         '--spec-type': 'draft-mtp', '--spec-draft-n-max': '3',
                     }.items():
                         self.assertEqual(cmd[cmd.index(key) + 1], expected)
-                    self.assertIn('--no-cache-prompt', cmd)
                     ids, template = folder / 'draft.bin', folder / 'ru.jinja'
                     ids.touch()
                     template.touch()
                     ru = json.loads(subprocess.check_output(
                         [*argv, '--draft-ids', str(ids), '--ru-template', str(template)], text=True))
+                    for command in (cmd, ru['command']):
+                        self.assertEqual(command.count('--cache-prompt'), 1)
+                        self.assertNotIn('--no-cache-prompt', command)
                     self.assertEqual(ru['environment_overrides']['THUNDER_SWIFT_DRAFT_IDS'], str(ids.resolve()))
                     self.assertEqual(ru['command'][-2:], ['--chat-template-file', str(template.resolve())])
                     self.assertEqual(ru['command'][cmd.index('--temp') + 1], '0.5')
