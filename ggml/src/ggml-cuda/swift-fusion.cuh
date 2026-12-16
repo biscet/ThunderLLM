@@ -1,0 +1,596 @@
+#pragma once
+
+// HC down-inject contains 256 gate inputs and 4 future residual coefficients.
+// Keep the full scale output alive. Use the same FP32 SiLU and half rounding
+// as unary.cu and convert.cu before the unmodified Q8_0 projection.
+static __global__ void swift_hc_act4(const float * raw, float * scaled, half * h, float sc, float bias) {
+    const int   k           = threadIdx.x;
+    const int   i           = blockIdx.x * 260 + k;
+    const float v           = sc * raw[i] + bias;
+    scaled[i]               = v;
+    h[blockIdx.x * 256 + k] = __float2half_rn(ggml_cuda_op_silu_single(v));
+    if (k < 4) {
+        scaled[i + 256] = sc * raw[i + 256] + bias;
+    }
+}
+
+// 4 consecutive values per thread, 512 threads in the same row, identical
+// grouping and block reduction to norm.cu rms_norm_f32<float,512,1,true,true>.
+template <bool Norm>
+static __global__ void swift_hc_post4(const float4 * x,
+                                      const float4 * res,
+                                      const float *  inj,
+                                      float4 *       out,
+                                      int            ld,
+                                      float          factor,
+                                      float          bias,
+                                      const float4 * gamma,
+                                      float4 *       norm,
+                                      float          eps) {
+    const int    r  = blockIdx.x;
+    const int    t  = blockIdx.y;
+    const int    c  = threadIdx.x;
+    const int    o  = (4 * t + r) * 512 + c;
+    const float  p  = factor * ggml_cuda_op_sigmoid_single(inj[t * ld + r]) + bias;
+    const float4 xv = x[t * 512 + c], rv = res[o];
+    float4       v = make_float4(xv.x * p + rv.x, xv.y * p + rv.y, xv.z * p + rv.z, xv.w * p + rv.w);
+    out[o]         = v;
+    if constexpr (Norm) {
+        const float4     g = gamma[r * 512 + c];
+        __shared__ float sm[32];
+        float            tmp = 0.f;
+        tmp += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        tmp               = block_reduce<block_reduce_method::SUM, 512>(tmp, sm);
+        const float scale = rsqrtf(tmp / 2048.f + eps);
+        norm[o]           = make_float4(scale * v.x * g.x, scale * v.y * g.y, scale * v.z * g.z, scale * v.w * g.w);
+    }
+}
+
+static int swift_hc7_mode() {
+    static const int mode = []() {
+        const char * s = swift_cuda_setting("THUNDER_SWIFT_HC7", "7");
+        return s && s[0] >= '1' && s[0] <= '7' && s[1] == 0 ? int(s[0] - '0') : 0;
+    }();
+    return mode;
+}
+
+static int swift_hc6_try(ggml_backend_cuda_context * ctx,
+                         ggml_cgraph *               cg,
+                         int                         i,
+                         const ggml_tensor *         inj  = nullptr,
+                         float                       k    = 0.f,
+                         float                       bias = 0.f);
+void       swift_hc7_down(const void *       w,
+                          const block_q8_1 * q,
+                          float *            scaled,
+                          half *             h,
+                          float              sc,
+                          float              bias,
+                          cudaStream_t       stream);
+
+static int swift_fuse_hc4(ggml_backend_cuda_context * ctx, ggml_cgraph * cg, int i) {
+    static const int mode = []() {
+        const char * f = swift_cuda_setting("THUNDER_SWIFT_FUSE4", "3");
+        return f ? atoi(f) : 0;
+    }();
+    if (!mode || !ctx->stream_context().concurrent_events.empty() ||
+        ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_VOLTA) {
+        return 0;
+    }
+    auto ** ns   = cg->nodes;
+    auto *  node = ns[i];
+    auto    cont = [](const ggml_tensor * t, int a, int b, int c = 1) {
+        return t && t->type == GGML_TYPE_F32 && t->ne[0] == a && t->ne[1] == b && t->ne[2] == c && t->ne[3] == 1 &&
+               ggml_is_contiguous(t) && t->data && (uintptr_t) t->data % 16 == 0;
+    };
+    auto apart = [](const ggml_tensor * a, const ggml_tensor * b) {
+        return (uintptr_t) a->data + ggml_nbytes(a) <= (uintptr_t) b->data ||
+               (uintptr_t) b->data + ggml_nbytes(b) <= (uintptr_t) a->data;
+    };
+    if ((mode & 1) && node->op == GGML_OP_SCALE && cont(node, 260, 4) && cont(node->src[0], 260, 4)) {
+        int j = ggml_cuda_next_real_node(cg, i);
+        if (j < 0 || j + 1 >= cg->n_nodes) {
+            return 0;
+        }
+        auto *s = ns[j], *mm = ns[j + 1];
+        if (!(s->flags & GGML_TENSOR_FLAG_COMPUTE) || !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            s->op != GGML_OP_UNARY || ggml_get_unary_op(s) != GGML_UNARY_OP_SILU || !cont(s, 256, 4) ||
+            (s->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cg, j) != 1 || mm->op != GGML_OP_MUL_MAT ||
+            mm->src[1] != s || !cont(mm, 8192, 4) || !ggml_cuda_q8_skinny_mul_mat_supported(mm->src[0], s, mm) ||
+            mm->src[0]->ne[0] != 256 || mm->src[0]->ne[1] != 8192) {
+            return 0;
+        }
+        auto * lo = s->src[0];
+        if (!lo || lo->data != node->data || lo->op != GGML_OP_VIEW || lo->src[0] != node ||
+            !ggml_are_same_shape(lo, s) || lo->type != GGML_TYPE_F32 || lo->nb[0] != 4 || lo->nb[1] != 260 * 4 ||
+            !ggml_cuda_fused_output_ranges_ok(node, { node->src[0] }) || !apart(node, mm) || !apart(node, mm->src[0])) {
+            return 0;
+        }
+        ggml_cuda_pool_alloc<half> h(ctx->pool(), 1024);
+        swift_hc_act4<<<4, 256, 0, ctx->stream()>>>((const float *) node->src[0]->data, (float *) node->data, h.get(),
+                                                    ggml_get_op_params_f32(node, 0), ggml_get_op_params_f32(node, 1));
+        CUDA_CHECK(cudaGetLastError());
+        const bool ok = ggml_cuda_q8_skinny_mul_mat(*ctx, mm->src[0], s, mm, h.get());
+        GGML_ASSERT(ok);
+        static const bool log = []() {
+            GGML_LOG_WARN("Swift HC4: scale, SiLU and FP16 fused\n");
+            return true;
+        }();
+        GGML_UNUSED(log);
+        return j + 1 - i;
+    }
+    if (!(mode & 2) || node->op != GGML_OP_UNARY || ggml_get_unary_op(node) != GGML_UNARY_OP_SIGMOID ||
+        !cont(node, 4, 4) || i + 2 >= cg->n_nodes) {
+        return 0;
+    }
+    auto *sc = ns[i + 1], *out = ns[i + 2];
+    if (sc->op != GGML_OP_SCALE || sc->src[0] != node || !cont(sc, 4, 4) || out->op != GGML_OP_DSV4_HC_POST ||
+        out->src[2] != sc || out->src[3] != nullptr || !cont(out, 2048, 4, 4) || !cont(out->src[0], 2048, 4) ||
+        !cont(out->src[1], 2048, 4, 4) ||
+        !ggml_can_fuse_subgraph(cg, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 2 })) {
+        return 0;
+    }
+    auto * inj = node->src[0];
+    if (!inj || inj->type != GGML_TYPE_F32 || !ggml_are_same_shape(inj, node) || !inj->data || inj->nb[0] != 4 ||
+        inj->nb[1] != 260 * 4 || !apart(out, inj) || !apart(out, out->src[0]) ||
+        !ggml_cuda_fused_output_ranges_ok(out, { out->src[1] })) {
+        return 0;
+    }
+    const auto * x    = (const float4 *) out->src[0]->data;
+    const auto * res  = (const float4 *) out->src[1]->data;
+    const auto * gate = (const float *) inj->data;
+    const float  k = ggml_get_op_params_f32(sc, 0), bias = ggml_get_op_params_f32(sc, 1);
+    auto *       dst = (float4 *) out->data;
+    if ((swift_hc7_mode() & 4) && i + 6 < cg->n_nodes && ns[i + 3]->op == GGML_OP_RMS_NORM &&
+        ns[i + 3]->src[0] == out) {
+        const int n = swift_hc6_try(ctx, cg, i + 3, inj, k, bias);
+        if (n > 0) {
+            return n + 3;
+        }
+    }
+    if ((mode & 4) && i + 4 < cg->n_nodes && ns[i + 3]->op == GGML_OP_RMS_NORM && ns[i + 4]->op == GGML_OP_MUL &&
+        ns[i + 3]->src[0] == out && ns[i + 4]->src[0] == ns[i + 3] && cont(ns[i + 4]->src[1], 2048, 4) &&
+        cont(ns[i + 3], 2048, 4, 4) && cont(ns[i + 4], 2048, 4, 4) &&
+        ggml_can_fuse_subgraph(cg, i,
+                               { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
+                               { i + 2, i + 4 }) &&
+        ggml_cuda_hc_mix_norm_ranges_ok(out, inj, ns[i + 3], ns[i + 4])) {
+        auto * mul = ns[i + 4];
+        swift_hc_post4<true>
+            <<<dim3(4, 4), 512, 0, ctx->stream()>>>(x, res, gate, dst, 260, k, bias, (const float4 *) mul->src[1]->data,
+                                                    (float4 *) mul->data, ggml_get_op_params_f32(ns[i + 3], 0));
+        CUDA_CHECK(cudaGetLastError());
+        static const bool log = []() {
+            GGML_LOG_WARN("Swift HC4: post with RMS fused\n");
+            return true;
+        }();
+        GGML_UNUSED(log);
+        return 4;
+    }
+    swift_hc_post4<false><<<dim3(4, 4), 512, 0, ctx->stream()>>>(x, res, gate, dst, 260, k, bias, nullptr, nullptr, 0);
+    CUDA_CHECK(cudaGetLastError());
+    static const bool log = []() {
+        GGML_LOG_WARN("Swift HC4: post fused\n");
+        return true;
+    }();
+    GGML_UNUSED(log);
+    return 2;
+}
+
+// Same Volta path as mul_mat_f<half2,32,4,8,false> in mmf.cuh. Each CTA
+// computes exactly one original tile. Only the choice of matrix is new.
+struct swift_mm5_projection {
+    const half2 * w;
+    float *       dst;
+    int           rows;
+};
+
+static __global__ void __launch_bounds__(256, 1) swift_mm5_mmf(swift_mm5_projection a,
+                                                               swift_mm5_projection b,
+                                                               swift_mm5_projection c,
+                                                               const float2 * __restrict__ y,
+                                                               const int ncols) {
+#if defined(VOLTA_MMA_AVAILABLE)
+    using namespace ggml_cuda_mma;
+    using A = tile<32, 4, half2, DATA_LAYOUT_I_MAJOR>;
+    using B = tile<8, 4, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>;
+    using C = tile<32, 8, float, DATA_LAYOUT_I_MAJOR>;
+    static_assert(MMF_ROWS_PER_BLOCK == 32 && mmf_get_padding() == 4, "SM70 MMF layout");
+    int row = blockIdx.x * 32;
+    if (row >= a.rows) {
+        row -= a.rows;
+        a = b;
+        if (row >= b.rows) {
+            row -= b.rows;
+            a = c;
+        }
+    }
+    const half2 * __restrict__ x = a.w + row * ncols;
+    float * __restrict__ dst     = a.dst + row;
+    const int              lane = threadIdx.x, warp = threadIdx.y;
+    extern __shared__ char swift_mm5_storage[];
+    constexpr int          pitch = 32 + mmf_get_padding();
+    half2 *                stage = (half2 *) swift_mm5_storage + warp * (32 * pitch);
+    C                      acc;
+    // Per-warp FP16 pairs, FP32 accumulator order, and mirrored B lanes
+    // match the ungrouped kernel. Keep the 4 zero-filled columns as well.
+    for (int col = warp * 32 + lane; col < ncols; col += 8 * 32) {
+        A fragments[8];
+        ggml_cuda_syncwarp();
+#    pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            stage[i * pitch + lane] = x[i * ncols + col];
+        }
+        ggml_cuda_syncwarp();
+#    pragma unroll
+        for (int k = 0; k < 32; k += 4) {
+            load_ldmatrix(fragments[k / 4], stage + k, pitch);
+        }
+        ggml_cuda_syncwarp();
+#    pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 f          = j < 4 ? y[j * ncols + col] : make_float2(0.0f, 0.0f);
+            stage[j * pitch + lane] = ggml_cuda_cast<half2>(f);
+        }
+        ggml_cuda_syncwarp();
+#    pragma unroll
+        for (int k = 0; k < 32; k += 4) {
+            B rhs;
+            load_ldmatrix(rhs, stage + k, pitch);
+            mma(acc, fragments[k / 4], rhs);
+        }
+    }
+    constexpr int kiw     = 8 * 32 + mmf_get_padding();
+    float *       partial = (float *) swift_mm5_storage;
+    __syncthreads();
+#    pragma unroll
+    for (int l = 0; l < C::ne; ++l) {
+        partial[C::get_j(l) * kiw + warp * 32 + C::get_i(l)] = acc.x[l];
+    }
+    __syncthreads();
+    if (warp >= 4) {
+        return;
+    }
+    float sum = 0.0f;
+#    pragma unroll
+    for (int i = 0; i < 8 * 32; i += 32) {
+        sum += partial[warp * kiw + i + lane];
+    }
+    dst[warp * a.rows + lane] = sum;
+#else
+    GGML_UNUSED_VARS(a, b, c, y, ncols);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Local to one graph traversal. Never keep a deferred node across captures.
+struct swift_mm5_state {
+    ggml_cuda_pool_alloc<float> tmp;
+    int                         pending = -1;
+};
+
+static int swift_mm5_mode() {
+    static const int mode = [] {
+        const char * s = swift_cuda_setting("THUNDER_SWIFT_MM5", "1");
+        return s && (s[0] == '1' || s[0] == '2') && !s[1] ? int(s[0] - '0') : 0;
+    }();
+    return mode;  // 1 = all, 2 = adjacent only
+}
+
+static bool swift_mm5_apart(const ggml_tensor * a, const ggml_tensor * b) {
+    const uintptr_t x = (uintptr_t) a->data, y = (uintptr_t) b->data;
+    return x < y ? y - x >= ggml_nbytes(a) : x - y >= ggml_nbytes(b);
+}
+
+static bool swift_mm5_try(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int & pos, swift_mm5_state & st, int mode) {
+    if (st.pending == pos) {
+        // The intermediate SSM ops may have reused the final destination.
+        // Publish the staged result here, in the original MM's stream slot.
+        CUDA_CHECK(cudaMemcpyAsync(g->nodes[pos]->data, st.tmp.get(), 64 * 4 * sizeof(float), cudaMemcpyDeviceToDevice,
+                                   ctx->stream()));
+        st.pending = -1;
+        return true;
+    }
+    if (st.pending >= 0 || pos + 1 >= g->n_nodes) {
+        return false;
+    }
+    const auto * first = g->nodes[pos];
+    const auto * x     = first->src[1];
+    if (!x || x->ne[0] != 2048 || x->ne[1] != 4 || first->src[0]->type != GGML_TYPE_F16) {
+        return false;
+    }
+    const auto & dev = ggml_cuda_info().devices[ctx->device];
+    if (dev.cc != GGML_CUDA_CC_VOLTA || dev.warp_size != 32 || !ctx->stream_context().concurrent_events.empty() ||
+        ggml_cuda_fusion_disabled()) {
+        return false;
+    }
+    const auto buft   = ggml_backend_cuda_buffer_type(ctx->device);
+    auto       matrix = [buft](const ggml_tensor * t, ggml_type type, int n0, int n1, size_t align) {
+        return t && t->buffer && t->buffer->buft == buft && t->data && (uintptr_t) t->data % align == 0 &&
+               t->type == type && t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == 1 && t->ne[3] == 1 &&
+               ggml_is_contiguous(t) && t->nb[0] == ggml_type_size(type) && t->nb[1] == t->nb[0] * n0;
+    };
+    if (!matrix(x, GGML_TYPE_F32, 2048, 4, alignof(float2))) {
+        return false;
+    }
+    auto matches = [&](int idx, int rows) {
+        if (idx >= g->n_nodes) {
+            return false;
+        }
+        const auto * d = g->nodes[idx];
+        if (d->op != GGML_OP_MUL_MAT || d->src[1] != x || d->view_src || !(d->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            (d->flags & GGML_TENSOR_FLAG_OUTPUT) || !matrix(d, GGML_TYPE_F32, rows, 4, alignof(float))) {
+            return false;
+        }
+        const auto * w = d->src[0];
+        return matrix(w, GGML_TYPE_F16, 2048, rows, alignof(half2)) && !w->view_src && w->op == GGML_OP_NONE &&
+               ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+               !ggml_cuda_op_mul_mat_use_fwht(d) && !ggml_cuda_should_use_mmvf(w, dev.cc, 32, 4) &&
+               ggml_cuda_should_use_mmf(w->type, dev.cc, 32, w->ne, w->nb, 4, false);
+    };
+    int       ids[] = { pos, pos + 1, pos + 2 };
+    int       n     = 2;
+    const int r     = int(first->ne[0]);
+    if (r == 8192) {
+        if (!matches(pos, r) || !matches(pos + 1, 512) || !matches(pos + 2, 512)) {
+            return false;
+        }
+        n = 3;
+    } else if (r == 512) {
+        if (!matches(pos, r) || !matches(pos + 1, 512)) {
+            return false;
+        }
+    } else if (r == 12288) {
+        if (!matches(pos, r)) {
+            return false;
+        }
+        int j = pos + 1;
+        for (; j < g->n_nodes && j <= pos + 48; ++j) {
+            const auto * t = g->nodes[j];
+            if (t->op == GGML_OP_MUL_MAT) {
+                break;
+            }
+            if (mode != 1) {
+                return false;
+            }
+            if (ggml_cuda_is_view_or_noop(t)) {
+                continue;
+            }
+            // Only step over known ops. The original shared activation must
+            // still represent exactly the same bytes at the second MM.
+            switch (t->op) {
+                case GGML_OP_CPY:
+                case GGML_OP_CONT:
+                case GGML_OP_CONCAT:
+                case GGML_OP_SSM_CONV:
+                case GGML_OP_UNARY:
+                case GGML_OP_L2_NORM:
+                case GGML_OP_RMS_NORM:
+                case GGML_OP_MUL:
+                case GGML_OP_SCALE:
+                case GGML_OP_GET_ROWS:
+                case GGML_OP_ADD:
+                case GGML_OP_DUP:
+                    break;
+                default:
+                    return false;
+            }
+            if (!t->data || !swift_mm5_apart(t, x)) {
+                return false;
+            }
+        }
+        if (j > pos + 48 || !matches(j, 64)) {
+            return false;
+        }
+        ids[1] = j;
+    } else {
+        return false;
+    }
+    const bool staged = ids[1] != pos + 1;
+    if (!staged) {
+        ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+        if (!ggml_can_fuse_subgraph(g, pos, n, ops, ids, n) ||
+            !ggml_cuda_check_fusion_memory_ranges(g, pos, n, ids, n)) {
+            return false;
+        }
+    }
+    swift_mm5_projection p[3] = {};
+    int                  rows = 0;
+    for (int a = 0; a < n; ++a) {
+        const auto * d = g->nodes[ids[a]];
+        if (!swift_mm5_apart(d, x)) {
+            return false;
+        }
+        for (int b = 0; b < n; ++b) {
+            const auto * other = g->nodes[ids[b]];
+            if (!swift_mm5_apart(d, other->src[0]) || (a != b && !swift_mm5_apart(d, other))) {
+                return false;
+            }
+        }
+        p[a] = { (const half2 *) d->src[0]->data, (float *) d->data, int(d->ne[0]) };
+        rows += p[a].rows;
+    }
+    if (staged) {
+        if (!st.tmp.get()) {
+            st.tmp.alloc(ctx->pool(), 64 * 4);
+        }
+        p[1].dst   = st.tmp.get();
+        st.pending = ids[1];
+    } else {
+        pos += n - 1;
+    }
+    constexpr size_t smem = 8 * 32 * 36 * sizeof(half2);
+    if (!(swift_mm6_mode() & 4) ||
+        !swift_mm6_launch(*ctx, (const float2 *) x->data, 2048, { p[0].w, p[0].dst, p[0].rows },
+                          { p[1].w, p[1].dst, p[1].rows }, { p[2].w, p[2].dst, p[2].rows })) {
+        swift_mm5_mmf<<<rows / 32, dim3(32, 8), smem, ctx->stream()>>>(p[0], p[1], p[2], (const float2 *) x->data,
+                                                                       2048 / 2);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    static thread_local unsigned reported = 0;
+    const unsigned               bit      = r == 8192 ? 1u : r == 512 ? 2u : staged ? 4u : 8u;
+    if (!(reported & bit)) {
+        reported |= bit;
+        GGML_LOG_WARN("THUNDER_SWIFT_MM5=%d active SM70 F16 M4 K2048 N=%d+%d+%d staged=%d\n", mode, p[0].rows,
+                      p[1].rows, p[2].rows, int(staged));
+    }
+    return true;
+}
+
+void swift_hc6_down(const void * w, const block_q8_1 * q, float * dst, cudaStream_t stream);
+
+// Keep materialized F32 values for the later HC mix. The Q8_1 copy is
+// private to the projection. Same grouping as rms_norm_f32<...,512,1>
+// and same rounding and integer sum as quantize_q8_1.
+template <bool Post>
+static __global__ void swift_hc6_norm(const float4 * x,
+                                      const float4 * gamma,
+                                      float4 *       dst,
+                                      block_q8_1 *   q,
+                                      float          eps,
+                                      const float4 * res,
+                                      const float *  inj,
+                                      float4 *       post,
+                                      float          k,
+                                      float          bias) {
+    const int    tid = threadIdx.x;
+    const int    i   = blockIdx.x * 512 + tid;
+    const float4 g   = gamma[i % 2048];
+    float4       v;
+    if constexpr (Post) {
+        const int    t = blockIdx.x / 4, r0 = blockIdx.x % 4;
+        const float  p = k * ggml_cuda_op_sigmoid_single(inj[t * 260 + r0]) + bias;
+        const float4 z = x[t * 512 + tid], rv = res[i];
+        v       = make_float4(z.x * p + rv.x, z.y * p + rv.y, z.z * p + rv.z, z.w * p + rv.w);
+        post[i] = v;
+    } else {
+        v = x[i];
+    }
+    __shared__ float sm[32];
+    float            s = 0.f;
+    s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    s               = block_reduce<block_reduce_method::SUM, 512>(s, sm);
+    const float  f  = rsqrtf(s / 2048.f + eps);
+    const float4 r  = make_float4(f * v.x * g.x, f * v.y * g.y, f * v.z * g.z, f * v.w * g.w);
+    dst[i]          = r;
+    float a         = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+    a               = warp_reduce_max<8>(a);
+    const float  d  = a / 127.f;
+    const int8_t x0 = a == 0.f ? 0 : roundf(r.x / d), x1 = a == 0.f ? 0 : roundf(r.y / d);
+    const int8_t x2 = a == 0.f ? 0 : roundf(r.z / d), x3 = a == 0.f ? 0 : roundf(r.w / d);
+    const int    sum  = warp_reduce_sum<8>((int) x0 + x1 + x2 + x3);
+    const int    lane = tid % 8;
+    const char4  code = make_char4(x0, x1, x2, x3);
+    ggml_cuda_memcpy_1<4>(q[i / 8].qs + 4 * lane, &code);
+    if (!lane) {
+        q[i / 8].ds = make_half2(d, d * sum);
+    }
+}
+
+static int swift_hc6_try(ggml_backend_cuda_context * ctx,
+                         ggml_cgraph *               cg,
+                         int                         i,
+                         const ggml_tensor *         inj,
+                         float                       k,
+                         float                       bias) {
+    static const bool enabled = []() {
+        const char *s = swift_cuda_setting("THUNDER_SWIFT_HCN6", "1"),
+                   *h = swift_cuda_setting("THUNDER_SWIFT_HC4", "1");
+        return s && !strcmp(s, "1") && h && !strcmp(h, "1");
+    }();
+    if (!enabled || i + 3 >= cg->n_nodes || !ctx->stream_context().concurrent_events.empty() ||
+        ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_VOLTA) {
+        return 0;
+    }
+    auto ** ns = cg->nodes;
+    auto *  r = ns[i], *m = ns[i + 1], *v = ns[i + 2];
+    int     mi = i + 3;
+    // The full four-token verification graph includes a second view of
+    // the normalized stream, required later by the HC mixer.
+    if ((swift_hc7_mode() & 1) && mi + 1 < cg->n_nodes && ns[mi]->op == GGML_OP_RESHAPE && ns[mi]->src[0] == v &&
+        ns[mi]->data == v->data) {
+        ++mi;
+    }
+    auto * mm = ns[mi];
+    if (r->op != GGML_OP_RMS_NORM || !(r->flags & GGML_TENSOR_FLAG_COMPUTE) || !(m->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        return 0;
+    }
+    if (m->op != GGML_OP_MUL || m->src[0] != r || v->op != GGML_OP_RESHAPE || v->src[0] != m ||
+        mm->op != GGML_OP_MUL_MAT || mm->src[1] != v || v->data != m->data || !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        !ggml_can_fuse_subgraph(cg, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 1 })) {
+        return 0;
+    }
+    auto ok = [](const ggml_tensor * t, int a, int b, int c = 1) {
+        return t && t->data && t->type == GGML_TYPE_F32 && t->ne[0] == a && t->ne[1] == b && t->ne[2] == c &&
+               t->ne[3] == 1 && ggml_is_contiguous(t) && !((uintptr_t) t->data % 16);
+    };
+    auto *x = r->src[0], *gamma = m->src[1], *w = mm->src[0];
+    if (!ok(x, 2048, 4, 4) || !ok(r, 2048, 4, 4) || !ok(m, 2048, 4, 4) || !ok(gamma, 2048, 4) || !ok(v, 8192, 4) ||
+        !ok(mm, 260, 4) || !w || w->type != GGML_TYPE_Q8_0 || w->ne[0] != 8192 || w->ne[1] != 260 ||
+        !ggml_is_matrix(w) || !ggml_is_contiguous(w) || !w->data || !w->buffer || w->op != GGML_OP_NONE ||
+        w->view_src || ggml_cuda_q8_skinny_is_repacked(w) || !ggml_backend_buft_is_cuda(w->buffer->buft) ||
+        ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+        !ggml_cuda_fused_output_ranges_ok(m, { x, gamma, w }) || !ggml_cuda_fused_output_ranges_ok(mm, { m, w })) {
+        return 0;
+    }
+    auto apart = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const auto x0 = (uintptr_t) a->data, y0 = (uintptr_t) b->data;
+        return x0 < y0 ? y0 - x0 >= ggml_nbytes(a) : x0 - y0 >= ggml_nbytes(b);
+    };
+    if (inj && (x->op != GGML_OP_DSV4_HC_POST || !apart(x, m) || !apart(x, gamma) || !apart(inj, m) ||
+                !apart(x->src[0], m) || !ggml_cuda_fused_output_ranges_ok(m, { x->src[1] }))) {
+        return 0;
+    }
+    ggml_cuda_pool_alloc<block_q8_1> q(ctx->pool(), 1024);
+    if (inj) {
+        swift_hc6_norm<true><<<16, 512, 0, ctx->stream()>>>(
+            (const float4 *) x->src[0]->data, (const float4 *) gamma->data, (float4 *) m->data, q.get(),
+            ggml_get_op_params_f32(r, 0), (const float4 *) x->src[1]->data, (const float *) inj->data,
+            (float4 *) x->data, k, bias);
+        CUDA_CHECK(cudaGetLastError());
+        static const bool once = []() {
+            GGML_LOG_WARN("Swift HC7: post + norm + Q8_1\n");
+            return true;
+        }();
+        GGML_UNUSED(once);
+    } else {
+        swift_hc6_norm<false><<<16, 512, 0, ctx->stream()>>>((const float4 *) x->data, (const float4 *) gamma->data,
+                                                             (float4 *) m->data, q.get(), ggml_get_op_params_f32(r, 0),
+                                                             nullptr, nullptr, nullptr, 0.f, 0.f);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    // Elide raw and SiLU only when neither has another consumer.
+    // The scaled tensor still supplies the four later injection values.
+    if ((swift_hc7_mode() & 2) && mi + 4 < cg->n_nodes && !(mm->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+        ggml_node_get_use_count(cg, mi) == 1) {
+        auto *sc = ns[mi + 1], *lo = ns[mi + 2], *act = ns[mi + 3], *up = ns[mi + 4];
+        if (sc->op == GGML_OP_SCALE && sc->src[0] == mm && ok(sc, 260, 4) && (sc->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+            lo->op == GGML_OP_VIEW && lo->src[0] == sc && lo->data == sc->data && lo->nb[0] == 4 &&
+            lo->nb[1] == 260 * 4 && lo->type == GGML_TYPE_F32 && ggml_are_same_shape(lo, act) &&
+            act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_SILU && act->src[0] == lo &&
+            ok(act, 256, 4) && (act->flags & GGML_TENSOR_FLAG_COMPUTE) && !(act->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            ggml_node_get_use_count(cg, mi + 3) == 1 && up->op == GGML_OP_MUL_MAT && up->src[1] == act &&
+            (up->flags & GGML_TENSOR_FLAG_COMPUTE) && ok(up, 8192, 4) && up->src[0]->ne[0] == 256 &&
+            up->src[0]->ne[1] == 8192 && ggml_cuda_q8_skinny_mul_mat_supported(up->src[0], act, up) && apart(sc, w) &&
+            apart(sc, up) && apart(sc, up->src[0]) && apart(up, up->src[0]) && apart(sc, m) && apart(m, up)) {
+            ggml_cuda_pool_alloc<half> h(ctx->pool(), 1024);
+            swift_hc7_down(w->data, q.get(), (float *) sc->data, h.get(), ggml_get_op_params_f32(sc, 0),
+                           ggml_get_op_params_f32(sc, 1), ctx->stream());
+            const bool success = ggml_cuda_q8_skinny_mul_mat(*ctx, up->src[0], act, up, h.get());
+            GGML_ASSERT(success);
+            static const bool once = []() {
+                GGML_LOG_WARN("Swift HC7: down + scale + SiLU + F16\n");
+                return true;
+            }();
+            GGML_UNUSED(once);
+            return mi + 4 - i;
+        }
+    }
+    swift_hc6_down(w->data, q.get(), (float *) mm->data, ctx->stream());
+    static const bool once = []() {
+        GGML_LOG_WARN("Swift HC6: norm and Q8_1\n");
+        return true;
+    }();
+    GGML_UNUSED(once);
+    return mi - i;
+}

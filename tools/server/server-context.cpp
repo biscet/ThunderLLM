@@ -22,6 +22,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "ggml-backend.h"
 #include "llama.h"
 #include "log.h"
 #include "sampling.h"
@@ -155,6 +156,95 @@ enum slot_state {
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
 };
+
+// Keep optional CUDA state in the shared_ptr control block so checkpoint
+// copies share ownership and the serialized format stays unchanged.
+struct swift_checkpoint_deleter {
+    void  (*begin)(void *, bool (*)(void *, void *, size_t)) = nullptr;
+    void *(*end)()     = nullptr;
+    void  (*load)(void *) = nullptr;
+    void  (*drop)(void *) = nullptr;
+
+    void * handle = nullptr;
+    const uint8_t * base = nullptr;
+    size_t bytes = 0;
+
+    void operator()(common_prompt_checkpoint * checkpoint) const noexcept {
+        if (handle) {
+            drop(handle);
+        }
+        delete checkpoint;
+    }
+};
+
+static std::shared_ptr<common_prompt_checkpoint> make_prompt_checkpoint(
+        const llama_model * model, const common_params & params, bool cache_prompt, bool has_prompt_cache) {
+    const char * flag = std::getenv("THUNDER_SWIFT_SNAP5");
+    if (!flag) {
+        flag = std::getenv("THUNDER_SWIFT_VOLTA");
+    }
+    if (!flag || std::strcmp(flag, "1") != 0 || !model || model->arch != LLM_ARCH_QWEN4EXP ||
+            params.n_gpu_layers == 0 || params.n_parallel != 1 || params.n_ctx_checkpoints != 2 ||
+            params.cache_ram_mib != 0 || has_prompt_cache || cache_prompt) {
+        return std::make_shared<common_prompt_checkpoint>();
+    }
+
+    // Resolve only the backend used by this model. The CUDA backend checks
+    // the physical device pair and available memory when capturing a tensor.
+    auto * reg = ggml_backend_reg_by_name("CUDA");
+    if (!reg || std::none_of(model->devices.begin(), model->devices.end(), [reg](const llama_device & d) {
+            return !d.is_meta && d.dev && ggml_backend_dev_backend_reg(d.dev) == reg;
+        })) {
+        return std::make_shared<common_prompt_checkpoint>();
+    }
+
+    swift_checkpoint_deleter api;
+    api.begin = reinterpret_cast<decltype(api.begin)>(ggml_backend_reg_get_proc_address(reg, "swift5_begin"));
+    api.end   = reinterpret_cast<decltype(api.end)>  (ggml_backend_reg_get_proc_address(reg, "swift5_end"));
+    api.load  = reinterpret_cast<decltype(api.load)> (ggml_backend_reg_get_proc_address(reg, "swift5_load"));
+    api.drop  = reinterpret_cast<decltype(api.drop)> (ggml_backend_reg_get_proc_address(reg, "swift5_drop"));
+    if (!api.begin || !api.end || !api.load || !api.drop) {
+        return std::make_shared<common_prompt_checkpoint>();
+    }
+    return std::shared_ptr<common_prompt_checkpoint>(new common_prompt_checkpoint{}, api);
+}
+
+struct swift_checkpoint_capture {
+    explicit swift_checkpoint_capture(const std::shared_ptr<common_prompt_checkpoint> & p)
+        : owner(std::get_deleter<swift_checkpoint_deleter>(p)), checkpoint(p.get()) {
+        if (owner) {
+            owner->begin(checkpoint, [](void * ctx, void * ptr, size_t size) {
+                const auto & data = static_cast<common_prompt_checkpoint *>(ctx)->data_tgt;
+                const auto base = reinterpret_cast<uintptr_t>(data.data());
+                const auto addr = reinterpret_cast<uintptr_t>(ptr);
+                return addr >= base && addr - base <= data.size() && size <= data.size() - (addr - base);
+            });
+        }
+    }
+
+    swift_checkpoint_capture(const swift_checkpoint_capture &) = delete;
+    swift_checkpoint_capture & operator=(const swift_checkpoint_capture &) = delete;
+
+    ~swift_checkpoint_capture() {
+        if (owner) {
+            owner->handle = owner->end();
+            owner->base   = checkpoint->data_tgt.data();
+            owner->bytes  = checkpoint->data_tgt.size();
+        }
+    }
+
+private:
+    swift_checkpoint_deleter * owner;
+    common_prompt_checkpoint * checkpoint;
+};
+
+static void materialize_prompt_checkpoint(const std::shared_ptr<const common_prompt_checkpoint> & p) {
+    const auto * owner = std::get_deleter<swift_checkpoint_deleter>(p);
+    if (owner && owner->handle) {
+        GGML_ASSERT(p->data_tgt.data() == owner->base && p->data_tgt.size() == owner->bytes);
+        owner->load(owner->handle);
+    }
+}
 
 struct server_slot; // forward declaration
 
@@ -2169,6 +2259,7 @@ private:
         slot.mem.seq_cp(slot_other->id, slot.id, 0, (llama_pos) n_past_new);
 
 
+        materialize_prompt_checkpoint(ckpt_other);
         ckpt_other->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         ckpt_other->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
@@ -3177,7 +3268,7 @@ private:
             slot.prompt.checkpoints.erase(it);
         }
 
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        auto ckpt = make_prompt_checkpoint(model_tgt, params_base, slot.task->params.cache_prompt, prompt_cache != nullptr);
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
@@ -3187,7 +3278,10 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        {
+            swift_checkpoint_capture capture(ckpt);
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -3260,6 +3354,7 @@ private:
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+            materialize_prompt_checkpoint(ckpt);
             ckpt_write_buf(ofs, cur.data_tgt,  n_written);
             ckpt_write_buf(ofs, cur.data_dft,  n_written);
             ckpt_write_buf(ofs, cur.data_spec, n_written);
@@ -4709,6 +4804,7 @@ private:
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
+                                    materialize_prompt_checkpoint(reuse.ckpt);
                                     if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                         if (cur.id_task != -1) {

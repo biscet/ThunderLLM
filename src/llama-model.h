@@ -896,6 +896,13 @@ struct llama_model {
     struct ggml_tensor * output_s    = nullptr;
     struct ggml_tensor * output_in_s = nullptr;
 
+    // Runtime-only projection. Its context and buffer are owned by pimpl->ctxs_bufs.
+    struct {
+        ggml_tensor * weight = nullptr;
+        ggml_tensor * ids    = nullptr;
+        ggml_tensor * mask   = nullptr;
+    } swift_draft;
+
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;
@@ -1200,6 +1207,8 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    void load_swift_draft(const char * path);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

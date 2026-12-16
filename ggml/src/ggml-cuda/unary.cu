@@ -1,3 +1,6 @@
+#include "swift-config.cuh"
+
+#include <cstdlib>
 // The scale+silu fusion ports the scaled activation epilogue of Strata's fused_gr kernels
 // (MIT, https://github.com/Niko1221/Strata src/kernels/cuda/fused_gr.cu, see licenses/LICENSE-strata).
 #include "unary.cuh"
@@ -164,7 +167,70 @@ static void unary_cuda_strided(const T * x, T * dst, const int k,const int64_t n
     ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params, x, dst, k, ne00,ne01,ne02,nb00,nb01,nb02,nb03);
 }
 
+static bool swift_small4_enabled() {
+    static const bool enabled = [] {
+        const char * flag = swift_cuda_setting("THUNDER_SWIFT_SMALL4", "1");
+        return flag && flag[0] == '1' && flag[1] == '\0';
+    }();
+    return enabled;
+}
+
+// Use the same byte strides and FP32 operation as unary_op_kernel_strided.
+// Only the index decomposition changes. At most 1024 elements means the
+// fastdiv numerators (and their intermediate sums) fit in uint32_t.
+template <float (*op)(float), bool rows_only>
+static __global__ void swift_small4_strided(const float *  x,
+                                            float *        dst,
+                                            const uint32_t k,
+                                            const uint3    ne0,
+                                            const uint3    ne1,
+                                            const uint3    ne2,
+                                            const size_t   nb0,
+                                            const size_t   nb1,
+                                            const size_t   nb2,
+                                            const size_t   nb3) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+
+    const uint2 d0  = fast_div_modulo(i, ne0);
+    size_t      off = size_t(d0.y) * nb0;
+    if constexpr (rows_only) {
+        off += size_t(d0.x) * nb1;
+    } else {
+        const uint2 d1 = fast_div_modulo(d0.x, ne1);
+        const uint2 d2 = fast_div_modulo(d1.x, ne2);
+        off += size_t(d1.y) * nb1 + size_t(d2.y) * nb2 + size_t(d2.x) * nb3;
+    }
+    const float * src_ptr = (const float *) ((const char *) x + off);
+    ggml_cuda_pdl_sync();
+    dst[i] = ggml_cuda_cast<float>(op(ggml_cuda_cast<float>(*src_ptr)));
+}
+
 template <float (*op)(float)>
+static bool swift_small4_try(const ggml_tensor * src, ggml_tensor * dst, cudaStream_t stream) {
+    if (!swift_small4_enabled()) {
+        return false;
+    }
+    const int64_t k = ggml_nelements(src);
+    if (k <= 0 || k > 1024 || !ggml_is_contiguous(dst) || !ggml_are_same_shape(src, dst)) {
+        return false;
+    }
+    const bool                           rows_only = src->ne[2] == 1 && src->ne[3] == 1;
+    const uint3                          ne0       = init_fastdiv_values(src->ne[0]);
+    const uint3                          ne1       = rows_only ? make_uint3(0, 0, 0) : init_fastdiv_values(src->ne[1]);
+    const uint3                          ne2       = rows_only ? make_uint3(0, 0, 0) : init_fastdiv_values(src->ne[2]);
+    const int                            blocks    = (int(k) + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params params(dim3(blocks), CUDA_NEG_BLOCK_SIZE, 0, stream);
+    auto kernel = rows_only ? swift_small4_strided<op, true> : swift_small4_strided<op, false>;
+    ggml_cuda_kernel_launch(kernel, params, (const float *) src->data, (float *) dst->data, uint32_t(k), ne0, ne1, ne2,
+                            src->nb[0], src->nb[1], src->nb[2], src->nb[3]);
+    return true;
+}
+
+template <float (*op)(float), bool small4 = false>
 void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const void * src0_d = src0->data;
@@ -193,6 +259,11 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 src0->ne[0], src0->ne[1], src0->ne[2],
                 src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream);
         } else {
+            if constexpr (small4) {
+                if (swift_small4_try<op>(src0, dst, stream)) {
+                    return;
+                }
+            }
             unary_cuda_strided<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0),
                 src0->ne[0], src0->ne[1], src0->ne[2],
                 src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream);
@@ -229,7 +300,7 @@ void ggml_cuda_op_gelu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 }
 
 void ggml_cuda_op_silu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_unary<op_silu>(ctx, dst);
+    ggml_cuda_op_unary<op_silu, true>(ctx, dst);
 }
 
 void ggml_cuda_op_tanh(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -241,7 +312,7 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 
 void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_unary<op_sigmoid>(ctx, dst);
+    ggml_cuda_op_unary<op_sigmoid, true>(ctx, dst);
 }
 
 void ggml_cuda_op_hardsigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

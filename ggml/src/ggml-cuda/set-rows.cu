@@ -1,5 +1,6 @@
-#include "set-rows.cuh"
 #include "cpy-utils.cuh"
+#include "set-rows.cuh"
+#include "swift-config.cuh"
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
@@ -80,6 +81,32 @@ static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
     GGML_UNUSED(ne13);
 }
 
+// One warp per Q8_0 block for short SET_ROWS scatters. Same scale,
+// reciprocal and roundf as quantize_f32_q8_0_block in cpy-utils.cuh.
+static __global__ void swift_kv6(const float * __restrict__ x,
+                                 const int64_t * __restrict__ ids,
+                                 block_q8_0 * __restrict__ dst,
+                                 int     blocks,
+                                 int64_t sx,
+                                 int64_t si,
+                                 int64_t sd) {
+    int b = blockIdx.x * 4 + threadIdx.y;
+    if (b >= blocks) {
+        return;
+    }
+    int           lane = threadIdx.x;
+    const int64_t idx  = ids[blockIdx.y * si];
+    const float   v    = x[blockIdx.y * sx + b * 32 + lane];
+    const float   amax = warp_reduce_max<32>(fmaxf(0.f, fabsf(v)));
+    const float   d    = amax / 127.f;
+    const float   id   = d ? 1.f / d : 0.f;
+    block_q8_0 *  y    = dst + idx * sd + b;
+    if (!lane) {
+        y->d = d;
+    }
+    y->qs[lane] = roundf(v * id);
+}
+
 // Template dispatch function for quantized set_rows
 template<typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float*, block_type*)>
 static void set_rows_cuda_quant(
@@ -114,6 +141,26 @@ static void set_rows_cuda_quant(
         const uint3 ne11_fd = init_fastdiv_values((uint32_t) ne11);
         const uint3 ne12_fd = init_fastdiv_values((uint32_t) ne12);
 
+        if constexpr (std::is_same_v<block_type, block_q8_0> && std::is_same_v<idx_t, int64_t> &&
+                      std::is_same_v<src_t, float> && qk == 32) {
+            static const bool enabled = []() {
+                const char * f = swift_cuda_setting("THUNDER_SWIFT_KV6", "1");
+                return f && !strcmp(f, "1");
+            }();
+            if (enabled && ne02 == 1 && ne03 == 1 && ne01 <= 4 && ne00 <= 8192 && ne10 >= ne01 &&
+                nb1 % sizeof(block_q8_0) == 0 &&
+                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+                swift_kv6<<<dim3((ne00 + 127) / 128, ne01), dim3(32, 4), 0, stream>>>(
+                    src0_d, src1_d, dst_d, ne00 / 32, s01, s10, nb1 / sizeof(block_q8_0));
+                CUDA_CHECK(cudaGetLastError());
+                static const bool once = []() {
+                    GGML_LOG_WARN("Swift KV6: warp Q8_0 SET_ROWS\n");
+                    return true;
+                }();
+                GGML_UNUSED(once);
+                return;
+            }
+        }
         k_set_rows_quant<src_t, idx_t, block_type, qk, quantize_func><<<grid_size, block_size, 0, stream>>>(
             src0_d, src1_d, dst_d, ne_total, ne10, ne11, ne12, ne13, s01, s02, s03, s10, s11, s12, s1, s2, s3, ne00_fd,
             ne01_fd, ne02_fd, ne11_fd, ne12_fd);

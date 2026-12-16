@@ -1,15 +1,16 @@
-#include <cstdlib>
-#include <cstring>
-#include "mmvq.cuh"
 #include "convert.cuh"
 #include "ggml-cuda-expert.cuh"
+#include "mmvq.cuh"
 #include "quantize.cuh"
+#include "swift-config.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
@@ -1079,7 +1080,7 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     const uint32_t token_idx   = threadIdx.y;
-    const int      row0        = c_rows_per_block*blockIdx.x;
+    const int      row0             = c_rows_per_block * (blockIdx.x + blockIdx.z * gridDim.x);
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
@@ -1236,6 +1237,130 @@ static std::pair<dim3, dim3> calc_launch_params(
     return {block_nums, block_dims};
 }
 
+// Each CTA owns one row. Keep the two-row MMVQ kernel's lane partition,
+// per-thread accumulation order, warp order and final writer lane.
+__launch_bounds__(128, 1) static __global__ void swift_hc4_q8_0(const void * __restrict__ vx,
+                                                                const void * __restrict__ vy,
+                                                                float * __restrict__ dst,
+                                                                const uint32_t stride_col_dst) {
+    constexpr int qk     = ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qk;
+    constexpr int qi     = ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qi;
+    constexpr int vdr    = get_vdr_mmvq(GGML_TYPE_Q8_0);
+    constexpr int blocks = 8192 / qk;
+    constexpr int step   = vdr * 4 * 32 / qi;
+    static_assert(qk == QK8_1 && blocks == 256 && step == 32 && qi / vdr == 4, "Unexpected Q8_0 MMVQ lane partition");
+    const int          row    = blockIdx.x;
+    const int          warp   = threadIdx.y;
+    const int          lane   = threadIdx.x;
+    const int          tid    = 32 * warp + lane;
+    const int          kqs    = vdr * (tid % (qi / vdr));
+    const block_q8_1 * y      = (const block_q8_1 *) vy;
+    float              tmp[4] = {};
+    ggml_cuda_pdl_sync();
+#pragma unroll 4
+    for (int it = 0; it < blocks / step; ++it) {
+        const int kbx = tid / (qi / vdr) + it * step;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            tmp[j] += vec_dot_q8_0_q8_1(vx, &y[j * blocks + kbx], row * blocks + kbx, kqs);
+        }
+    }
+
+    // Transpose across warps so each warp finishes one column concurrently.
+    __shared__ float partial[4][4][32];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        partial[warp][j][lane] = tmp[j];
+    }
+    __syncthreads();
+    float sum = partial[0][warp][lane];
+#pragma unroll
+    for (int w = 1; w < 4; ++w) {
+        sum += partial[w][warp][lane];
+    }
+    sum = warp_reduce_sum<32>(sum);
+    if (lane == (row & 1)) {
+        dst[warp * stride_col_dst + row] = sum;
+    }
+}
+
+static __global__ void swift_hc7_act(const void * __restrict__ vx,
+                                     const void * __restrict__ vy,
+                                     float * __restrict__ dst,
+                                     half * __restrict__ h,
+                                     float sc,
+                                     float bias) {
+    constexpr int qk     = ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qk;
+    constexpr int qi     = ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qi;
+    constexpr int vdr    = get_vdr_mmvq(GGML_TYPE_Q8_0);
+    constexpr int blocks = 8192 / qk;
+    constexpr int step   = vdr * 4 * 32 / qi;
+    static_assert(qk == QK8_1 && blocks == 256 && step == 32 && qi / vdr == 4, "Unexpected Q8_0 MMVQ lane partition");
+    const int          row    = blockIdx.x;
+    const int          warp   = threadIdx.y;
+    const int          lane   = threadIdx.x;
+    const int          tid    = 32 * warp + lane;
+    const int          kqs    = vdr * (tid % (qi / vdr));
+    const block_q8_1 * y      = (const block_q8_1 *) vy;
+    float              tmp[4] = {};
+    ggml_cuda_pdl_sync();
+#pragma unroll 4
+    for (int it = 0; it < blocks / step; ++it) {
+        const int kbx = tid / (qi / vdr) + it * step;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            tmp[j] += vec_dot_q8_0_q8_1(vx, &y[j * blocks + kbx], row * blocks + kbx, kqs);
+        }
+    }
+
+    // Transpose across warps so each warp finishes one column concurrently.
+    __shared__ float partial[4][4][32];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        partial[warp][j][lane] = tmp[j];
+    }
+    __syncthreads();
+    float sum = partial[0][warp][lane];
+#pragma unroll
+    for (int w = 1; w < 4; ++w) {
+        sum += partial[w][warp][lane];
+    }
+    sum = warp_reduce_sum<32>(sum);
+    if (lane == (row & 1)) {
+        const float u         = sc * sum + bias;
+        dst[warp * 260 + row] = u;
+        if (row < 256) {
+            h[warp * 256 + row] = __float2half_rn(ggml_cuda_op_silu_single(u));
+        }
+    }
+}
+
+void swift_hc7_down(const void *       w,
+                    const block_q8_1 * q,
+                    float *            scaled,
+                    half *             h,
+                    float              sc,
+                    float              bias,
+                    cudaStream_t       stream);
+
+void swift_hc7_down(const void *       w,
+                    const block_q8_1 * q,
+                    float *            scaled,
+                    half *             h,
+                    float              sc,
+                    float              bias,
+                    cudaStream_t       stream) {
+    swift_hc7_act<<<260, dim3(32, 4), 0, stream>>>(w, q, scaled, h, sc, bias);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void swift_hc6_down(const void * w, const block_q8_1 * q, float * dst, cudaStream_t stream);
+
+void swift_hc6_down(const void * w, const block_q8_1 * q, float * dst, cudaStream_t stream) {
+    swift_hc4_q8_0<<<260, dim3(32, 4), 0, stream>>>(w, q, dst, 260);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1261,6 +1386,26 @@ static void mul_mat_vec_q_switch_fusion(
 
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
+    if constexpr (type == GGML_TYPE_Q8_0 && c_ncols_dst == 4 && !small_k && !halve_iters) {
+        static const bool hc4 = [] {
+            const char * s = swift_cuda_setting("THUNDER_SWIFT_HC4", "1");
+            return s && std::strcmp(s, "1") == 0;
+        }();
+        if (hc4 && ncols_x == 8192 && nrows_x == 260 && stride_row_x == 256 && stride_col_y == 256 &&
+            stride_col_dst >= 260 && !ids && !has_fusion && !fusion.shared_up && !fusion.expert_ptrs &&
+            block_nums.x == 130 && block_nums.y == 1 && block_nums.z == 1 && block_dims.x == 32 && block_dims.y == 4 &&
+            block_dims.z == 1 && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+            static const bool announced = [] {
+                GGML_LOG_INFO("SM70 Swift HC4 Q8_0 active (8192 x 260 x 4, 260 CTAs)\n");
+                return true;
+            }();
+            GGML_UNUSED(announced);
+            const ggml_cuda_kernel_launch_params p(dim3(260), block_dims, 0, stream);
+            ggml_cuda_kernel_launch(swift_hc4_q8_0, p, vx, vy, dst, stride_col_dst);
+            return;
+        }
+    }
+
     // V100 uses four warps for 2--4 MMVQ columns. Keep the same K reduction partition for wider dense verifier blocks.
     if constexpr (c_ncols_dst >= 5 && c_ncols_dst <= 8 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0)) {
         static const bool enabled = [] { const char *s = std::getenv("QWEN38_WIDE_MMVQ_FOUR_WARPS"); return s && std::strcmp(s,"1") == 0; }();
@@ -1284,6 +1429,14 @@ static void mul_mat_vec_q_switch_fusion(
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, lut);
 }
 
+// Group adjacent routes for the same row range. No change to the dot
+// products, token/route order in memory, or final reduction order.
+static unsigned int swift_tile6(const char * flag) {
+    const char * v = swift_cuda_setting(flag, "16");
+    const int    n = v ? atoi(v) : 0;
+    return n >= 4 && n <= 256 && (n & (n - 1)) == 0 ? n : 512;
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_moe_launch(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1300,7 +1453,17 @@ static void mul_mat_vec_q_moe_launch(
 
     static_assert(rows_per_block % 2 == 0);
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
+    dim3                  block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
+    static const unsigned tile = swift_tile6("THUNDER_SWIFT_GATE6");
+    if (tile != 512 && swiglu && !fusion.shared_up && ncols_dst == 4 && ncols_x == 2048 && nrows_x == 1024 &&
+        nchannels_dst == 8 && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+        block_nums             = dim3(tile, 8, 512 / tile);
+        static const bool once = []() {
+            GGML_LOG_WARN("Swift gate6 tile %u\n", tile);
+            return true;
+        }();
+        GGML_UNUSED(once);
+    }
     const dim3 block_dims(warp_size, ncols_dst);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
@@ -2555,7 +2718,7 @@ static mmvq_moe_src0 mmvq_moe_src0_resolve(const ggml_tensor * src0, const char 
 // Q8_1 activation and dot products, keeping the original FP32 router sum order.
 static bool sm70_moe_down_supported(const ggml_tensor * down, const int cc) {
     static const bool enabled = [] {
-        const char * value = std::getenv("GGML_CUDA_SM70_MOE_DOWN");
+        const char * value = swift_cuda_setting("GGML_CUDA_SM70_MOE_DOWN", "1");
         return value && std::strcmp(value, "1") == 0;
     }();
     if (!enabled || cc != GGML_CUDA_CC_VOLTA || ggml_mul_mat_id_is_expert_parallel(down)) {
@@ -2576,12 +2739,74 @@ static bool sm70_moe_down_supported(const ggml_tensor * down, const int cc) {
         ids->nb[1] / sizeof(int32_t) <= INT32_MAX / 4 && !ggml_cuda_expert_is_store(bank);
 }
 
+// One warp per route. Keep mmvq_moe_rows and its lane-to-row mapping
+// unchanged. Fetch router weights before the dot, avoiding global reads
+// in the serial part of the epilogue after the block barrier.
+template <ggml_type type, bool paired>
+static __global__ void swift_moe_down7(const mmvq_moe_reduce_args a, const block_q8_1 * xq, const int stride) {
+    constexpr int rows   = 4;
+    const int     route  = threadIdx.y;
+    const int     token  = blockIdx.y;
+    const int     row    = (blockIdx.x + gridDim.x * blockIdx.z) * rows;
+    const int     slot   = token * 8 + route;
+    const bool    reduce = route == 0 && threadIdx.x < rows;
+    using entry          = typename std::conditional<paired, float2, float>::type;
+    __shared__ entry partial[8][rows];
+
+    const int el = ggml_cuda_expert_local(a.lut, a.ids[token * a.ids_stride + route]);
+    float4    lo = {}, hi = {};
+    float     weight = 0.0f;
+    if constexpr (paired) {
+        weight = __ldg(a.weights + slot);
+    } else if (reduce) {
+        const float4 * w = reinterpret_cast<const float4 *>(a.weights + token * 8);
+        lo               = __ldg(w);
+        hi               = __ldg(w + 1);
+    }
+    float tmp[rows] = {};
+    if (el >= 0) {
+        const int base = el * a.stride_channel_x + row * a.stride_row_x;
+        mmvq_moe_rows<type, rows>(a.vx, xq + slot * stride, base, a.stride_row_x, 512 / QK_K, tmp);
+    }
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+        if (threadIdx.x == i) {
+            if constexpr (paired) {
+                partial[route][i] = make_float2(tmp[i], weight);
+            } else {
+                partial[route][i] = tmp[i];
+            }
+        }
+    }
+    __syncthreads();
+    if (reduce) {
+        const float weights[8] = { lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w };
+        float       sum        = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const entry p = partial[i][threadIdx.x];
+            float       value, w;
+            if constexpr (paired) {
+                value = p.x;
+                w     = p.y;
+            } else {
+                value = p;
+                w     = weights[i];
+            }
+            // m6b rounds route 0 first, then fuses routes 1..7 in order.
+            // A plain sum + value*w lets nvcc round route 1 first instead.
+            sum = i == 0 ? __fmul_rn(value, w) : __fmaf_rn(value, w, sum);
+        }
+        a.dst[token * a.stride_col_dst + row + threadIdx.x] = sum;
+    }
+}
+
 template <ggml_type type>
 static __global__ void sm70_moe_down(const mmvq_moe_reduce_args a, const block_q8_1 * xq, const int stride) {
     constexpr int rows = 4;
     const int route = threadIdx.y;
     const int token = blockIdx.y;
-    const int row   = blockIdx.x * rows;
+    const int        row   = (blockIdx.x + gridDim.x * blockIdx.z) * rows;
     const int el    = ggml_cuda_expert_local(a.lut, a.ids[token*a.ids_stride + route]);
     __shared__ float partial[8][rows];
     float tmp[rows] = {};
@@ -2723,6 +2948,20 @@ void ggml_cuda_mmvq_moe_gate_up_h(ggml_backend_cuda_context & ctx, const ggml_te
     CUDA_CHECK(cudaGetLastError());
 }
 
+static __global__ void sm70_down_half_q8(const half * x, block_q8_1 * y) {
+    const int    i  = blockIdx.x * 128 + threadIdx.x;
+    const int    ib = i / QK8_1, iqs = i % QK8_1;
+    const float  xi   = __half2float(x[i]);
+    const float  amax = warp_reduce_max<QK8_1>(fabsf(xi));
+    const float  d    = amax / 127.0f;
+    const int8_t q    = amax == 0.0f ? 0 : roundf(xi / d);
+    const int    sum  = warp_reduce_sum<QK8_1>((int) q);
+    y[ib].qs[iqs]     = q;
+    if (iqs == 0) {
+        y[ib].ds = make_half2(d, d * sum);
+    }
+}
+
 void ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx, const ggml_tensor * down,
         const ggml_tensor * weights, const ggml_tensor * expert_scale, ggml_tensor * dst,
         const char * const * expert_ptrs, const half * act_h) {
@@ -2769,17 +3008,70 @@ void ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx, const ggml_
         GGML_UNUSED(announced);
         const float * x = (const float *) a.act;
         ggml_cuda_pool_alloc<float> converted(ctx.pool());
-        if (act_h != nullptr || src1->type == GGML_TYPE_F16) {
+        static const bool           half_q8 = [] {
+            const char * s = swift_cuda_setting("GGML_CUDA_SM70_DOWN_HALF_Q8", "1");
+            return s && std::strcmp(s, "1") == 0;
+        }();
+        const bool from_half = act_h != nullptr || src1->type == GGML_TYPE_F16;
+        const bool direct    = half_q8 && from_half && ggml_nelements(src1) == 4096 * a.n_tokens;
+        if (from_half && !direct) {
             converted.alloc(ggml_nelements(src1));
             ggml_get_to_fp32_cuda(GGML_TYPE_F16)(a.act, converted.get(), ggml_nelements(src1), ctx.stream());
             x = converted.get();
         }
-        const int padded = GGML_PAD(a.ncols_x, MATRIX_ROW_PADDING);
+        const int                        padded = direct ? 512 : GGML_PAD(a.ncols_x, MATRIX_ROW_PADDING);
         ggml_cuda_pool_alloc<block_q8_1> xq(ctx.pool(), a.n_tokens*8*(padded/QK8_1));
-        quantize_row_q8_1_cuda(x, xq.get(), a.ncols_x, a.ncols_x, 8*a.ncols_x, 8*a.ncols_x*a.n_tokens,
-                              padded, 8, a.n_tokens, 1, ctx.stream());
+        if (direct) {
+            static const bool announced_half = [] {
+                GGML_LOG_INFO("SM70 MoE down direct F16 to Q8_1 active\n");
+                return true;
+            }();
+            GGML_UNUSED(announced_half);
+            sm70_down_half_q8<<<32 * a.n_tokens, 128, 0, ctx.stream()>>>((const half *) a.act, xq.get());
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            quantize_row_q8_1_cuda(x, xq.get(), a.ncols_x, a.ncols_x, 8 * a.ncols_x, 8 * a.ncols_x * a.n_tokens, padded,
+                                   8, a.n_tokens, 1, ctx.stream());
+        }
         auto kernel = src0->type == GGML_TYPE_Q5_K ? sm70_moe_down<GGML_TYPE_Q5_K> : sm70_moe_down<GGML_TYPE_Q6_K>;
-        kernel<<<dim3(a.nrows_x/4, a.n_tokens), dim3(WARP_SIZE, 8), 0, ctx.stream()>>>(a, xq.get(), padded/QK8_1);
+        static const unsigned tile = swift_tile6("THUNDER_SWIFT_DOWN6");
+        dim3                  grid(a.nrows_x / 4, a.n_tokens);
+        if (tile != 512 && a.nrows_x == 2048 && a.n_tokens == 4) {
+            grid                   = dim3(tile, 4, 512 / tile);
+            static const bool once = []() {
+                GGML_LOG_WARN("Swift down6 tile %u\n", tile);
+                return true;
+            }();
+            GGML_UNUSED(once);
+        }
+        static const int down7 = [] {
+            const char * s = swift_cuda_setting("THUNDER_SWIFT_DOWN7", "1");
+            if (s && !std::strcmp(s, "1")) {
+                return 1;
+            }
+            if (s && !std::strcmp(s, "2")) {
+                return 2;
+            }
+            return 0;
+        }();
+        // Keep the original kernel for separate expert scales and for any
+        // unaligned float4 access. All other guards come from sm70_moe_down_supported.
+        if (down7 && !a.expert_scale && a.n_used == 8 && a.ncols_x == 512 && a.nrows_x == 2048 &&
+            (down7 == 2 || (uintptr_t(a.weights) % alignof(float4)) == 0)) {
+            if (down7 == 1) {
+                kernel = src0->type == GGML_TYPE_Q5_K ? swift_moe_down7<GGML_TYPE_Q5_K, false> :
+                                                        swift_moe_down7<GGML_TYPE_Q6_K, false>;
+            } else {
+                kernel = src0->type == GGML_TYPE_Q5_K ? swift_moe_down7<GGML_TYPE_Q5_K, true> :
+                                                        swift_moe_down7<GGML_TYPE_Q6_K, true>;
+            }
+            static const bool announced7 = [] {
+                GGML_LOG_WARN("Swift SM70 MoE down7 mode %d\n", down7);
+                return true;
+            }();
+            GGML_UNUSED(announced7);
+        }
+        kernel<<<grid, dim3(WARP_SIZE, 8), 0, ctx.stream()>>>(a, xq.get(), padded / QK8_1);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

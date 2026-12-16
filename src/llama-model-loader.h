@@ -341,6 +341,8 @@ struct llama_model_loader {
 
     bool is_type_converted(const struct ggml_tensor * tensor) const;
 
+    bool is_swift_head(const ggml_tensor * tensor, ggml_backend_buffer_type_t buft);
+
 
 
     struct ggml_tensor * create_tensor(

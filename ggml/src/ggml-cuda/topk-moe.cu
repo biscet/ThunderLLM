@@ -1,5 +1,6 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
+#include "swift-config.cuh"
 #include "topk-moe.cuh"
 
 #include <cmath>
@@ -225,19 +226,19 @@ static __device__ __forceinline__ void topk_moe_quantize_block(const ggml_cuda_t
 
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
-template <int n_experts, bool has_bias>
-__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
-__global__ void topk_moe_cuda(const float *         logits,
-                              float *               weights,
-                              int32_t *             ids,
-                              float *               bias,
-                              const int             n_rows,
-                              const int             n_expert_used,
-                              const float           clamp_val,
-                              const float           scale_val,
-                              const topk_moe_config config,
-                              const ggml_cuda_topk_moe_quant quant) {
-
+template <int n_experts, bool has_bias, bool fixed8 = false>
+__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1) __global__ void topk_moe_cuda(
+    const float *                  logits,
+    float *                        weights,
+    int32_t *                      ids,
+    float *                        bias,
+    const int                      n_rows,
+    const int                      input_k,
+    const float                    clamp_val,
+    const float                    scale_val,
+    const topk_moe_config          config,
+    const ggml_cuda_topk_moe_quant quant) {
+    const int n_expert_used = fixed8 ? 8 : input_k;
     if (quant.n_blocks > 0 && (int) blockIdx.x >= (int) gridDim.x - quant.n_blocks) {
         topk_moe_quantize_block(quant, (int) blockIdx.x - ((int) gridDim.x - quant.n_blocks));
         return;
@@ -504,6 +505,23 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config, quant);
             break;
         case 256:
+            if constexpr (!has_bias) {
+                static const bool enabled = []() {
+                    const char * f = swift_cuda_setting("THUNDER_SWIFT_TOP6", "1");
+                    return f && !strcmp(f, "1");
+                }();
+                if (enabled && n_expert_used == 8 && n_rows <= 4 && quant.n_blocks == 0 && !config.n_groups &&
+                    ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
+                    ggml_cuda_kernel_launch(topk_moe_cuda<256, false, true>, launch_params, logits, weights, ids, bias,
+                                            n_rows, n_expert_used, clamp_val, scale_val, config, quant);
+                    static const bool once = []() {
+                        GGML_LOG_WARN("Swift top6: 8/256\n");
+                        return true;
+                    }();
+                    GGML_UNUSED(once);
+                    break;
+                }
+            }
             ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config, quant);
             break;

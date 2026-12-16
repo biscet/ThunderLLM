@@ -1,16 +1,12 @@
 // D72 vision dispatch adapted from mistrjirka/llama.cpp ab514de and 9af35ec.
 // MIT license in licenses/LICENSE-llama.cpp.
 
-#include "ggml-cuda.h"
-#include "ggml-impl.h"
 #include "ggml-backend-impl.h"
-
-#include "ggml-cuda/allreduce.cuh"
-#include "ggml-cuda/allreduce-push.cuh"
-#include "ggml-cuda/common.cuh"
-#include "ggml-cuda/vision.cuh"
+#include "ggml-cuda.h"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
+#include "ggml-cuda/allreduce-push.cuh"
+#include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
 #include "ggml-cuda/argsort.cuh"
@@ -18,11 +14,12 @@
 #include "ggml-cuda/binbcast.cuh"
 #include "ggml-cuda/clamp.cuh"
 #include "ggml-cuda/col2im-1d.cuh"
+#include "ggml-cuda/common.cuh"
 #include "ggml-cuda/concat.cuh"
 #include "ggml-cuda/conv-transpose-1d.cuh"
-#include "ggml-cuda/conv2d.cuh"
 #include "ggml-cuda/conv2d-dw.cuh"
 #include "ggml-cuda/conv2d-transpose.cuh"
+#include "ggml-cuda/conv2d.cuh"
 #include "ggml-cuda/conv3d.cuh"
 #include "ggml-cuda/convert.cuh"
 #include "ggml-cuda/count-equal.cuh"
@@ -30,20 +27,26 @@
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
-#include "ggml-cuda/fattn.cuh"
-#include "ggml-cuda/fp8.cuh"
+#include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/fattn-sm70-d256.cuh"
+#include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/fill.cuh"
+#include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fused-expert.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/ggml-cuda-expert.cuh"
 #include "ggml-cuda/ggml-cuda-numa-plan.h"
 #include "ggml-cuda/ggml-cuda-routing-trace.cuh"
+#include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/im2col.cuh"
+#include "ggml-cuda/lightning-indexer.cuh"
+#include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/mmf.cuh"
-#include "ggml-cuda/mmq.cuh"
-#include "ggml-cuda/mmq-v100.cuh"
 #include "ggml-cuda/mmq-few.cuh"
+#include "ggml-cuda/mmq-v100.cuh"
+#include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-grouped.cuh"
@@ -53,67 +56,60 @@
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
 #include "ggml-cuda/pad.cuh"
-#include "ggml-cuda/pool2d.cuh"
+#include "ggml-cuda/pad_reflect_1d.cuh"
 #include "ggml-cuda/pool1d.cuh"
+#include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/q4k-skinny.cuh"
 #include "ggml-cuda/q8-skinny.cuh"
+#include "ggml-cuda/qsa.cuh"
 #include "ggml-cuda/quantize.cuh"
-#include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
+#include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/scale.cuh"
+#include "ggml-cuda/seqpar.cuh"
+#include "ggml-cuda/set-rows.cuh"
+#include "ggml-cuda/set.cuh"
 #include "ggml-cuda/sleep.cuh"
 #include "ggml-cuda/snake.cuh"
 #include "ggml-cuda/softcap.cuh"
 #include "ggml-cuda/softmax.cuh"
+#include "ggml-cuda/solve_tri.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
+#include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/top-k.cuh"
-#include "ggml-cuda/mean.cuh"
-#include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
+#include "ggml-cuda/tri.cuh"
+#include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
+#include "ggml-cuda/vision.cuh"
 #include "ggml-cuda/wkv.cuh"
-#include "ggml-cuda/gla.cuh"
-#include "ggml-cuda/gated_delta_net.cuh"
-#include "ggml-cuda/dsv4-hc.cuh"
-#include "ggml-cuda/seqpar.cuh"
-#include "ggml-cuda/set.cuh"
-#include "ggml-cuda/set-rows.cuh"
-#include "ggml-cuda/pad_reflect_1d.cuh"
-#include "ggml-cuda/solve_tri.cuh"
-#include "ggml-cuda/tri.cuh"
-#include "ggml-cuda/cumsum.cuh"
-#include "ggml-cuda/fill.cuh"
-#include "ggml-cuda/lightning-indexer.cuh"
-#include "ggml-cuda/top-k-mask.cuh"
-#include "ggml-cuda/qsa.cuh"
+#include "ggml-impl.h"
 #include "ggml.h"
+#include "swift-config.cuh"
 
 #include <algorithm>
-
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <cfloat>
 #include <charconv>
 #include <cinttypes>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
-#include <cfloat>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <cerrno>
-#include <cstdarg>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-
-
 
 void * ggml_cuda_numa_host_alloc(int device, size_t size, int node);
 int  ggml_cuda_numa_pinned_host_node(void);
@@ -1382,10 +1378,25 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+#ifdef GGML_CUDA_OBORO
+#    include "swift-checkpoint.cuh"
+#else
+static bool swift_copy_vram5(void *, int, const void *, int, size_t, cudaStream_t = nullptr, cudaStream_t = nullptr) {
+    return false;
+}
+#endif
+
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+
+#ifdef GGML_CUDA_OBORO
+    if (swift_recording &&
+        swift_store_checkpoint(ggml_cuda_get_physical_device(ctx->device), tensors, data, offsets, sizes, n_tensors)) {
+        return;
+    }
+#endif
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1421,7 +1432,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 #ifdef GGML_CUDA_NO_PEER_COPY
             return false;
 #else
-            CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src), cudaStreamPerThread));
+            if (!swift_copy_vram5(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src))) {
+                CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src),
+                                               cudaStreamPerThread));
+            }
 #endif
         }
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1471,7 +1485,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 #ifdef GGML_CUDA_NO_PEER_COPY
             GGML_ABORT("peer copy not supported");
 #else
-            CUDA_CHECK(cudaMemcpyPeerAsync(dsts[i]->data, dst_physical, srcs[i]->data, src_physical, ggml_nbytes(srcs[i]), cudaStreamPerThread));
+            if (!swift_copy_vram5(dsts[i]->data, dst_physical, srcs[i]->data, src_physical, ggml_nbytes(srcs[i]))) {
+                CUDA_CHECK(cudaMemcpyPeerAsync(dsts[i]->data, dst_physical, srcs[i]->data, src_physical,
+                                               ggml_nbytes(srcs[i]), cudaStreamPerThread));
+            }
 #endif
         }
     }
@@ -6663,6 +6680,8 @@ static bool ggml_cuda_try_router_grid(ggml_backend_cuda_context & ctx, const ggm
     return true;
 }
 
+#include "swift-matmul.cuh"
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -6717,6 +6736,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        if (swift_small7_try(ctx, src0, src1, dst)) {
+            return;
+        }
+        if (swift_mm6_mode() && swift_mm6_single(ctx, src0, src1, dst)) {
+            return;
+        }
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return;
     }
@@ -7823,6 +7848,12 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 #ifdef GGML_CUDA_NO_PEER_COPY
             return false;
 #else
+            const auto prod5 = cuda_ctx_src->stream();
+            const auto cons5 = cuda_ctx_dst->stream();
+            ggml_cuda_set_device(cuda_ctx_src->device);
+            if (swift_copy_vram5(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), prod5, cons5)) {
+                return true;
+            }
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
 #endif // GGML_CUDA_NO_PEER_COPY
         }
@@ -8770,7 +8801,24 @@ static bool ggml_cuda_match_gdn_prologue(
     return true;
 }
 
+// Four short, strided beta/alpha rows from one packed projection.
+// Read before writing so that the graph allocator may recycle the input.
+static __global__ void swift_gdn6(const float * beta,
+                                  const float * alpha,
+                                  const float * dt,
+                                  const float * a,
+                                  float *       bout,
+                                  float *       out) {
+    const int   i = threadIdx.x, h = i & 31, pos = (i >> 5) * 64 + h;
+    const float b    = ggml_cuda_op_sigmoid_single(beta[pos]);
+    const float z    = alpha[pos] + dt[h];
+    const float gate = (z > 20.f ? z : log1pf(expf(z))) * a[h];
+    __syncthreads();
+    bout[i] = b;
+    out[i]  = gate;
+}
 struct ggml_cuda_gdn_gating_match {
+    bool                packed6  = false;
     const ggml_tensor * beta_in  = nullptr;
     ggml_tensor *       beta_out = nullptr;
     const ggml_tensor * alpha_in = nullptr;
@@ -8866,9 +8914,18 @@ static bool ggml_cuda_match_gdn_gating(
         return false;
     }
 
-
+    static const bool enabled = []() {
+        const char * f = swift_cuda_setting("THUNDER_SWIFT_GDN6", "1");
+        return f && !strcmp(f, "1");
+    }();
+    const bool packed = enabled && n_heads == 32 && beta_in->ne[0] == 1 && beta_in->ne[1] == 32 &&
+                        beta_in->ne[2] == 4 && beta_in->ne[3] == 1 && beta_in->nb[1] == 4 && beta_in->nb[2] == 256 &&
+                        alpha->ne[0] == 32 && alpha->ne[1] == 4 && alpha->ne[2] == 1 && alpha->ne[3] == 1 &&
+                        alpha->nb[0] == 4 && alpha->nb[1] == 256 && ggml_are_same_shape(sigmoid, beta_in) &&
+                        ggml_are_same_shape(add, alpha) &&
+                        ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA;
     for (const ggml_tensor * t : { beta_in, sigmoid, alpha, add, softplus, mul, dt, a }) {
-        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+        if (t->type != GGML_TYPE_F32 || (!ggml_is_contiguous(t) && !(packed && (t == beta_in || t == alpha)))) {
             return false;
         }
     }
@@ -8917,13 +8974,12 @@ static bool ggml_cuda_match_gdn_gating(
         ranges_ok = ggml_cuda_fused_output_ranges_ok(sigmoid, { beta_in }) &&
                     ggml_cuda_fused_output_ranges_ok(mul,     { alpha });
     }
-    if (!ranges_ok ||
-        overlap(sigmoid, mul) || overlap(sigmoid, dt) || overlap(sigmoid, a) ||
+    if ((!packed && !ranges_ok) || overlap(sigmoid, mul) || overlap(sigmoid, dt) || overlap(sigmoid, a) ||
         overlap(mul, dt) || overlap(mul, a)) {
         return false;
     }
 
-
+    match.packed6  = packed;
     match.beta_in  = beta_in;
     match.beta_out = const_cast<ggml_tensor *>(sigmoid);
     match.alpha_in = alpha;
@@ -10645,6 +10701,8 @@ static int ggml_cuda_moe_ffn_after_topk(const ggml_backend_cuda_context * cuda_c
     return j;
 }
 
+#include "swift-fusion.cuh"
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
 
@@ -10682,8 +10740,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 
-
-
+    if (node->op == GGML_OP_RMS_NORM) {
+        const int n = swift_hc6_try(cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n;
+        }
+    }
+    if (node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY) {
+        const int n = swift_fuse_hc4(cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n;
+        }
+    }
     if (ggml_cuda_routing_trace_enabled() && node->op == GGML_OP_MUL_MAT_ID) {
         return 0;
     }
@@ -10799,8 +10867,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID)) {
         ggml_cuda_gdn_gating_match match;
         if (ggml_cuda_match_gdn_gating(cgraph, i, match)) {
-            ggml_cuda_op_gdn_gating(*cuda_ctx, match.beta_in, match.beta_out,
-                match.alpha_in, match.dt, match.a, match.gate_out);
+            if (match.packed6) {
+                if (!cuda_ctx->stream_context().concurrent_events.empty()) {
+                    return 0;
+                }
+                swift_gdn6<<<1, 128, 0, cuda_ctx->stream()>>>(
+                    (const float *) match.beta_in->data, (const float *) match.alpha_in->data,
+                    (const float *) match.dt->data, (const float *) match.a->data, (float *) match.beta_out->data,
+                    (float *) match.gate_out->data);
+                CUDA_CHECK(cudaGetLastError());
+                static const bool once = []() {
+                    GGML_LOG_WARN("Swift GDN6: packed gate and beta\n");
+                    return true;
+                }();
+                GGML_UNUSED(once);
+            } else {
+                ggml_cuda_op_gdn_gating(*cuda_ctx, match.beta_in, match.beta_out, match.alpha_in, match.dt, match.a,
+                                        match.gate_out);
+            }
             return match.last - i;
         }
     }
@@ -11825,6 +11909,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
+            swift_mm5_state      swift_mm5;
+            const int            swift_mm5_enabled = swift_mm5_mode();
             [[maybe_unused]] int prev_i = 0;
 
             if (stream_ctx.concurrent_events.size() > 0) {
@@ -11932,6 +12018,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 ggml_cuda_cur_node = node;
+
+                if (swift_mm5_enabled && node->op == GGML_OP_MUL_MAT &&
+                    swift_mm5_try(cuda_ctx, cgraph, i, swift_mm5, swift_mm5_enabled)) {
+                    cuda_ctx->moe_reduce_local_slots = nullptr;
+                    continue;
+                }
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
@@ -13771,6 +13863,20 @@ static int ggml_backend_cuda_device_vision_d72_mode(ggml_backend_dev_t dev) {
 }
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+#ifdef GGML_CUDA_OBORO
+    if (strcmp(name, "swift5_begin") == 0) {
+        return (void *) swift5_begin;
+    }
+    if (strcmp(name, "swift5_end") == 0) {
+        return (void *) swift5_end;
+    }
+    if (strcmp(name, "swift5_load") == 0) {
+        return (void *) swift5_load;
+    }
+    if (strcmp(name, "swift5_drop") == 0) {
+        return (void *) swift5_drop;
+    }
+#endif
     if (strcmp(name, "ggml_backend_cuda_device_get_cc") == 0) {
         return (void *) ggml_backend_cuda_device_get_cc;
     }

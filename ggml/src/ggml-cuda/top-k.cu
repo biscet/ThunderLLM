@@ -1,5 +1,8 @@
 #include "argsort.cuh"
+#include "swift-config.cuh"
 #include "top-k.cuh"
+
+#include <cstdlib>
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -498,6 +501,185 @@ static void top_k_bitonic_cuda(ggml_cuda_pool & pool,
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static constexpr int SWIFT_TOP1_COLS    = 248320;
+static constexpr int SWIFT_TOP1_THREADS = 256;
+static constexpr int SWIFT_TOP1_TILE    = 2 * SWIFT_TOP1_THREADS;
+static constexpr int SWIFT_TOP1_BLOCKS  = SWIFT_TOP1_COLS / SWIFT_TOP1_TILE;
+static_assert(SWIFT_TOP1_COLS % SWIFT_TOP1_TILE == 0, "draft rows must contain whole tiles");
+static_assert(SWIFT_TOP1_BLOCKS <= SWIFT_TOP1_TILE, "partial maxima must fit one tile");
+
+struct swift_top1_pair {
+    float value;
+    int   index;
+};
+
+static __device__ __forceinline__ swift_top1_pair swift_top1_best(swift_top1_pair a, swift_top1_pair b) {
+    return top_k_better(b.value, b.index, a.value, a.index) ? b : a;
+}
+
+static __device__ __forceinline__ swift_top1_pair swift_top1_warp(swift_top1_pair best) {
+#    pragma unroll
+    for (int d = WARP_SIZE / 2; d > 0; d >>= 1) {
+        const float v = ggml_cuda_shfl_xor(best.value, d, WARP_SIZE);
+        const int   i = ggml_cuda_shfl_xor(best.index, d, WARP_SIZE);
+        best          = swift_top1_best(best, { v, i });
+    }
+    return best;
+}
+
+// Pass one covers 485 complete tiles of 512 logits. Pass two retains the
+// original column indices when comparing the 485 winners, including ties.
+template <bool FINAL>
+static __global__ void swift_top1_reduce(const float * __restrict__ src,
+                                         swift_top1_pair * __restrict__ partial,
+                                         int * __restrict__ dst) {
+    constexpr int              nwarps = SWIFT_TOP1_THREADS / WARP_SIZE;
+    __shared__ swift_top1_pair winners[nwarps];
+    const int                  tid  = threadIdx.x;
+    const int                  lane = tid % WARP_SIZE;
+    const int                  warp = tid / WARP_SIZE;
+    const swift_top1_pair      pad  = { -INFINITY, INT_MAX };
+    swift_top1_pair            best = pad;
+#    pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int idx = blockIdx.x * SWIFT_TOP1_TILE + tid + j * SWIFT_TOP1_THREADS;
+        if (FINAL) {
+            if (idx < SWIFT_TOP1_BLOCKS) {
+                best = swift_top1_best(best, partial[idx]);
+            }
+        } else {
+            const float v = src[idx];
+            // Match top_k_bitonic_chunk, including all-NaN and all-(-inf) rows.
+            best          = swift_top1_best(best, { isnan(v) ? -INFINITY : v, idx });
+        }
+    }
+    best = swift_top1_warp(best);
+    if (lane == 0) {
+        winners[warp] = best;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best = lane < nwarps ? winners[lane] : pad;
+        best = swift_top1_warp(best);
+        if (lane == 0) {
+            if (FINAL) {
+                dst[0] = best.index;
+            } else {
+                partial[blockIdx.x] = best;
+            }
+        }
+    }
+}
+#endif
+
+// Exact k<=64: an ordered key with a reversed index preserves ties including +0/-0.
+// Inputs and outputs of each merge are descending lists of 64. No atomics.
+using swift_key = unsigned long long;
+
+static __device__ __forceinline__ swift_key swift_key_of(float v, unsigned int id) {
+    if (isnan(v)) {
+        v = -INFINITY;
+    }
+    unsigned b = __float_as_uint(v);
+    // Match the exact f32 comparison mode of the bitonic reference, also under -ftz=true.
+    if (v == 0.0f) {
+        b = 0;
+    }
+    b ^= (b >> 31) ? ~0u : (1u << 31);
+    return (swift_key(b) << 32) | (~id);
+}
+
+static __device__ __forceinline__ swift_key swift_half_merge(swift_key x) {
+#pragma unroll
+    for (int s = 16; s; s >>= 1) {
+        const swift_key y = __shfl_xor_sync(0xffffffffu, x, s);
+        if (((threadIdx.x & s) == 0) ? (y > x) : (y < x)) {
+            x = y;
+        }
+    }
+    return x;
+}
+
+template <int PASS>
+static __global__ void __launch_bounds__(1024, 1) swift_sorted64(const float *     logits,
+                                                                 const swift_key * in,
+                                                                 swift_key *       out,
+                                                                 int *             ids,
+                                                                 int               k) {
+    constexpr int        n   = PASS == 0 ? 248320 : PASS == 1 ? 243 * 64 : 16 * 64;
+    const unsigned       i   = threadIdx.x;
+    const unsigned       off = blockIdx.x * 1024 + i;
+    const unsigned       idx = blockIdx.y * n + off;
+    __shared__ swift_key buf[1024];
+    swift_key            x = 0;
+    if (off < n) {
+        if constexpr (PASS == 0) {
+            x = swift_key_of(logits[idx], off);
+        } else {
+            x = in[idx];
+        }
+    }
+    if constexpr (PASS == 0) {
+        // Sort each warp. Merge adjacent warps as complementary halves.
+#pragma unroll
+        for (int size = 2; size <= 32; size <<= 1) {
+#pragma unroll
+            for (int stride = size / 2; stride; stride >>= 1) {
+                const swift_key y  = __shfl_xor_sync(0xffffffffu, x, stride);
+                const bool      hi = ((i & stride) == 0) == ((i & size) == 0);
+                if (hi ? (y > x) : (y < x)) {
+                    x = y;
+                }
+            }
+        }
+        buf[i] = x;
+        __syncthreads();
+        swift_key y = buf[i ^ 32];
+        if ((i & 32) ? (y < x) : (y > x)) {
+            x = y;
+        }
+        x = swift_half_merge(x);
+    }
+#pragma unroll
+    for (int gap = 64; gap <= 512; gap *= 2) {
+        // Within each surviving 64, pair a sorted prefix with the next
+        // prefix reversed, discard the lower half and sort the upper half.
+        __syncthreads();
+        if ((i & (gap - 1)) < 64) {
+            buf[i] = x;
+        }
+        __syncthreads();
+        const bool active = (i & (2 * gap - 1)) < 64;
+        if (active) {
+            swift_key y = buf[i ^ (gap | 63)];
+            if (y > x) {
+                x = y;
+            }
+        }
+        __syncthreads();
+        if (active) {
+            buf[i] = x;
+        }
+        __syncthreads();
+        if (active) {
+            swift_key y = buf[i ^ 32];
+            if ((i & 32) ? (y < x) : (y > x)) {
+                x = y;
+            }
+            x = swift_half_merge(x);
+        }
+    }
+    if constexpr (PASS == 2) {
+        if (i < unsigned(k)) {
+            ids[blockIdx.y * k + i] = int(~unsigned(x));
+        }
+    } else {
+        if (i < 64) {
+            out[(blockIdx.y * gridDim.x + blockIdx.x) * 64 + i] = x;
+        }
+    }
+}
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -516,7 +698,44 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int device = ggml_cuda_get_device();
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (nrows == 1 && ncols == SWIFT_TOP1_COLS && k == 1) {
+        // Read once per process, before any CUDA graph captures this path.
+        static const bool enabled = []() {
+            const char * flag = swift_cuda_setting("THUNDER_SWIFT_TOP1", "1");
+            return flag && flag[0] == '1' && flag[1] == '\0';
+        }();
+        if (enabled) {
+            ggml_cuda_pool_alloc<swift_top1_pair> partial(pool, SWIFT_TOP1_BLOCKS);
+            swift_top1_reduce<false>
+                <<<SWIFT_TOP1_BLOCKS, SWIFT_TOP1_THREADS, 0, stream>>>(src0_d, partial.get(), dst_d);
+            swift_top1_reduce<true><<<1, SWIFT_TOP1_THREADS, 0, stream>>>(src0_d, partial.get(), dst_d);
+            return;
+        }
+    }
+#endif
 
+    if (ncols == 248320 && nrows == 4 && k >= 2 && k <= 64 &&
+        ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VOLTA) {
+        static const bool enabled = [] {
+            const char * f = swift_cuda_setting("THUNDER_SWIFT_SORT", "1");
+            return f && f[0] == '1' && !f[1];
+        }();
+        if (enabled) {
+            static const bool announced = [&] {
+                GGML_LOG_WARN("Swift: verify top-k %d, 4x248320\n", int(k));
+                return true;
+            }();
+            GGML_UNUSED(announced);
+            ggml_cuda_pool_alloc<swift_key> keys(pool, 4 * (243 + 16) * 64);
+            swift_key *                     a = keys.get(), *b = a + 4 * 243 * 64;
+            swift_sorted64<0><<<dim3(243, 4), 1024, 0, stream>>>(src0_d, nullptr, a, nullptr, int(k));
+            swift_sorted64<1><<<dim3(16, 4), 1024, 0, stream>>>(nullptr, a, b, nullptr, int(k));
+            swift_sorted64<2><<<dim3(1, 4), 1024, 0, stream>>>(nullptr, b, nullptr, dst_d, int(k));
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     if (ncols > 1024 && k <= 64 && nrows <= 65535) {
         top_k_bitonic_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
         return;

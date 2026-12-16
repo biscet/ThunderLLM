@@ -144,6 +144,13 @@ if (CUDAToolkit_FOUND)
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 
+    # The bridge validates the full allocation with cuMemGetAddressRange.
+    # Preserve the driver-free build when VMM is disabled.
+    if (NOT GGML_CUDA_NO_VMM AND NOT GGML_CUDA_NO_PEER_COPY)
+        target_sources(ggml-cuda PRIVATE oboro/ovr.cpp oboro/ovr.h)
+        set_property(SOURCE ggml-cuda.cu APPEND PROPERTY COMPILE_DEFINITIONS GGML_CUDA_OBORO)
+    endif()
+
 
 
 

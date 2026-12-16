@@ -27,7 +27,7 @@ class ProfileTests(unittest.TestCase):
                         '--port', '23456', '--library-dir', str(folder)]
                 for key in spec['artifacts']:
                     artifact = folder / ('sample ' + key)
-                    if name.startswith('qwen4-') and key == 'model':
+                    if (name.startswith('qwen4-') or name == 'swift-512k') and key == 'model':
                         artifact = folder / 'sample model-00001-of-00002.gguf'
                         (folder / 'sample model-00002-of-00002.gguf').write_bytes(b'ple')
                     artifact.write_bytes(b'fixture')
@@ -40,7 +40,7 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index('--host') + 1], '127.0.0.1')
                 self.assertEqual(cmd[cmd.index('--port') + 1], '23456')
                 self.assertTrue(all('{' not in item and '}' not in item for item in cmd))
-                if not name.startswith('qwen4-'):
+                if not name.startswith('qwen4-') and name != 'swift-512k':
                     self.assertIn('--no-host', cmd)
                 self.assertFalse((folder / 'native.log').exists())
                 env = result['environment_overrides']
@@ -74,6 +74,29 @@ class ProfileTests(unittest.TestCase):
                     self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '7,3')
                     self.assertEqual(spec['compute_capabilities'], ['7.0', '8.6'])
                     self.assertEqual(set(spec['sha256']), {'model','model_part2','draft'})
+                elif name == 'swift-512k':
+                    self.assertEqual(env['THUNDER_SWIFT_VOLTA'], '1')
+                    self.assertEqual(env['THUNDER_QWEN4_RESIDENT'], '1')
+                    self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '7,3')
+                    self.assertNotIn('THUNDER_SWIFT_DRAFT_IDS', env)
+                    self.assertNotIn('--chat-template-file', cmd)
+                    self.assertEqual(spec['max_swap_bytes'], 0)
+                    for key, expected in {
+                        '--device': 'CUDA0', '--mmproj-device': 'CUDA1', '--ctx-size': '524800',
+                        '--parallel': '1', '--ctx-checkpoints': '2', '--cache-ram': '0',
+                        '--n-predict': '-1', '--reasoning-budget': '-1', '--temp': '1.0',
+                        '--spec-type': 'draft-mtp', '--spec-draft-n-max': '3',
+                    }.items():
+                        self.assertEqual(cmd[cmd.index(key) + 1], expected)
+                    self.assertIn('--no-cache-prompt', cmd)
+                    ids, template = folder / 'draft.bin', folder / 'ru.jinja'
+                    ids.touch()
+                    template.touch()
+                    ru = json.loads(subprocess.check_output(
+                        [*argv, '--draft-ids', str(ids), '--ru-template', str(template)], text=True))
+                    self.assertEqual(ru['environment_overrides']['THUNDER_SWIFT_DRAFT_IDS'], str(ids.resolve()))
+                    self.assertEqual(ru['command'][-2:], ['--chat-template-file', str(template.resolve())])
+                    self.assertEqual(ru['command'][cmd.index('--temp') + 1], '0.5')
                 elif name.startswith('qwen4-'):
                     vision = name == 'qwen4-512k-vision'
                     if vision:
@@ -215,7 +238,7 @@ class ProfileTests(unittest.TestCase):
         output = subprocess.check_output([os.environ['THUNDER_SERVER_HELP_BINARY'], '--help'], text=True)
         switches = set(re.findall(r'(?<![\w-])--?[A-Za-z][\w-]*(?![\w-])', output))
         for name in launch.PROFILES:
-            required = {a for a in launch.load_profile(name)['arguments'] if a.startswith('-')}
+            required = {a for a in launch.load_profile(name)['arguments'] if re.match(r'^--?[a-zA-Z]', a)}
             self.assertEqual(required - switches, set(), name)
 
 

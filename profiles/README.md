@@ -2,6 +2,10 @@
 
 Run the commands below from this directory. They print JSON containing the exact argument vector and environment overrides. Supply local paths to the built CUDA server, models and sidecar files. Use the same main/auxiliary order when selecting devices. A GPU index or full UUID can be used for each selector.
 
+## Swift-Qwen4 on Volta
+
+[Build and run the Swift profile](../docs/swift-volta.md) with a 32 GiB V100, an auxiliary RTX 3060, pinned PLE, MTP-3 and optional Russian guidance. The profile accepts locally prepared two-shard models. Use the checksum-pinned profiles below for their original Qwen4 artifacts.
+
 ## Qwen4 35B A3B UD-Q4_K_M on a 32 GiB V100
 
 Use the two [Unsloth UD-Q4_K_M shards](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3ef64303abd0e81681d257437fc35d1ab0d49519/UD-Q4_K_M) in one directory. The first contains the model and the native MTP block. The second contains the IQ4_NL per-layer n-gram embedding table (PLE). Supply only the first filename. The launcher finds the sibling and verifies both SHA-256 hashes on execution. No separate draft file is needed.

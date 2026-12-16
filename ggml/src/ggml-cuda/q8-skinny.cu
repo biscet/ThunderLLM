@@ -9,6 +9,7 @@
 #include "mmvf-narrow.cuh"
 #include "q-skinny-common.cuh"
 #include "q8-skinny.cuh"
+#include "swift-config.cuh"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -960,8 +961,189 @@ static void q8_skinny_launch(const uint8_t * codes, const half * scales, const h
         }                                                                                   \
     } while (0)
 
+template <int m, int k = 2048>
+__global__ void swift_head_exact(const uint8_t * __restrict__ codes,
+                                 const half * __restrict__ scales,
+                                 const half * __restrict__ input,
+                                 float * __restrict__ output,
+                                 int n) {
+    constexpr int  NAcc = 1, RowTiles = 1, SplitK = 16;
+    constexpr bool PrefetchCodes = false, M1Only = m == 1;
+    static_assert(m == 4 || m == 1, "unsupported batch");
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    static_assert(RowTiles == 1 || RowTiles == 2, "Q8 skinny supports one or two 8-row tiles");
+    static_assert(!M1Only || RowTiles == 1, "Q8 skinny M=1 specialization uses one row tile");
+    __shared__ float partials[SplitK][m * 32];
+
+    const int     lane            = threadIdx.x & 31;
+    const int     warp            = threadIdx.x >> 5;
+    const int     tile            = blockIdx.x;
+    const int     quadpair        = (lane >> 2) & 3;
+    const int     row             = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int     groups_k16      = k >> 4;
+    const int     groups_per_warp = groups_k16 / SplitK;
+    const int     group_begin     = warp * groups_per_warp;
+    const uint4 * code_ptr        = reinterpret_cast<const uint4 *>(codes) + (size_t) tile * groups_k16 * 32 + lane;
+    const half *  scale_ptr       = scales + tile * 32 + lane;
+
+    float accum[RowTiles][NAcc][8];
+#        pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+        for (int chain = 0; chain < NAcc; ++chain) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                accum[row_tile][chain][i] = 0.0f;
+            }
+        }
+    }
+    int   loaded_scale_group = -1;
+    half  loaded_scale       = __float2half(0.0f);
+    uint4 prefetched         = make_uint4(0, 0, 0, 0);
+    if constexpr (PrefetchCodes) {
+        prefetched = __ldcs(code_ptr + (size_t) group_begin * 32);
+    }
+
+#        pragma unroll 8
+    for (int group = group_begin; group < group_begin + groups_per_warp; ++group) {
+        const int scale_group = group >> 1;
+        if (scale_group != loaded_scale_group) {
+            loaded_scale       = __ldg(scale_ptr + (size_t) scale_group * n);
+            loaded_scale_group = scale_group;
+        }
+
+        const uint4 packed = PrefetchCodes ? prefetched : __ldcs(code_ptr + (size_t) group * 32);
+        uint4       next   = make_uint4(0, 0, 0, 0);
+        if constexpr (PrefetchCodes) {
+            if (group + 1 < group_begin + groups_per_warp) {
+                next = __ldcs(code_ptr + (size_t) (group + 1) * 32);
+            }
+        }
+        half2 weights[8];
+        s8x8_to_half2x4(make_uint2(packed.x, packed.y), weights);
+        s8x8_to_half2x4(make_uint2(packed.z, packed.w), weights + 4);
+
+        const half2 scale2 = __halves2half2(loaded_scale, loaded_scale);
+#        pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            weights[i] = __hmul2(weights[i], scale2);
+        }
+
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+#        pragma unroll
+        for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+            uint4     input01       = make_uint4(0, 0, 0, 0);
+            uint4     input23       = make_uint4(0, 0, 0, 0);
+            const int input_row_idx = row_tile * 8 + row;
+            if (input_row_idx < m) {
+                const half * input_row = input + (size_t) input_row_idx * k;
+                input01                = *reinterpret_cast<const uint4 *>(input_row + group * 16);
+                input23                = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 8);
+            }
+
+            const unsigned * a0 = reinterpret_cast<const unsigned *>(&input01);
+            const unsigned * a1 = reinterpret_cast<const unsigned *>(&input23);
+            Q8_SKINNY_MMA_8N8K4(accum[row_tile][0], a0[0], a0[1], b[0], b[1]);
+            Q8_SKINNY_MMA_8N8K4(accum[row_tile][1 % NAcc], a0[2], a0[3], b[2], b[3]);
+            Q8_SKINNY_MMA_8N8K4(accum[row_tile][2 % NAcc], a1[0], a1[1], b[4], b[5]);
+            Q8_SKINNY_MMA_8N8K4(accum[row_tile][3 % NAcc], a1[2], a1[3], b[6], b[7]);
+        }
+        if constexpr (PrefetchCodes) {
+            prefetched = next;
+        }
+    }
+
+#        pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+        for (int chain = 1; chain < NAcc; ++chain) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                accum[row_tile][0][i] += accum[row_tile][chain][i];
+            }
+        }
+    }
+
+    if constexpr (M1Only) {
+        if ((lane & 17) == 0) {
+#        pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+#        pragma unroll
+                for (int offset = 0; offset < 2; ++offset) {
+                    const int i                               = pair * 4 + offset;
+                    const int output_col                      = offset | (((lane >> 1) & 1) << 1) | (pair << 2);
+                    partials[warp][quadpair * 8 + output_col] = accum[0][0][i];
+                }
+            }
+        }
+    } else {
+#        pragma unroll
+        for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int output_row = row_tile * 8 + (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+                const int output_col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+                if (output_row < m) {
+                    partials[warp][output_row * 32 + quadpair * 8 + output_col] = accum[row_tile][0][i];
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // fixed reduction order over the split-K warps keeps the result reproducible
+    constexpr int kOutputElements = m * 32;
+    for (int element = threadIdx.x; element < kOutputElements; element += blockDim.x) {
+        float value = 0.0f;
+#        pragma unroll
+        for (int k_warp = 0; k_warp < SplitK; ++k_warp) {
+            value += partials[k_warp][element];
+        }
+        if constexpr (M1Only) {
+            output[tile * 32 + element] = value;
+        } else {
+            const int output_row = element >> 5;
+            const int output_col = element & 31;
+            if (output_row < m) {
+                output[(size_t) output_row * n + tile * 32 + output_col] = value;
+            }
+        }
+    }
+#    else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(codes, scales, input, output, n, k, m);
+#    endif
+}
+
 static void q8_skinny_mul_mat_launch(const uint8_t * codes, const half * scales, const half * input,
                                      float * output, int n, int k, int m, cudaStream_t stream) {
+    if (k == 256 && n == 8192 && m == 4) {
+        static const bool enabled = [] {
+            const char * f = swift_cuda_setting("THUNDER_SWIFT_UP4", "1");
+            return f && f[0] == '1' && !f[1];
+        }();
+        if (enabled) {
+            swift_head_exact<4, 256><<<n / 32, 512, 0, stream>>>(codes, scales, input, output, n);
+            CUDA_CHECK(cudaGetLastError());
+            static const bool log = []() {
+                GGML_LOG_WARN("Swift HC4: Q8 up projection active\n");
+                return true;
+            }();
+            GGML_UNUSED(log);
+            return;
+        }
+    }
+    if (k == 2048 && n == 248320 && m == 4) {
+        static const bool enabled = [] {
+            const char * f = swift_cuda_setting("THUNDER_SWIFT_Q8_MODE", "3");
+            return f && f[0] == '3' && !f[1];
+        }();
+        if (enabled) {
+            swift_head_exact<4><<<n / 32, 512, 0, stream>>>(codes, scales, input, output, n);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     const q8_skinny_config config = q8_skinny_config_for(n, k);
     if (config.prefetch) {
         // only (K=5120, N=4352) selects prefetching, always at split 16 with one chain

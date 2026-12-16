@@ -870,7 +870,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(head.output, cur, head.output_s);
+    // The ring consumes a single top-1 proposal. Verification always uses the full head.
+    const auto & draft = head.swift_draft;
+    if (draft.weight && draft_ring && !draft_ring_ptop && n_tokens == 1 && cur->ne[1] == 1 &&
+            ggml_is_matrix(cur) && cur->ne[0] == draft.weight->ne[0] &&
+            std::none_of(loras->begin(), loras->end(), [&](const auto & lora) {
+                return lora.first->get_weight(head.output) != nullptr;
+            })) {
+        auto * logits = ggml_mul_mat(ctx0, draft.weight, cur);
+        prec_policy.apply(logits, head.output);
+        auto * rows = ggml_reshape_2d(ctx0, logits, 1, draft.weight->ne[1]);
+        auto * dense = ggml_set_rows(ctx0, ggml_dup(ctx0, draft.mask), rows, draft.ids);
+        cur = ggml_reshape_2d(ctx0, dense, head.output->ne[1], 1);
+    } else {
+        cur = build_lora_mm(head.output, cur, head.output_s);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 

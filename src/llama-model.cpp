@@ -34,7 +34,9 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <regex>
@@ -2121,6 +2123,80 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+void llama_model_base::load_swift_draft(const char * path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) {
+        LLAMA_LOG_WARN("%s: cannot open THUNDER_SWIFT_DRAFT_IDS, using the full vocabulary\n", __func__);
+        return;
+    }
+
+    // The sidecar is an increasing list of little-endian 32-bit token IDs.
+    const std::streamoff size = input.tellg();
+    if (size < 1024*4 || size > 160000*4 || size % (32*4) != 0) {
+        throw std::runtime_error("invalid Swift draft vocabulary size");
+    }
+    std::vector<uint8_t> data(size);
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char *>(data.data()), size)) {
+        throw std::runtime_error("cannot read Swift draft vocabulary");
+    }
+    std::vector<int32_t> ids(size/4);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const uint8_t * p = data.data() + 4*i;
+        const uint32_t id = uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+        if (id >= output->ne[1] || (i == 0 ? id != 0 : id <= uint32_t(ids[i - 1]))) {
+            throw std::runtime_error("invalid Swift draft token IDs");
+        }
+        ids[i] = int32_t(id);
+    }
+
+    ggml_context_ptr ctx { ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }) };
+    if (!ctx) {
+        throw std::runtime_error("failed to create Swift draft context");
+    }
+    auto * weight = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, output->ne[0], ids.size());
+    auto * map    = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, ids.size());
+    auto * mask   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 1, output->ne[1]);
+    ggml_set_name(weight, "swift_draft_proj.weight");
+    ggml_set_name(map,    "swift_draft_ids");
+    ggml_set_name(mask,   "swift_draft_empty");
+
+    const auto buft = ggml_backend_buffer_get_type(output->buffer);
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buffer) {
+        throw std::runtime_error("failed to allocate Swift draft projection");
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(map, ids.data(), 0, ggml_nbytes(map));
+    std::vector<float> masked(output->ne[1], -std::numeric_limits<float>::infinity());
+    ggml_backend_tensor_set(mask, masked.data(), 0, ggml_nbytes(mask));
+
+    // Copy complete Q8_0 rows before the backend can repack the target head.
+    constexpr int64_t chunk = 512;
+    const size_t stride = output->nb[1];
+    std::vector<uint8_t> rows(chunk*stride);
+    size_t index = 0;
+    for (int64_t start = 0; start < output->ne[1] && index < ids.size(); start += chunk) {
+        const int64_t end = std::min(start + chunk, output->ne[1]);
+        if (ids[index] >= end) {
+            continue;
+        }
+        ggml_backend_tensor_get(output, rows.data(), start*stride, (end - start)*stride);
+        const size_t first = index;
+        while (index < ids.size() && ids[index] < end) {
+            std::memmove(rows.data() + (index - first)*stride, rows.data() + (ids[index] - start)*stride, stride);
+            ++index;
+        }
+        ggml_backend_tensor_set(weight, rows.data(), first*stride, (index - first)*stride);
+    }
+
+    std::vector<ggml_backend_buffer_ptr> storage;
+    storage.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(storage));
+    swift_draft = { weight, map, mask };
+    LLAMA_LOG_INFO("%s: Swift MTP draft rows %zu, target %lld\n", __func__, ids.size(), (long long) output->ne[1]);
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2767,6 +2843,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
 
 
+
+    if (arch == LLM_ARCH_QWEN4EXP && ml.load_mtp && output && output->type == GGML_TYPE_Q8_0) {
+        const char * path = std::getenv("THUNDER_SWIFT_DRAFT_IDS");
+        if (path && *path && output->buffer && output->data && !output->extra && !output->view_src &&
+                !output_s && !output_in_s && !output_b && !get_w_scale(output) &&
+                !hdmd.weight_blocks.count(output->name) && vocab.n_tokens() == output->ne[1] &&
+                ml.is_swift_head(output, ggml_backend_buffer_get_type(output->buffer))) {
+            load_swift_draft(path);
+        }
+    }
 
     if (ml.expert_assignment != 0) {
         ggml_expert_assignment_activate(ml.expert_assignment, ml.expert_tensors_by_table.data(), ml.expert_tensors_by_table.size());

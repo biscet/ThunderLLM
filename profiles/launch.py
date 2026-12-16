@@ -10,7 +10,7 @@ import shutil
 import subprocess
 
 HERE = Path(__file__).resolve().parent
-PROFILES = ('qwen131k', 'glm98k', 'qwen4-256k', 'qwen4-512k-vision', 'qwen4-256k-dflash2')
+PROFILES = ('qwen131k', 'glm98k', 'qwen4-256k', 'qwen4-512k-vision', 'qwen4-256k-dflash2', 'swift-512k')
 
 
 def load_profile(name):
@@ -53,7 +53,7 @@ def build_plan(args, profile):
     if len(devices) != expected or len(set(devices)) != expected or any(not d for d in devices):
         raise ValueError(f'This profile requires {expected} distinct CUDA device selectors.')
     values = {key: str(getattr(args, key)) for key in profile['artifacts']}
-    if 'model_part2' in profile['sha256']:
+    if (profile.get('split_model') or 'model_part2' in profile['sha256']):
         model_part2(args.model)
     if hasattr(args, 'draft_length'):
         values['draft_length'] = str(args.draft_length)
@@ -69,6 +69,12 @@ def build_plan(args, profile):
         values['log'] = str(logfile)
     command = [str(binary)] + [item.format_map(values) for item in profile['arguments']]
     overrides = dict(profile['environment'], CUDA_VISIBLE_DEVICES=','.join(devices))
+    if args.profile == 'swift-512k':
+        if args.draft_ids:
+            overrides['THUNDER_SWIFT_DRAFT_IDS'] = str(args.draft_ids)
+        if args.ru_template:
+            command[command.index('--temp') + 1] = '0.5'
+            command.extend(['--jinja', '--chat-template-file', str(args.ru_template)])
     if args.library_dir:
         dirs = [p.expanduser().resolve() for p in args.library_dir]
         if not all(p.is_dir() for p in dirs):
@@ -170,11 +176,14 @@ def main():
         sub.add_argument('--server', required=True, type=file_path)
         sub.add_argument('--devices', required=True, help='NVIDIA indices or UUIDs, ordered main then auxiliary')
         for artifact in profile['artifacts']:
-            split = artifact == 'model' and 'model_part2' in profile['sha256']
+            split = artifact == 'model' and (profile.get('split_model') or 'model_part2' in profile['sha256'])
             sub.add_argument('--' + artifact, required=True, type=split_model_path if split else file_path)
         if name == 'qwen4-256k-dflash2':
             sub.add_argument('--draft-length', type=int, choices=(2, 3), default=3,
                              help='maximum DFlash2 proposals per step (default 3)')
+        if name == 'swift-512k':
+            sub.add_argument('--draft-ids', type=file_path, help='optional MTP vocabulary from swift_prepare.py')
+            sub.add_argument('--ru-template', type=file_path, help='optional Russian guidance template')
         if name == 'qwen131k':
             sub.add_argument('--log', required=True, type=Path)
         sub.add_argument('--library-dir', type=Path, action='append', default=[])
@@ -191,15 +200,20 @@ def main():
             return
         if not shutil.which('nvidia-smi'):
             raise ValueError('NVIDIA inventory is required for execution.')
-        if args.profile in ('qwen4-256k', 'qwen4-512k-vision'):
+        if args.profile in ('qwen4-256k', 'qwen4-512k-vision', 'swift-512k'):
             check_ple_memory(max_swap_bytes=max_swap_bytes)
         verify_artifacts(args, profile['sha256'])
         selected = idle_devices(env['CUDA_VISIBLE_DEVICES'].split(','), profile['compute_capabilities'])
-        if args.profile in ('qwen4-256k', 'qwen4-512k-vision'):
+        if args.profile in ('qwen4-256k', 'qwen4-512k-vision', 'swift-512k'):
             check_volta_memory(selected[0])
             check_ple_memory(max_swap_bytes=max_swap_bytes)
         env['CUDA_VISIBLE_DEVICES'] = ','.join(selected)
         blocked = {'GGML_CUDA_ENABLE_UNIFIED_MEMORY', 'GGML_CUDA_DEVICES', 'GGML_SCHED_DEBUG', 'NVIDIA_VISIBLE_DEVICES'}
+        if args.profile == 'swift-512k':
+            free = dict(nvidia_rows(['uuid', 'memory.free']))
+            if int(free.get(selected[1], '0')) < 1800:
+                raise ValueError('Swift requires at least 1800 MiB free on the auxiliary GPU.')
+            blocked.update({'GGML_CUDA_DISABLE_GRAPHS', 'LLAMA_GRAPH_REUSE_DISABLE', 'THUNDER_SWIFT_DRAFT_IDS'})
         if args.profile == 'qwen4-256k-dflash2':
             check_volta_memory(selected[0])
             check_gpu_ple_memory(selected[1])

@@ -10,6 +10,7 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <new>
@@ -1041,6 +1042,31 @@ bool llama_model_loader::is_type_converted(const struct ggml_tensor * tensor) co
     return weight != nullptr && weight->tensor->type != tensor->type;
 }
 
+static bool swift_head_q8_enabled() {
+    const char * flag = std::getenv("THUNDER_SWIFT_HEAD_Q8");
+    if (!flag) {
+        flag = std::getenv("THUNDER_SWIFT_VOLTA");
+    }
+    return flag && std::strcmp(flag, "1") == 0;
+}
+
+bool llama_model_loader::is_swift_head(const ggml_tensor * tensor, ggml_backend_buffer_type_t buft) {
+    if (get_arch() != LLM_ARCH_QWEN4EXP || !tensor || !buft || files.empty() ||
+            std::strcmp(ggml_get_name(tensor), "output.weight") != 0 || !get_weight("output.weight") ||
+            tensor->ne[0] != 2048 || tensor->ne[1] != 248320 ||
+            !ggml_is_matrix(tensor) || !ggml_is_contiguous(tensor)) {
+        return false;
+    }
+    auto * dev = ggml_backend_buft_get_device(buft);
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "CUDA") != 0 ||
+            buft != ggml_backend_dev_buffer_type(dev)) {
+        return false;
+    }
+    std::string name;
+    return get_key(LLM_KV_GENERAL_NAME, name, false) && name.find("Swift-Qwen4") != std::string::npos;
+}
+
 // checks if the weight tensor can be used with the specified buffer type and device
 static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w, ggml_op op, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
     GGML_ASSERT(w != nullptr);
@@ -1750,6 +1776,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    // Keep the GGUF source type, offsets and byte counts intact. Only the device copy is Q8_0.
+    if (tn.tensor == LLM_TENSOR_OUTPUT && cur->type == GGML_TYPE_F16 && !is_lazy &&
+            swift_head_q8_enabled() && is_swift_head(cur, buft)) {
+        ggml_tensor q8 = t_meta;
+        q8.type  = GGML_TYPE_Q8_0;
+        q8.nb[0] = ggml_type_size(q8.type);
+        q8.nb[1] = ggml_row_size(q8.type, q8.ne[0]);
+        q8.nb[2] = q8.nb[1]*q8.ne[1];
+        q8.nb[3] = q8.nb[2];
+        if (weight_buft_supported(hparams, &q8, GGML_OP_MUL_MAT, buft, ggml_backend_buft_get_device(buft))) {
+            t_meta = q8;
+        }
+    }
+
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
@@ -2454,6 +2494,37 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (cur->type == GGML_TYPE_Q8_0 && weight->tensor->type == GGML_TYPE_F16) {
+            const auto * src = weight->tensor;
+            if (!cur->buffer || !cur->data || !is_swift_head(cur, ggml_backend_buffer_get_type(cur->buffer)) ||
+                    !ggml_are_same_shape(src, cur) || !ggml_is_contiguous(src)) {
+                throw std::runtime_error("invalid F16 to Q8_0 output conversion");
+            }
+            constexpr int64_t chunk = 512;
+            const int64_t cols = cur->ne[0];
+            std::vector<ggml_fp16_t> half(chunk*cols);
+            std::vector<float> vals(chunk*cols);
+            std::vector<uint8_t> bytes(chunk*cur->nb[1]);
+            for (int64_t start = 0; start < cur->ne[1]; start += chunk) {
+                const int64_t rows = std::min(chunk, cur->ne[1] - start);
+                const size_t n_read = rows*src->nb[1];
+                const auto * data = static_cast<const ggml_fp16_t *>(
+                        load_data_range(*weight, start*src->nb[1], n_read, half.data()));
+                if (!check_tensors && !ggml_validate_row_data(src->type, data, n_read)) {
+                    throw std::runtime_error("invalid Swift F16 output rows");
+                }
+                ggml_fp16_to_fp32_row(data, vals.data(), rows*cols);
+                const size_t written = ggml_quantize_chunk(cur->type, vals.data(), bytes.data(), 0, rows, cols, nullptr);
+                if (written != rows*cur->nb[1] || !ggml_validate_row_data(cur->type, bytes.data(), written)) {
+                    throw std::runtime_error("invalid Swift Q8_0 output rows");
+                }
+                ggml_backend_tensor_set(cur, bytes.data(), start*cur->nb[1], written);
+            }
+            size_done += ggml_nbytes(src);
+            LLAMA_LOG_INFO("%s: Swift output.weight loaded and validated, %zu bytes in Q8_0\n", __func__, n_size);
+            continue;
+        }
 
 
 

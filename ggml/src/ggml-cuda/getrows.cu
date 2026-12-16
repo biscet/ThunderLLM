@@ -1,6 +1,7 @@
-#include "getrows.cuh"
-#include "dequantize.cuh"
 #include "convert.cuh"
+#include "dequantize.cuh"
+#include "getrows.cuh"
+#include "swift-config.cuh"
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void k_get_rows(
@@ -514,6 +515,47 @@ void get_rows_cuda(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// One warp fetches four IQ4_NL blocks from mapped host memory. Only the
+// first 18 lanes transfer a word, including for the last row of the table.
+static __global__ void swift_ple5_gather(const uint32_t * __restrict__ table,
+                                         const int32_t * __restrict__ ids,
+                                         float * __restrict__ dst,
+                                         const int32_t nrows) {
+    static_assert(QK4_NL == 32 && sizeof(block_iq4_nl) == 18, "unexpected IQ4_NL layout");
+    constexpr int words = 4 * sizeof(block_iq4_nl) / sizeof(uint32_t);
+    static_assert(words == 18 && WARP_SIZE == 32, "unexpected PLE5 tile");
+    __shared__ uint32_t packed[words];
+    ggml_cuda_pdl_sync();
+    const int     lane    = threadIdx.x;
+    const int     out_row = blockIdx.x;
+    const int32_t row     = ids[out_row];
+    if (row < 0 || row >= nrows) {
+        // A corrupt index must never access memory beyond the mapped table.
+        assert(false && "Swift PLE row outside table");
+        return;
+    }
+    if (lane < words) {
+        // The real table is larger than 4 GiB. Never narrow this product.
+        packed[lane] = table[size_t(row) * words + lane];
+    }
+    __syncwarp();
+    float * out = dst + out_row * 128;
+#    pragma unroll
+    for (int ib = 0; ib < 4; ++ib) {
+        dequantize_iq4_nl_32<float>(packed, ib, out + ib * QK4_NL, lane);
+    }
+}
+
+static bool swift_ple5_enabled() {
+    static const bool enabled = [] {
+        const char * flag = swift_cuda_setting("THUNDER_SWIFT_PLE5", "1");
+        return flag && flag[0] == '1' && flag[1] == '\0';
+    }();
+    return enabled;
+}
+#endif
+
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -528,6 +570,29 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (src0->type == GGML_TYPE_IQ4_NL && swift_ple5_enabled() && src1->type == GGML_TYPE_I32 &&
+        dst->type == GGML_TYPE_F32 && src0->ne[0] == 128 && src0->ne[1] > 0 && src0->ne[1] <= INT32_MAX &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[0] == 64 && src1->ne[1] == 1 && src1->ne[2] == 1 &&
+        src1->ne[3] == 1 && dst->ne[0] == 128 && dst->ne[1] == 64 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+        src0->nb[0] == sizeof(block_iq4_nl) && src0->nb[1] == 72 && src1->nb[0] == sizeof(int32_t) &&
+        dst->nb[0] == sizeof(float) && dst->nb[1] == 128 * sizeof(float) &&
+        uintptr_t(src0->data) % alignof(uint32_t) == 0 && uintptr_t(src1->data) % alignof(int32_t) == 0 &&
+        uintptr_t(dst->data) % alignof(float) == 0 && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA &&
+        src0->buffer &&
+        ggml_backend_buffer_get_type(src0->buffer) == ggml_backend_cuda_mapped_weights_buffer_type(ctx.device)) {
+        static const bool announced = [] {
+            GGML_LOG_WARN("THUNDER_SWIFT_PLE5 active: SM70 mapped IQ4_NL 64 x 72 bytes -> F32 64 x 128\n");
+            return true;
+        }();
+        GGML_UNUSED(announced);
+        swift_ple5_gather<<<64, 32, 0, stream>>>((const uint32_t *) src0->data, (const int32_t *) src1->data,
+                                                 (float *) dst->data, int32_t(src0->ne[1]));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
 
     get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
