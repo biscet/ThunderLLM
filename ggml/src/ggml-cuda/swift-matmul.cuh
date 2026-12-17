@@ -150,6 +150,119 @@ static int swift_mm6_mode() {
     return mode;
 }
 
+// Each warp handles W*4 rows and 8/W of the original dot-product chains.
+// All reads are 16-byte segments. Reuse shared storage for ordered reduction.
+template <int P, int W, int Shift, int Steps>
+static __global__ void __launch_bounds__(32 * W, 1) swift_mm12(swift_mm6_part a,
+                                                               swift_mm6_part b,
+                                                               swift_mm6_part c,
+                                                               const float2 * __restrict__ y) {
+#if defined(VOLTA_MMA_AVAILABLE)
+    using namespace ggml_cuda_mma;
+    using A            = tile<32, 4, half2, DATA_LAYOUT_I_MAJOR>;
+    using B            = tile<8, 4, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>;
+    using C            = tile<32, 8, float, DATA_LAYOUT_I_MAJOR>;
+    constexpr int rows = 4 * W, groups = 8 / W, pitch = 32, span = (rows + 4) * pitch, slab = groups * span;
+    int           row = blockIdx.x * rows;
+    if constexpr (P == 1024) {
+        if (row >= a.rows) {
+            row -= a.rows;
+            a = b;
+            if (row >= b.rows) {
+                row -= b.rows;
+                a = c;
+            }
+        }
+    }
+    const auto * w    = a.w + row * P;
+    const int    warp = threadIdx.y, lane = threadIdx.x;
+    const int    sub = (lane / 4) % 4, g = sub % groups;
+    const int    r = B::get_i(0), idx = (sub / groups) * 8 + r;
+    const int    wrgroup = lane / (32 / groups), col = lane % (32 / groups);
+    const int    kr = warp * groups * 32 + lane * groups;
+    const int    kw = (warp * groups + lane / 8 % groups) * 32 + lane % 8 * 4;
+    __shared__ __align__(16) unsigned char storage[W * slab * sizeof(half2)];
+    half2 *                                buf = (half2 *) storage + warp * slab;
+    int4                                   wt[8];
+    float2                                 act[4 * groups];
+    auto                                   fetch = [&](int base) {
+#    pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int4 * p = (const int4 *) (w + (i * (4 / groups) + lane / (8 * groups)) * P + kw + base);
+            wt[i]          = __ldcs(p);
+        }
+#    pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float2 * p = y + j * P + kr + base;
+            if constexpr (groups == 1)
+                act[j] = *p;
+            else {
+#    pragma unroll
+                for (int h = 0; h < groups / 2; h++)
+                    ggml_cuda_memcpy_1<16>(act + j * groups + 2 * h, p + 2 * h);
+            }
+        }
+    };
+    auto off = [](int row, int column) {
+        return row * pitch + (column ^ ((row << Shift) & 28));
+    };
+    C acc;
+    fetch(0);
+#    pragma unroll Steps
+    for (int q = 0; q < P / 256; q++) {
+        ggml_cuda_syncwarp();
+#    pragma unroll
+        for (int i = 0; i < 8; i++) {
+            ggml_cuda_memcpy_1<16>(
+                buf + (lane / 8 % groups) * span + off(i * (4 / groups) + lane / (8 * groups), lane % 8 * 4), wt + i);
+        }
+#    pragma unroll
+        for (int j = 0; j < 4; j++) {
+            alignas(16) half2 val[groups];
+#    pragma unroll
+            for (int h = 0; h < groups; h++) {
+                val[h] = ggml_cuda_cast<half2>(act[j * groups + h]);
+            }
+            ggml_cuda_memcpy_1<4 * groups>(buf + wrgroup * span + off(rows + j, col * groups), val);
+        }
+        if (q + 1 < P / 256) {
+            fetch((q + 1) * 256);
+        }
+        ggml_cuda_syncwarp();
+#    pragma unroll
+        for (int k = 0; k < 32; k += 4) {
+            alignas(16) A lhs;
+            alignas(16) B rhs;
+            ggml_cuda_memcpy_1<16>(lhs.x, buf + g * span + off(idx, k));
+            if (r < 4) {
+                ggml_cuda_memcpy_1<16>(rhs.x, buf + g * span + off(rows + r, k));
+            }
+            mma(acc, lhs, rhs);
+        }
+    }
+    ggml_cuda_syncwarp();
+    float * partial = (float *) buf;
+#    pragma unroll
+    for (int l = 0; l < 4; l++) {
+        const int j = C::get_j(l), i = (idx & ~2) + (l & 2);
+        partial[g * 4 * rows + j * rows + i] = acc.x[l];
+    }
+    __syncthreads();
+    if (warp < W / 2) {
+        const int t   = warp * 32 + lane;
+        float     sum = 0.f;
+#    pragma unroll
+        for (int p = 0; p < 8; p++) {
+            sum += ((const float *) storage)[(p / groups) * slab + (p % groups) * 4 * rows + t];
+        }
+        a.dst[(t / rows) * a.rows + row + t % rows] = sum;
+    }
+#else
+    GGML_UNUSED_VARS(a, b, c, y);
+    NO_DEVICE_CODE;
+#endif
+}
+
 static bool swift_mm6_launch(ggml_backend_cuda_context & ctx,
                              const float2 *              x,
                              int                         k,
@@ -165,9 +278,28 @@ static bool swift_mm6_launch(ggml_backend_cuda_context & ctx,
         (uintptr_t) a.w % 16 || (uintptr_t) b.w % 16 || (uintptr_t) c.w % 16) {
         return false;
     }
-    const int        blocks = (a.rows + b.rows + c.rows) / 32;
-    constexpr size_t smem   = 40 * 36 * sizeof(half2);  // 5760 bytes per warp
-    auto             stream = ctx.stream();
+    const int         blocks = (a.rows + b.rows + c.rows) / 32;
+    constexpr size_t  smem   = 40 * 36 * sizeof(half2);  // 5760 bytes per warp
+    auto              stream = ctx.stream();
+    static const bool mm12   = []() {
+        const char * f = swift_cuda_v21_setting("THUNDER_SWIFT_MM12", "1");
+        return f && !strcmp(f, "1");
+    }();
+    if (mm12 && ((k == 2048 && (a.rows == 12288 || a.rows == 8192)) ||
+                 (k == 4096 && (mode & 3) == 1 && a.rows == 2048 && !b.rows && !c.rows))) {
+        if (k == 2048) {
+            swift_mm12<1024, 8, 2, 2><<<blocks, dim3(32, 8), 0, stream>>>(a, b, c, x);
+        } else {
+            swift_mm12<2048, 8, 2, 1><<<64, dim3(32, 8), 0, stream>>>(a, b, c, x);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        static const bool notice = []() {
+            GGML_LOG_WARN("Swift mm12: SM70 F16 staged projections active\n");
+            return true;
+        }();
+        GGML_UNUSED(notice);
+        return true;
+    }
     if (k == 2048) {
         if (a.rows != 12288 && a.rows != 8192) {
             return false;

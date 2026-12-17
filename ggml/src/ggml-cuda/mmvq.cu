@@ -1,5 +1,6 @@
 #include "convert.cuh"
 #include "ggml-cuda-expert.cuh"
+#include "mmvf-narrow.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "swift-config.cuh"
@@ -1442,6 +1443,217 @@ static unsigned int swift_tile6(const char * flag) {
     return n >= 4 && n <= 256 && (n & (n - 1)) == 0 ? n : 512;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// V100, four-token verifier. No changes to the GGUF representation or
+// the block order in any dot product. The dispatch checks bank alignment.
+static bool swift_moe12_enabled() {
+    static const bool enabled = []() {
+        const char * s = swift_cuda_v21_setting("THUNDER_SWIFT_MOE12", "1");
+        return s && !std::strcmp(s, "1");
+    }();
+    return enabled;
+}
+
+// Load the Q4_K/Q5_K scale header in one aligned transaction. A byte
+// permutation selects the two subblock scales followed by the two mins.
+// For subblocks 4..7, the low four bits are stored separately.
+template <ggml_type type>
+static __device__ __forceinline__ float swift_q45_12(const void * __restrict__ bank,
+                                                     const block_q8_1 * __restrict__ y,
+                                                     int block,
+                                                     int kqs) {
+    static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K, "Expected Q4_K or Q5_K");
+    using W = typename std::conditional<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>::type;
+    static_assert(sizeof(W) % 16 == 0, "Expected aligned blocks");
+    const W *      b     = (const W *) bank + block;
+    const int      group = kqs / 8;
+    const int      lane  = kqs / 2 % 4;
+    const int *    p     = (const int *) b->qs + group * 8 + lane;
+    const uint32_t v[2]  = { uint32_t(p[0]), uint32_t(p[4]) };
+    uint32_t       vh[2] = {};
+    if constexpr (type == GGML_TYPE_Q5_K) {
+        const auto * h = (const uint32_t *) b->qh + lane;
+        vh[0]          = h[0] >> (group * 2);
+        vh[1]          = h[4] >> (group * 2);
+    }
+    int   u[4];
+    float d[2];
+#    pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const auto & x  = y[group * 2 + i];
+        d[i]            = __low2float(x.ds);
+        const int * src = (const int *) x.qs + lane;
+        u[2 * i]        = src[0];
+        u[2 * i + 1]    = src[4];
+    }
+    const uint4    h        = __ldg((const uint4 *) b);
+    const float2   dm       = __half22float2(__halves2half2(__ushort_as_half(h.x), __ushort_as_half(h.x >> 16)));
+    const unsigned pos      = (group & 1) ? 0x7632 : 0x5410;
+    const unsigned scmn     = __byte_perm(h.y, h.z, pos);
+    const unsigned nh       = __byte_perm(h.w, h.w >> 4, pos);
+    const unsigned mask     = (group & 2) ? 0x0f0f0f0f : 0;
+    const unsigned adjusted = scmn >> (group & 2);
+    const unsigned sel      = ((adjusted & ~mask) | (nh & mask)) & 0x3f3f3f3f;
+    float          sumd = 0.f, summ = 0.f;
+#    pragma unroll
+    for (int i = 0; i < 2; i++) {
+        int dot = 0, ones = 0;
+#    pragma unroll
+        for (int j = 0; j < 2; j++) {
+            unsigned val = (v[j] >> (4 * i)) & 0x0f0f0f0f;
+            if constexpr (type == GGML_TYPE_Q5_K) {
+                val |= (vh[j] << (4 - i)) & 0x10101010;
+            }
+            dot  = ggml_cuda_dp4a(val, u[2 * i + j], dot);
+            ones = ggml_cuda_dp4a(0x01010101, u[2 * i + j], ones);
+        }
+        sumd += d[i] * (dot * int((sel >> (8 * i)) & 255));
+        summ += d[i] * (ones * int((sel >> (16 + 8 * i)) & 255));
+    }
+    return dm.x * sumd - dm.y * summ;
+}
+
+// Q6_K blocks alternate 0 and 2 modulo 4. Extract two adjacent words
+// from three aligned loads. Both arrays are followed by in-block data,
+// so even the last read stays inside a 210-byte block.
+static __device__ __forceinline__ void swift_u64_12(const unsigned char * bank, int index, int (&dst)[2]) {
+    const auto *   q = (const unsigned *) (bank + (index & ~3));
+    const unsigned p = __ldg(q), m = __ldg(q + 1), n = __ldg(q + 2);
+    const int      sel = (index & 2) ? 0x5432 : 0x3210;
+    dst[0]             = __byte_perm(p, m, sel);
+    dst[1]             = __byte_perm(m, n, sel);
+}
+
+static __device__ __forceinline__ float swift_q6_12(const void * __restrict__ bank,
+                                                    const block_q8_1 * __restrict__ y,
+                                                    int block,
+                                                    int kqs) {
+    static_assert(sizeof(block_q6_K) == 210, "Expected Q6_K");
+    const auto * b     = (const block_q6_K *) bank + block;
+    const int    ng    = kqs / 16;
+    const int    bit   = (kqs / 8) & 1;
+    const int    g0    = ng * 4 + bit;
+    const int    scale = ng * 8 + (kqs % 16) / 4;
+    int          vl[2], vh[2], u[4];
+    float        d[2];
+    swift_u64_12((const unsigned char *) bank, block * 210 + kqs * 4, vl);
+    swift_u64_12((const unsigned char *) bank, block * 210 + 128 + (ng * 8 + kqs % 8) * 4, vh);
+#    pragma unroll
+    for (int j = 0; j < 2; j++) {
+        vh[j] >>= 2 * bit;
+        d[j]         = __low2float(y[g0 + 2 * j].ds);
+        u[j * 2]     = get_int_b4(y[g0 + 2 * j].qs, kqs % 8);
+        u[j * 2 + 1] = get_int_b4(y[g0 + 2 * j].qs, kqs % 8 + 1);
+    }
+    return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, b->scales + scale, b->d, d);
+}
+
+// Reduce rows a and b together, with the original XOR tree. Each
+// half-warp keeps one row after the first addition.
+static __device__ __forceinline__ float swift_pack12(float a, float b, int offset) {
+    const bool hi = (threadIdx.x & offset) != 0;
+    return (hi ? b : a) + ggml_cuda_shfl_xor(hi ? a : b, offset, 32);
+}
+
+template <ggml_type type>
+__launch_bounds__(128, 2) static __global__ void swift_gate12(const void * __restrict__ bank,
+                                                              const block_q8_1 * __restrict__ inputs,
+                                                              const int32_t * __restrict__ ids,
+                                                              half * __restrict__ out) {
+    const int lane  = threadIdx.x;
+    const int token = threadIdx.y;
+    const int route = blockIdx.y;
+    const int slot  = token * 8 + route;
+    const int tile  = 16 * blockIdx.z + 2 * blockIdx.x;
+    ggml_cuda_pdl_sync();
+    int expert, peer;
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if constexpr (type == GGML_TYPE_IQ4_XS) {
+        // Pair outermost matching routes, then the remaining two if
+        // all four tokens selected this expert. Both partners agree on
+        // their pair. The lower slot computes the first output row for
+        // both tokens, the upper slot computes the second row for both.
+        const int scan = __ldg(ids + (lane / 8) * 256 + (lane % 8));
+        unsigned  mask = __match_any_sync(0xffffffff, scan);
+        expert         = __shfl_sync(0xffffffff, scan, slot);
+        mask           = __shfl_sync(0xffffffff, mask, slot);
+        int low = __ffs(mask) - 1, high = 31 - __clz(mask);
+        if (slot != low && slot != high) {
+            mask ^= (1u << low) | (1u << high);
+            low  = __ffs(mask) - 1;
+            high = 31 - __clz(mask);
+        }
+        peer = slot == low ? high : slot == high ? low : slot;
+    } else
+#    endif
+    {
+        expert = __ldg(ids + token * 256 + route);
+        peer   = slot;
+    }
+    if (unsigned(expert) >= 256u) {
+        if (lane == 0) {
+            out[slot * 512 + tile]     = __float2half(0.f);
+            out[slot * 512 + tile + 1] = __float2half(0.f);
+        }
+        return;
+    }
+    if constexpr (type == GGML_TYPE_IQ4_XS) {
+        if (peer != slot) {
+            const int pair = tile + int(slot > peer);
+            const int base = expert * 8192 + pair * 16;
+            const int kqs  = 4 * (lane % 8);
+            float     a[2] = {}, b[2] = {};
+#    pragma unroll 1
+            for (int k = 0; k < 2; k++) {
+                const int    block = lane / 8 + k * 4;
+                const auto * ya    = inputs + 64 * token + block * 8;
+                const auto * yb    = inputs + 64 * (peer / 8) + block * 8;
+#    pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    a[i] += vec_dot_iq4_xs_q8_1(bank, ya, base + i * 8 + block, kqs);
+                    b[i] += vec_dot_iq4_xs_q8_1(bank, yb, base + i * 8 + block, kqs);
+                }
+            }
+            ggml_cuda_pdl_lc();
+            const float p = warp_reduce_sum<16>(swift_pack12(a[0], b[0], 16));
+            const float q = warp_reduce_sum<16>(swift_pack12(a[1], b[1], 16));
+            if (!(lane & 15)) {
+                out[(lane ? peer : slot) * 512 + pair] = __float2half(ggml_cuda_op_silu_single(p) * q);
+            }
+            return;
+        }
+    }
+    const int          base   = expert * 8192 + tile * 16;
+    const block_q8_1 * y      = inputs + 64 * token;
+    constexpr int      step   = type == GGML_TYPE_IQ4_XS ? 4 : 2;
+    const int          kqs    = step * (lane % (32 / step));
+    float              tmp[4] = {};
+#    pragma unroll 1
+    for (int k = 0; k < 8 / step; k++) {
+        const int block = lane / (32 / step) + k * step;
+#    pragma unroll
+        for (int i = 0; i < 4; i++) {
+            if constexpr (type == GGML_TYPE_IQ4_XS) {
+                tmp[i] += vec_dot_iq4_xs_q8_1(bank, y + block * 8, base + i * 8 + block, kqs);
+            } else {
+                tmp[i] += swift_q45_12<type>(bank, y + block * 8, base + i * 8 + block, kqs);
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+#    pragma unroll
+    for (int i = 0; i < 4; i++) {
+        tmp[i] = warp_reduce_sum<32>(tmp[i]);
+    }
+    if (lane == 0) {
+#    pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const float h              = ggml_cuda_op_silu_single(tmp[2 * j]) * tmp[2 * j + 1];
+            out[slot * 512 + tile + j] = __float2half(h);
+        }
+    }
+}
+#endif
 // The local Swift bank is [2048,1024,256], with two adjacent gate/up
 // rows per output. Every warp keeps both the source lane partition and
 // the F32 accumulation order of mul_mat_vec_q_moe. No expert is pruned.
@@ -1529,16 +1741,479 @@ static bool swift_gate11_local(const ggml_cuda_expert_lut & lut) {
     return true;
 }
 
-template <ggml_type type>
-static void mul_mat_vec_q_moe_launch(
-        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
-        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
-        const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst,
-        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
-        const uint32_t ncols_dst, const uint32_t ids_stride,
-        const int warp_size, const int nchannels_dst, const ggml_cuda_expert_lut lut,
-        const bool swiglu, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// ---- int8 decoder (replaces the 1Cat FP8 decoder) ----
 
+// Byte i of q.x and q.y hold the two int8 values of the i-th half2. Xor flips the sign bit,
+// so each byte becomes an offset-binary u in [0, 255]. Byte i of x and y are merged into
+// (1024 + u0, 1024 + u1) with the f16 bits of 1024 (0x6400) or-ed in: 1024..1279 are exactly
+// representable in f16, so subtracting 1152 gives the signed values without rounding.
+__device__ __forceinline__ void s8x8_to_half2x4(uint2 q, half2 out[4]) {
+    const unsigned x         = q.x ^ 0x80808080u;
+    const unsigned y         = q.y ^ 0x80808080u;
+    const unsigned bias_bits = 0x64806480u;  // f16 1152, 1152
+    const half2    bias      = *reinterpret_cast<const half2 *>(&bias_bits);
+#    pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        // bytes (x_i, x_0, y_i, x_0): the two filler bytes are masked off before or-ing in 0x64
+        const unsigned packed = (__byte_perm(x, y, 0x0400u + 0x0101u * i) & 0x00FF00FFu) | 0x64006400u;
+        out[i]                = __hsub2(*reinterpret_cast<const half2 *>(&packed), bias);
+    }
+}
+
+// ---- 1Cat fp8_qpn8_sm70.cu:168-175 (mma.m8n8k4 macro, unchanged) ----
+
+#    define Q8_SKINNY_MMA_8N8K4(C, A0, A1, B0, B1)                                                           \
+        asm volatile(                                                                                        \
+            "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "                                               \
+            "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "                                                \
+            "{%0,%1,%2,%3,%4,%5,%6,%7};\n"                                                                   \
+            : "+f"(C[0]), "+f"(C[1]), "+f"(C[2]), "+f"(C[3]), "+f"(C[4]), "+f"(C[5]), "+f"(C[6]), "+f"(C[7]) \
+            : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
+
+template <int experts_per_thread, bool use_limit>
+__device__ void swift_soft11(float (&vals)[experts_per_thread], const int limit, const int lane) {
+    float max_val = -INFINITY;
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+#    pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        const int  idx    = lane + i * warp_size;
+        const bool active = !use_limit || (idx < limit);
+        if (active) {
+            max_val = max(max_val, vals[i]);
+        }
+    }
+
+    max_val = warp_reduce_max<warp_size>(max_val);
+
+    float sum = 0.f;
+
+#    pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        const int  idx    = lane + i * warp_size;
+        const bool active = !use_limit || (idx < limit);
+        if (active) {
+            const float val = expf(vals[i] - max_val);
+            vals[i]         = val;
+            sum += val;
+        } else {
+            vals[i] = 0.f;
+        }
+    }
+
+    sum = warp_reduce_sum<warp_size>(sum);
+
+    const float inv_sum = 1.0f / sum;
+
+#    pragma unroll
+    for (int i = 0; i < experts_per_thread; i++) {
+        const int  idx    = lane + i * warp_size;
+        const bool active = !use_limit || (idx < limit);
+        if (active) {
+            vals[i] *= inv_sum;
+        }
+    }
+}
+
+template <int mode>
+static __device__ __forceinline__ void swift_select11(const float * logits,
+                                                      float *       weights,
+                                                      int32_t *     ids,
+                                                      float         clamp_val,
+                                                      float         scale_val,
+                                                      int *         peer_ids) {
+    const int row  = (threadIdx.x / 32);
+    const int lane = threadIdx.x % 32;
+    float     wt[8];
+    ggml_cuda_pdl_sync();
+#    pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (row < 4) {
+            wt[i] = logits[256 * row + 32 * i + lane];
+        }
+    }
+    __syncthreads();
+    if (row >= 4) {
+        return;
+    }
+    swift_soft11<8, false>(wt, 256, lane);
+    int order[8];
+#    pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (__isnanf(wt[i])) {
+            wt[i] = -FLT_MAX;
+        }
+        order[i] = lane + 32 * i;
+    }
+    if constexpr (mode == 2) {
+        // Odd-even transposition only exchanges adjacent out-of-order pairs.
+        // Equal values therefore remain in ascending expert-ID order.
+#    pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+#    pragma unroll
+            for (int p = pass & 1; p < 7; p += 2) {
+                float a = wt[p], b = wt[p + 1];
+                int   ia = order[p], ib = order[p + 1];
+                bool  take   = b > a;
+                wt[p]        = take ? b : a;
+                wt[p + 1]    = take ? a : b;
+                order[p]     = take ? ib : ia;
+                order[p + 1] = take ? ia : ib;
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+    float selected = 0.f;
+    float sum      = 0.f;
+#    pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float              local      = wt[0];
+        int                expert     = order[0];
+        // The common case needs only one float shuffle per reduction
+        // level. Only tied maxima require an independent ID reduction.
+        const float        best       = warp_reduce_max<32>(local);
+        bool               take       = local == best;
+        const unsigned int candidates = (unsigned int) ggml_cuda_ballot(take);
+        if ((candidates & (candidates - 1)) != 0) {
+            int id = take ? expert : 256;
+#    pragma unroll
+            for (int bit = 16; bit > 0; bit >>= 1) {
+                id = min(id, ggml_cuda_shfl_xor(id, bit, 32));
+            }
+            take = expert == id;
+        }
+        if (lane == k) {
+            selected = best;
+        }
+        // The original lane, not the output rank, owns the running sum.
+        if (take) {
+            ids[row * 256 + k]    = expert;
+            peer_ids[row * 8 + k] = expert;
+            sum += best;
+        }
+        if constexpr (mode == 2) {
+#    pragma unroll
+            for (int p = 0; p < 7; ++p) {
+                wt[p]    = take ? wt[p + 1] : wt[p];
+                order[p] = take ? order[p + 1] : order[p];
+            }
+            if (take) {
+                wt[7] = -INFINITY;
+            }
+        } else {
+#    pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (take && i == (expert >> 5)) {
+                    wt[i] = -INFINITY;
+                }
+            }
+        }
+    }
+    sum             = warp_reduce_sum<32>(sum);
+    sum             = max(sum, clamp_val);
+    const float inv = 1.f / sum;
+    if (lane < 8) {
+        weights[row * 8 + lane] = (selected * inv) * scale_val;
+    }
+}
+
+template <int Bands, int Unroll>
+static __device__ __forceinline__ void swift_proj13(const uint8_t * __restrict__ gate,
+                                                    const uint8_t * __restrict__ up,
+                                                    const half * __restrict__ x,
+                                                    half * __restrict__ y,
+                                                    int block) {
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    constexpr int   width = 32 / Bands, warps = 16 / Bands;
+    const int       tid = threadIdx.x + 32 * threadIdx.y, warp = tid >> 5, lane = tid & 31;
+    const int       group   = (lane >> 2) & 3;
+    const int       p       = (warp % (warps / 2)) * Bands + group / (width / 8);
+    const int       wc      = (block % Bands) * width / 2 + (group % (width / 8)) * 4 + (lane & 19);
+    const int       tile    = block / Bands;
+    const uint8_t * w       = warp < warps / 2 ? gate : up;
+    const uint4 *   codes   = (const uint4 *) w + tile * 4096 + wc + p * 16 * 32;
+    const half *    scales  = (const half *) (w + 2048 * 512) + tile * 32 + wc + p * 8 * 512;
+    const auto *    inp     = (const uint4 *) x + (lane & 3) * 256 + p * 32;
+    float           a[2][8] = {};
+#        pragma unroll Unroll
+    for (int j = 0; j < 16; j++) {
+        const uint4 q     = __ldcs(codes + j * 32);
+        const half  d     = __ldg(scales + (j / 2) * 512);
+        const half2 scale = __halves2half2(d, d);
+        const uint4 l = inp[2 * j], h = inp[2 * j + 1];
+        half2       v[8];
+        s8x8_to_half2x4(make_uint2(q.x, q.y), v);
+        s8x8_to_half2x4(make_uint2(q.z, q.w), v + 4);
+#        pragma unroll
+        for (int i = 0; i < 8; i++) {
+            v[i] = __hmul2(v[i], scale);
+        }
+        const auto * b = (const unsigned *) v;
+        Q8_SKINNY_MMA_8N8K4(a[0], l.x, l.y, b[0], b[1]);
+        Q8_SKINNY_MMA_8N8K4(a[1], l.z, l.w, b[2], b[3]);
+        Q8_SKINNY_MMA_8N8K4(a[0], h.x, h.y, b[4], b[5]);
+        Q8_SKINNY_MMA_8N8K4(a[1], h.z, h.w, b[6], b[7]);
+    }
+    __shared__ float4 buf[warps][32];
+    if (lane < 16) {
+        float v[8];
+#        pragma unroll
+        for (int i = 0; i < 8; i++) {
+            v[i] = a[0][i] + a[1][i];
+        }
+        buf[warp][lane]      = make_float4(v[0], v[1], v[4], v[5]);
+        buf[warp][lane + 16] = make_float4(v[2], v[3], v[6], v[7]);
+    }
+    __syncthreads();
+    if (tid < 4 * width) {
+        const int r = tid / width, c = tid % width;
+        const int pos = 4 * ((c / 8) * 4 + (c & 2) + (r & 1)) + (r & 2) * 32 + (c & 4) / 2 + (c & 1);
+        float     s = 0.f, t = 0.f;
+#        pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const int j = pos + (i % Bands) * width * 2;
+            s += ((const float *) buf[i / Bands])[j];
+            t += ((const float *) buf[i / Bands + warps / 2])[j];
+        }
+        y[r * 512 + block * width + c] = __float2half((s / (1.0f + __expf(-s))) * t);
+    }
+#    endif
+}
+
+template <ggml_type type, int Slot, int Unroll>
+__launch_bounds__(128, 2) static __global__ void swift_combine13(const void * __restrict__ bank,
+                                                                 const block_q8_1 * __restrict__ inputs,
+                                                                 const int32_t * __restrict__ ids,
+                                                                 half * __restrict__ out,
+                                                                 const uint8_t * __restrict__ gate,
+                                                                 const uint8_t * __restrict__ up,
+                                                                 const half * __restrict__ x,
+                                                                 half * __restrict__ shared_y) {
+    if (blockIdx.z == Slot) {
+        swift_proj13<4, Unroll>(gate, up, x, shared_y, int(blockIdx.y) * 8 + int(blockIdx.x));
+        return;
+    }
+
+    const int lane  = threadIdx.x;
+    const int token = threadIdx.y;
+    const int route = blockIdx.y;
+    const int slot  = token * 8 + route;
+    const int tile  = 16 * (blockIdx.z - int(blockIdx.z > Slot)) + 2 * blockIdx.x;
+    ggml_cuda_pdl_sync();
+    const int info   = __ldg(ids + slot);
+    const int expert = info & 255, peer = info >> 16;
+    if (unsigned(expert) >= 256u) {
+        if (lane == 0) {
+            out[slot * 512 + tile]     = __float2half(0.f);
+            out[slot * 512 + tile + 1] = __float2half(0.f);
+        }
+        return;
+    }
+    {
+        if (peer != slot) {
+            const int     pair = tile + int(slot > peer);
+            const int     base = expert * 8192 + pair * 16;
+            constexpr int step = type == GGML_TYPE_IQ4_XS ? 4 : 2;
+            const int     kqs  = step * (lane % (32 / step));
+            float         a[2] = {}, b[2] = {};
+#    pragma unroll 1
+            for (int k = 0; k < 8 / step; k++) {
+                const int    block = lane / (32 / step) + k * step;
+                const auto * ya    = inputs + 64 * token + block * 8;
+                const auto * yb    = inputs + 64 * (peer / 8) + block * 8;
+#    pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    if constexpr (type == GGML_TYPE_IQ4_XS) {
+                        a[i] += vec_dot_iq4_xs_q8_1(bank, ya, base + i * 8 + block, kqs);
+                        b[i] += vec_dot_iq4_xs_q8_1(bank, yb, base + i * 8 + block, kqs);
+                    } else {
+                        a[i] += swift_q45_12<type>(bank, ya, base + i * 8 + block, kqs);
+                        b[i] += swift_q45_12<type>(bank, yb, base + i * 8 + block, kqs);
+                    }
+                }
+            }
+            ggml_cuda_pdl_lc();
+            const float p = warp_reduce_sum<16>(swift_pack12(a[0], b[0], 16));
+            const float q = warp_reduce_sum<16>(swift_pack12(a[1], b[1], 16));
+            if (!(lane & 15)) {
+                out[(lane ? peer : slot) * 512 + pair] = __float2half(ggml_cuda_op_silu_single(p) * q);
+            }
+            return;
+        }
+    }
+    const int          base   = expert * 8192 + tile * 16;
+    const block_q8_1 * y      = inputs + 64 * token;
+    constexpr int      step   = type == GGML_TYPE_IQ4_XS ? 4 : 2;
+    const int          kqs    = step * (lane % (32 / step));
+    float              tmp[4] = {};
+#    pragma unroll 1
+    for (int k = 0; k < 8 / step; k++) {
+        const int block = lane / (32 / step) + k * step;
+#    pragma unroll
+        for (int i = 0; i < 4; i++) {
+            if constexpr (type == GGML_TYPE_IQ4_XS) {
+                tmp[i] += vec_dot_iq4_xs_q8_1(bank, y + block * 8, base + i * 8 + block, kqs);
+            } else {
+                tmp[i] += swift_q45_12<type>(bank, y + block * 8, base + i * 8 + block, kqs);
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+#    pragma unroll
+    for (int i = 0; i < 4; i++) {
+        tmp[i] = warp_reduce_sum<32>(tmp[i]);
+    }
+    if (lane == 0) {
+#    pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const float h              = ggml_cuda_op_silu_single(tmp[2 * j]) * tmp[2 * j + 1];
+            out[slot * 512 + tile + j] = __float2half(h);
+        }
+    }
+}
+
+static __global__ void swift_router13(mmvf_narrow_side_rows side,
+                                      const float *         logits,
+                                      float *               weights,
+                                      int32_t *             ids,
+                                      float                 clamp,
+                                      int *                 pairs) {
+    if (blockIdx.x == 0) {
+        __shared__ int selected[32];
+        swift_select11<2>(logits, weights, ids, clamp, 1.f, selected);
+        __syncthreads();
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if (threadIdx.x < 32) {
+            // Pair outermost matching routes. For four equal entries the
+            // two middle routes form a second independent pair.
+            const int lane = threadIdx.x;
+            const int id   = selected[lane];
+            unsigned  mask = __match_any_sync(0xffffffff, id);
+            int       low = __ffs(mask) - 1, high = 31 - __clz(mask);
+            if (lane != low && lane != high) {
+                mask ^= (1u << low) | (1u << high);
+                low  = __ffs(mask) - 1;
+                high = 31 - __clz(mask);
+            }
+            const int peer = lane == low ? high : lane == high ? low : lane;
+            pairs[lane]    = id | (lane << 8) | (peer << 16);
+        }
+#    endif
+        return;
+    }
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    float     sum[4] = {};
+    mul_mat_vec_f_narrow_accumulate<float, 4>(side.x, (const float2 *) side.y, 1024, 1024, tid, sum);
+    __shared__ float partial[4][8];
+#    pragma unroll
+    for (int t = 0; t < 4; t++) {
+        const float v = warp_reduce_sum<32>(sum[t]);
+        if (lane == 0) {
+            partial[t][warp] = v;
+        }
+    }
+    __syncthreads();
+    if (warp < 4) {
+        const float v = warp_reduce_sum<32>(lane < 8 ? partial[warp][lane] : 0.f);
+        if (lane == warp) {
+            side.dst[warp] = v;
+        }
+    }
+}
+
+bool swift_route13(ggml_backend_cuda_context & ctx,
+                   const ggml_tensor *         bank,
+                   const ggml_tensor *         gate,
+                   float *                     work,
+                   const float *               logits,
+                   float *                     weights,
+                   int32_t *                   ids,
+                   float                       clamp,
+                   const ggml_tensor *         x,
+                   const ggml_tensor *         side_w);
+void swift_gate13_launch(ggml_backend_cuda_context & ctx,
+                         ggml_tensor *               gate,
+                         const block_q8_1 *          q,
+                         float *                     work,
+                         const ggml_tensor *         gw,
+                         const ggml_tensor *         uw);
+
+bool swift_route13(ggml_backend_cuda_context & ctx,
+                   const ggml_tensor *         bank,
+                   const ggml_tensor *         gate,
+                   float *                     work,
+                   const float *               logits,
+                   float *                     weights,
+                   int32_t *                   ids,
+                   float                       clamp,
+                   const ggml_tensor *         x,
+                   const ggml_tensor *         side_w) {
+    static const bool enabled = []() {
+        const char *f = swift_cuda_v21_setting("THUNDER_SWIFT_COMBINE13", "1"),
+                   *e = swift_cuda_v2_setting("THUNDER_SWIFT_GATE11", "6");
+        return f && !strcmp(f, "1") && e && !strcmp(e, "6") && swift_moe12_enabled() &&
+               swift_tile6("THUNDER_SWIFT_GATE6") == 16;
+    }();
+    if (!enabled || uintptr_t(bank->data) % 16 || !swift_gate11_local(ggml_cuda_mul_mat_id_lut(ctx, gate))) {
+        return false;
+    }
+    mmvf_narrow_side_rows side = {};
+    side.x                     = (const float *) side_w->data;
+    side.y                     = (const float *) x->data;
+    side.dst                   = work + 70720;
+    swift_router13<<<2, 256, 0, ctx.stream()>>>(side, logits, weights, ids, clamp, (int *) (work + 70784));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+void swift_gate13_launch(ggml_backend_cuda_context & ctx,
+                         ggml_tensor *               gate,
+                         const block_q8_1 *          q,
+                         float *                     work,
+                         const ggml_tensor *         gw,
+                         const ggml_tensor *         uw) {
+    const auto *                         bank = gate->src[0];
+    const auto *                         ids  = (const int32_t *) (work + 70784);
+    const auto *                         g = (const uint8_t *) gw->data, *u = (const uint8_t *) uw->data;
+    const auto                           fn = bank->type == GGML_TYPE_Q4_K ? swift_combine13<GGML_TYPE_Q4_K, 0, 2> :
+                                              bank->type == GGML_TYPE_Q5_K ? swift_combine13<GGML_TYPE_Q5_K, 0, 2> :
+                                                                             swift_combine13<GGML_TYPE_IQ4_XS, 0, 2>;
+    const ggml_cuda_kernel_launch_params lp(dim3(8, 8, 33), dim3(32, 4), 0, ctx.stream());
+    ggml_cuda_kernel_launch(fn, lp, (const void *) bank->data, q, ids, (half *) gate->data, g, u,
+                            (const half *) (work + 65536), (half *) (work + 69632));
+    CUDA_CHECK(cudaGetLastError());
+    static const bool once = []() {
+        GGML_LOG_WARN("Swift combine13: paired local and shared projection active\n");
+        return true;
+    }();
+    GGML_UNUSED(once);
+}
+#endif
+template <ggml_type type>
+static void mul_mat_vec_q_moe_launch(const void *                          vx,
+                                     const void *                          vy,
+                                     const int32_t *                       ids,
+                                     const ggml_cuda_mm_fusion_args_device fusion,
+                                     float *                               dst,
+                                     const uint32_t                        ncols_x,
+                                     const uint3                           nchannels_y,
+                                     const uint32_t                        nrows_x,
+                                     const uint32_t                        stride_row_x,
+                                     const uint32_t                        stride_col_y,
+                                     uint32_t                              stride_col_dst,
+                                     const uint32_t                        stride_channel_x,
+                                     const uint32_t                        stride_channel_y,
+                                     const uint32_t                        stride_channel_dst,
+                                     const uint32_t                        ncols_dst,
+                                     const uint32_t                        ids_stride,
+                                     const int                             warp_size,
+                                     const int                             nchannels_dst,
+                                     const ggml_cuda_expert_lut            lut,
+                                     const bool                            swiglu,
+                                     cudaStream_t                          stream) {
     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
 
 
@@ -1574,12 +2249,23 @@ static void mul_mat_vec_q_moe_launch(
             ids && vx && vy && dst && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA &&
             swift_gate11_local(lut)) {
             const ggml_cuda_kernel_launch_params lp(dim3(mode11 == 6 ? 8 : 16, 8, 32), dim3(32, 4), 0, stream);
-            const auto                           fn = mode11 == 1 ? swift_gate11<type, 1> :
-                                                      mode11 == 2 ? swift_gate11<type, 2> :
-                                                      mode11 == 3 ? swift_gate11<type, 3> :
-                                                      mode11 == 4 ? swift_gate11<type, 4> :
-                                                      mode11 == 5 ? swift_gate11<type, 5> :
-                                                                    swift_gate11<type, 6>;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (mode11 == 6 && swift_moe12_enabled() && !(uintptr_t(vx) % 16)) {
+                ggml_cuda_kernel_launch(swift_gate12<type>, lp, vx, (const block_q8_1 *) vy, ids, (half *) dst);
+                static const bool notice = []() {
+                    GGML_LOG_WARN("Swift gate12: SM70 SwiGLU type %d\n", int(type));
+                    return true;
+                }();
+                GGML_UNUSED(notice);
+                return;
+            }
+#endif
+            const auto fn = mode11 == 1 ? swift_gate11<type, 1> :
+                            mode11 == 2 ? swift_gate11<type, 2> :
+                            mode11 == 3 ? swift_gate11<type, 3> :
+                            mode11 == 4 ? swift_gate11<type, 4> :
+                            mode11 == 5 ? swift_gate11<type, 5> :
+                                          swift_gate11<type, 6>;
             ggml_cuda_kernel_launch(fn, lp, vx, (const block_q8_1 *) vy, ids, (half *) dst);
             static const bool notice = []() {
                 GGML_LOG_WARN("Swift gate11: SM70 SwiGLU mode %d type %d\n", mode11, int(type));
@@ -2871,14 +3557,69 @@ static bool sm70_moe_down_supported(const ggml_tensor * down, const int cc) {
     if (!bank->buffer || ggml_backend_buffer_get_usage(bank->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         return false;
     }
-    return (bank->type == GGML_TYPE_Q5_K || bank->type == GGML_TYPE_Q6_K) &&
-        bank->ne[0] == 512 && bank->ne[1] == 2048 && bank->ne[2] == 256 &&
-        down->ne[1] == 8 && down->ne[2] >= 1 && down->ne[2] <= 4 &&
-        act->ne[1] == 8 && ggml_is_contiguous(act) && ggml_is_contiguous(bank) &&
-        ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0 &&
-        ids->nb[1] / sizeof(int32_t) <= INT32_MAX / 4 && !ggml_cuda_expert_is_store(bank);
+    return (bank->type == GGML_TYPE_Q5_K || bank->type == GGML_TYPE_Q6_K) && bank->ne[0] == 512 &&
+           bank->ne[1] == 2048 && bank->ne[2] == 256 && down->ne[1] == 8 && down->ne[2] >= 1 && down->ne[2] <= 4 &&
+           act->ne[1] == 8 && ggml_is_contiguous(act) && ggml_is_contiguous(bank) && ids->nb[0] == sizeof(int32_t) &&
+           ids->nb[1] % sizeof(int32_t) == 0 && ids->nb[1] / sizeof(int32_t) <= INT32_MAX / 4 &&
+           !ggml_cuda_expert_is_store(bank);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <ggml_type type>
+__launch_bounds__(128, 1) static __global__ void swift_rows12(const mmvq_moe_reduce_args a,
+                                                              const block_q8_1 * __restrict__ xq,
+                                                              const int stride) {
+    const int        token  = blockIdx.y;
+    const int        row    = (blockIdx.x + gridDim.x * blockIdx.z) * 4;
+    const int        lane   = threadIdx.x;
+    const bool       reduce = threadIdx.y == 0 && lane < 4;
+    __shared__ float partial[8][4];
+    float4           lo = {}, hi = {};
+    if (reduce) {
+        const float4 * w = reinterpret_cast<const float4 *>(a.weights + token * 8);
+        lo               = __ldg(w);
+        hi               = __ldg(w + 1);
+    }
+#    pragma unroll
+    for (int pass = 0; pass < 2; pass++) {
+        const int route  = threadIdx.y + pass * 4;
+        const int slot   = token * 8 + route;
+        const int el     = __ldg(a.ids + token * 256 + route);
+        float     tmp[4] = {};
+        if (unsigned(el) < 256u) {
+            const int base = el * 4096 + row * 2;
+#    pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int    block = base + i * 2 + lane / 16;
+                const auto * y     = xq + slot * 16 + (lane / 16) * 8;
+                if constexpr (type == GGML_TYPE_Q5_K) {
+                    tmp[i] += swift_q45_12<type>(a.vx, y, block, 2 * (lane % 16));
+                } else {
+                    tmp[i] += swift_q6_12(a.vx, y, block, 2 * (lane % 16));
+                }
+            }
+        }
+        const float p = swift_pack12(tmp[0], tmp[2], 16);
+        const float q = swift_pack12(tmp[1], tmp[3], 16);
+        const float r = warp_reduce_sum<8>(swift_pack12(p, q, 8));
+        if ((lane & 7) == 0) {
+            partial[route][lane / 8] = r;
+        }
+    }
+    __syncthreads();
+    if (reduce) {
+        const float weights[8] = { lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w };
+        float       sum        = 0.f;
+#    pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float p = partial[i][lane];
+            sum           = i == 0 ? __fmul_rn(p, weights[i]) : __fmaf_rn(p, weights[i], sum);
+        }
+        a.dst[token * a.stride_col_dst + row + lane] = sum;
+    }
+    GGML_UNUSED(stride);
+}
+#endif
 // Keep the full bank and per-token routing unchanged. Compare 4 and 8
 // rows per warp and 4 and 8 warps per CTA. Original row r is reduced in
 // lane r%4, even if a single warp works on two adjacent 4-row groups.
@@ -3163,6 +3904,233 @@ void ggml_cuda_mmvq_moe_gate_up_h(ggml_backend_cuda_context & ctx, const ggml_te
     CUDA_CHECK(cudaGetLastError());
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Q8_0 skinny GEMM for sm_70 (Volta).
+//
+// Adapted from 1Cat-vLLM csrc/sm70_turbomind/ops/fp8_qpn8_sm70.cu (Apache-2.0). The QPN8
+// execution layout is derived from dnv2003/v100-skinny (MIT) and its block-scale adaptation
+// in haohervchb/sglang-V100. See licenses/LICENSE-v100-skinny in the repository root.
+__device__ __forceinline__ void swift_s8x8_12(uint2 q, half2 out[4]) {
+    const unsigned x         = q.x ^ 0x80808080u;
+    const unsigned y         = q.y ^ 0x80808080u;
+    const unsigned bias_bits = 0x64806480u;  // f16 1152, 1152
+    const half2    bias      = *reinterpret_cast<const half2 *>(&bias_bits);
+#    pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        // bytes (x_i, x_0, y_i, x_0): the two filler bytes are masked off before or-ing in 0x64
+        const unsigned packed = (__byte_perm(x, y, 0x0400u + 0x0101u * i) & 0x00FF00FFu) | 0x64006400u;
+        out[i]                = __hsub2(*reinterpret_cast<const half2 *>(&packed), bias);
+    }
+}
+
+// ---- 1Cat fp8_qpn8_sm70.cu:168-175 (mma.m8n8k4 macro, unchanged) ----
+
+#    define SWIFT_MMA12_8N8K4(C, A0, A1, B0, B1)                                                             \
+        asm volatile(                                                                                        \
+            "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "                                               \
+            "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "                                                \
+            "{%0,%1,%2,%3,%4,%5,%6,%7};\n"                                                                   \
+            : "+f"(C[0]), "+f"(C[1]), "+f"(C[2]), "+f"(C[3]), "+f"(C[4]), "+f"(C[5]), "+f"(C[6]), "+f"(C[7]) \
+            : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
+
+// Joint Q8 projection and F16->Q8_1 conversion. The two sets of
+// CTAs are independent, and the following kernel consumes both outputs.
+template <int Bands, int Mode>
+static __global__ void swift_project12(const uint8_t * __restrict__ bank,
+                                       const half * __restrict__ input,
+                                       float * __restrict__ proj,
+                                       const float * side,
+                                       const half * __restrict__ act,
+                                       block_q8_1 * __restrict__ q) {
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+    constexpr int width = 32 / Bands, warps = 16 / Bands, threads = 32 * warps;
+    const int     tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int     block = Mode % 2 ? int(blockIdx.x) - 32 * Bands : int(blockIdx.x);
+    if (block < 0 || block >= 64 * Bands) {
+        const int    i       = (Mode % 2 ? int(blockIdx.x) : block - 64 * Bands) * threads + tid;
+        const float  xi      = __half2float(act[i]);
+        const float  amax    = warp_reduce_max<32>(fabsf(xi));
+        const float  d       = amax / 127.f;
+        const int8_t a       = amax == 0.f ? 0 : roundf(xi / d);
+        q[i / 32].qs[i % 32] = a;
+        if constexpr (Mode >= 2) {
+            if (!lane) {
+                q[i / 32].ds = make_half2(d, 0.f);
+            }
+        } else {
+            const int sum = warp_reduce_sum<32>((int) a);
+            if (!lane) {
+                q[i / 32].ds = make_half2(d, d * sum);
+            }
+        }
+        return;
+    }
+    const int     group  = (lane >> 2) & 3;
+    const int     p      = warp * Bands + group / (width / 8);
+    const int     wc     = (block % Bands) * width / 2 + (group % (width / 8)) * 4 + (lane & 19);
+    const int     tile   = block / Bands;
+    const uint4 * codes  = (const uint4 *) bank + tile * 1024 + wc + p * 64;
+    const half *  scales = (const half *) (bank + 512 * 2048) + tile * 32 + wc + p * 2048;
+    const uint4 * inp    = (const uint4 *) input + (lane & 3) * 64 + p * 4;
+    const half    d      = __ldg(scales);
+    const half2   scale  = __halves2half2(d, d);
+    float         a[8]   = {};
+#        pragma unroll
+    for (int j = 0; j < 2; j++) {
+        const uint4 u = __ldcs(codes + j * 32);
+        const uint4 l = inp[2 * j], h = inp[2 * j + 1];
+        half2       v[8];
+        swift_s8x8_12(make_uint2(u.x, u.y), v);
+        swift_s8x8_12(make_uint2(u.z, u.w), v + 4);
+#        pragma unroll
+        for (int i = 0; i < 8; i++) {
+            v[i] = __hmul2(v[i], scale);
+        }
+        const auto * b = (const unsigned *) v;
+        SWIFT_MMA12_8N8K4(a, l.x, l.y, b[0], b[1]);
+        SWIFT_MMA12_8N8K4(a, l.z, l.w, b[2], b[3]);
+        SWIFT_MMA12_8N8K4(a, h.x, h.y, b[4], b[5]);
+        SWIFT_MMA12_8N8K4(a, h.z, h.w, b[6], b[7]);
+    }
+    __shared__ float4 buf[warps][32];
+    if (lane < 16) {
+        buf[warp][lane]      = make_float4(a[0], a[1], a[4], a[5]);
+        buf[warp][lane + 16] = make_float4(a[2], a[3], a[6], a[7]);
+    }
+    __syncthreads();
+    if (tid < 4 * width) {
+        const int r = tid / width, c = tid % width;
+        const int pos = 4 * ((c / 8) * 4 + (c & 2) + (r & 1)) + (r & 2) * 32 + (c & 4) / 2 + (c & 1);
+        float     s   = 0.f;
+#        pragma unroll
+        for (int i = 0; i < 16; i++) {
+            const int j = pos + (i % Bands) * width * 2;
+            s += ((const float *) buf[i / Bands])[j];
+        }
+        proj[r * 2048 + block * width + c] = __fmul_rn(s, ggml_cuda_op_sigmoid_single(side[r]));
+    }
+#    else
+    GGML_UNUSED_VARS(bank, input, proj, side, act, q);
+    NO_DEVICE_CODE;
+#    endif
+}
+
+template <ggml_type type>
+__launch_bounds__(128, 1) static __global__ void swift_finish12(const mmvq_moe_reduce_args a,
+                                                                const block_q8_1 * __restrict__ xq,
+                                                                const float * projected,
+                                                                float *       result) {
+    const int        token  = blockIdx.y;
+    const int        row    = (blockIdx.x + gridDim.x * blockIdx.z) * 4;
+    const int        lane   = threadIdx.x;
+    const bool       reduce = threadIdx.y == 0 && lane < 4;
+    __shared__ float partial[8][4];
+    const int        idx   = token * 2048 + row + lane;
+    const float      extra = reduce ? __ldg(projected + idx) : 0.f;
+    float4           lo = {}, hi = {};
+    if (reduce) {
+        const float4 * w = reinterpret_cast<const float4 *>(a.weights + token * 8);
+        lo               = __ldg(w);
+        hi               = __ldg(w + 1);
+    }
+#    pragma unroll
+    for (int pass = 0; pass < 2; pass++) {
+        const int route  = threadIdx.y + pass * 4;
+        const int slot   = token * 8 + route;
+        const int el     = __ldg(a.ids + token * 256 + route);
+        float     tmp[4] = {};
+        if (unsigned(el) < 256u) {
+            const int base = el * 4096 + row * 2;
+#    pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const int    block = base + i * 2 + lane / 16;
+                const auto * y     = xq + slot * 16 + (lane / 16) * 8;
+                if constexpr (type == GGML_TYPE_Q5_K) {
+                    tmp[i] += swift_q45_12<type>(a.vx, y, block, 2 * (lane % 16));
+                } else {
+                    tmp[i] += swift_q6_12(a.vx, y, block, 2 * (lane % 16));
+                }
+            }
+        }
+        const float p = swift_pack12(tmp[0], tmp[2], 16);
+        const float q = swift_pack12(tmp[1], tmp[3], 16);
+        const float r = warp_reduce_sum<8>(swift_pack12(p, q, 8));
+        if ((lane & 7) == 0) {
+            partial[route][lane / 8] = r;
+        }
+    }
+    __syncthreads();
+    if (reduce) {
+        const float weights[8] = { lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w };
+        float       sum        = 0.f;
+#    pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float p = partial[i][lane];
+            sum           = i == 0 ? __fmul_rn(p, weights[i]) : __fmaf_rn(p, weights[i], sum);
+        }
+        if (result != a.dst) {
+            a.dst[idx] = sum;
+        }
+        result[idx] = __fadd_rn(sum, extra);
+    }
+}
+
+bool swift_end12(ggml_backend_cuda_context & ctx,
+                 const ggml_tensor *         down,
+                 const ggml_tensor *         weights,
+                 const ggml_tensor *         result,
+                 const ggml_tensor *         res,
+                 const ggml_tensor *         dw,
+                 float *                     work);
+
+bool swift_end12(ggml_backend_cuda_context & ctx,
+                 const ggml_tensor *         down,
+                 const ggml_tensor *         weights,
+                 const ggml_tensor *         result,
+                 const ggml_tensor *         res,
+                 const ggml_tensor *         dw,
+                 float *                     work) {
+    static const bool enabled = []() {
+        const char * h = swift_cuda_setting("GGML_CUDA_SM70_DOWN_HALF_Q8", "1");
+        const char * r = swift_cuda_v2_setting("THUNDER_SWIFT_ROWS11", "5");
+        const char * d = swift_cuda_setting("THUNDER_SWIFT_DOWN7", "1");
+        return h && !strcmp(h, "1") && r && !strcmp(r, "5") && d && !strcmp(d, "1");
+    }();
+    const auto *bank = down->src[0], *act = down->src[1], *ids = down->src[2];
+    if (!enabled || !swift_moe12_enabled() || !sm70_moe_down_supported(down, ggml_cuda_info().devices[ctx.device].cc) ||
+        down->ne[2] != 4 || act->type != GGML_TYPE_F16 || ggml_nelements(act) != 16384 ||
+        ids->nb[1] != 256 * sizeof(int32_t) || uintptr_t(weights->data) % 16 || uintptr_t(work) % 16 ||
+        !ggml_is_contiguous(weights) || ggml_nelements(weights) != 32) {
+        return false;
+    }
+    const auto w = mmvq_moe_src0_resolve(bank, nullptr);
+    if (w.expert_ptrs || !w.vx || uintptr_t(w.vx) % 16 || w.s02 != 4096 ||
+        !swift_rows11_local(ggml_cuda_mul_mat_id_lut(ctx, down))) {
+        return false;
+    }
+    mmvq_moe_reduce_args a = {};
+    a.vx                   = w.vx;
+    a.ids                  = (const int32_t *) ids->data;
+    a.weights              = (const float *) weights->data;
+    a.dst                  = (float *) res->data;
+    // The old gate scratch is dead. Keep outputs below the live act
+    // and side coefficients, located at work+69632 and work+70720.
+    auto * q               = (block_q8_1 *) (work + 8192);
+    swift_project12<1, 1><<<96, 512, 0, ctx.stream()>>>((const uint8_t *) dw->data, (const half *) (work + 69632), work,
+                                                        work + 70720, (const half *) act->data, q);
+    CUDA_CHECK(cudaGetLastError());
+    const auto fn = bank->type == GGML_TYPE_Q5_K ? swift_finish12<GGML_TYPE_Q5_K> : swift_finish12<GGML_TYPE_Q6_K>;
+    fn<<<dim3(16, 4, 32), dim3(32, 4), 0, ctx.stream()>>>(a, q, work, (float *) result->data);
+    CUDA_CHECK(cudaGetLastError());
+    static const bool notice = []() {
+        GGML_LOG_WARN("Swift end12: joint projection, activation quantization and residual add\n");
+        return true;
+    }();
+    GGML_UNUSED(notice);
+    return true;
+}
+
+#endif
 static __global__ void sm70_down_half_q8(const half * x, block_q8_1 * y) {
     const int    i  = blockIdx.x * 128 + threadIdx.x;
     const int    ib = i / QK8_1, iqs = i % QK8_1;
@@ -3292,6 +4260,20 @@ void ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx, const ggml_
             if (rows11 && down7 == 1 && direct && padded == 512 && a.n_tokens == 4 && !a.expert_ptrs &&
                 a.ids_stride == 256 && a.stride_row_x == 2 && a.stride_channel_x == 4096 && a.stride_col_dst == 2048 &&
                 swift_rows11_local(a.lut)) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if (rows11 == 5 && swift_moe12_enabled() && !(uintptr_t(a.vx) % 16)) {
+                    const auto fn =
+                        src0->type == GGML_TYPE_Q5_K ? swift_rows12<GGML_TYPE_Q5_K> : swift_rows12<GGML_TYPE_Q6_K>;
+                    fn<<<dim3(16, 4, 32), dim3(32, 4), 0, ctx.stream()>>>(a, xq.get(), 16);
+                    CUDA_CHECK(cudaGetLastError());
+                    static const bool once12 = []() {
+                        GGML_LOG_WARN("Swift rows12: SM70 expert down\n");
+                        return true;
+                    }();
+                    GGML_UNUSED(once12);
+                    return;
+                }
+#endif
                 const int  rows  = rows11 == 1 || rows11 == 5 ? 4 : 8;
                 const int  warps = rows11 >= 5 ? 4 : 8;
                 const int  width = 64 / rows;

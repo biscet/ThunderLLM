@@ -3,6 +3,7 @@
 
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-swift.h"
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
@@ -1764,7 +1765,29 @@ void llm_graph_result::reset() {
     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
 }
 
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+// A CPU-only or dynamically loaded backend may leave this hook unresolved.
+extern "C" __attribute__((weak, visibility("default"))) void ggml_cuda_swift_inputs12(bool begin);
+#endif
+
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool batch_inputs = ggml_cuda_swift_inputs12 && llama_swift_v21_enabled("THUNDER_SWIFT_INPUTS12");
+    struct input_scope {
+        bool enabled;
+        explicit input_scope(bool active) : enabled(active) {
+            if (enabled) {
+                ggml_cuda_swift_inputs12(true);
+            }
+        }
+        ~input_scope() {
+            if (enabled) {
+                ggml_cuda_swift_inputs12(false);
+            }
+        }
+    } batch(batch_inputs && ubatch->n_tokens <= 4);
+#endif
+
     for (auto & input : inputs) {
         input->set_input(ubatch);
     }

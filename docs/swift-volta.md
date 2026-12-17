@@ -2,6 +2,12 @@
 
 The `swift-512k` profile runs a two-shard Swift-Qwen4-35B-A3B GGUF with MTP on a 32 GiB V100. A second GPU hosts the vision projector and, when possible, prompt checkpoints. The per-layer embedding table (PLE) stays in pinned host memory. The tested auxiliary device was an RTX 3060. The profile uses a single slot and binds to loopback.
 
+## Upgrading to v2.1.0
+
+Rebuild `llama-server` and use the shared libraries from that build. Updating only the profile leaves the old CUDA code in place. The Swift templates, draft IDs and KV cache settings from v2.0.1 remain compatible. The [benchmark report](benchmarks/swift-volta-v13.md) compares the kernel sets used for this release.
+
+For [Qwen4-35B-A3B-Q4-VOLTA](https://huggingface.co/biscet/Qwen4-35B-A3B-Q4-VOLTA), keep both language shards and the BF16 projector. Remove any `--override-kv` that was added to make the name contain `Swift-Qwen4`. The loader accepts the exact Q4-VOLTA name alongside the upstream naming pattern. It still checks the architecture, tensor layout, dimensions, data type and CUDA buffer. The API alias is independent of the GGUF name.
+
 ## Build and prepare
 
 Use Linux with cgroup v2 and a CUDA toolkit that supports SM70. The validation build used CUDA 12, a Release configuration, and Q8_0 and F16 attention kernels. Reconfigure older build directories with `-DLLAMA_BUILD_IS_DEV=OFF` for the release version string.
@@ -60,9 +66,30 @@ Both templates reuse matching prompt prefixes by default. The first request afte
 
 ## Switching kernel sets
 
-Both templates use the same CUDA preset. The launcher enables `THUNDER_SWIFT_VOLTA=1` for `swift-512k`. Other profiles do not select it. Set `THUNDER_SWIFT_VOLTA_V2=0` in the server environment before launch to disable the new kernels and single-cell recurrent state views. This retains the older Volta settings, the selected template, the target output format, the draft vocabulary and the checkpoint policy. Start a new process after changing these variables.
+Both templates use `THUNDER_SWIFT_VOLTA=1`. Set the following variables before starting the process. Restart after changing them. The switches leave the template, output head, draft vocabulary and prefix cache policy unchanged.
 
-The kernels specialize four-position verification on SM70. The router prepares the input to the local experts and schedules independent projections of the shared expert. Recurrent replay reads the previous state before committing the next one. Attention fuses four-row index pooling with normalization, key rotation with K/V writes, and the final rotation with output gating. The graph checks tensor shapes, layouts and consumers before skipping intermediate operations. Unsupported patterns follow the existing operators.
+| Setting | Kernel selection |
+| --- | --- |
+| `swift-512k` defaults | v2.1, including the v12 and v13 work |
+| `THUNDER_SWIFT_VOLTA_V21=0` | v2.0, including v11 and single-cell recurrent state views |
+| `THUNDER_SWIFT_VOLTA_V2=0` | Original v1.1 Volta paths, overriding both newer selections |
+
+The SM70 kernels combine Q/K/V preparation, sparse attention reduction, rotation and gating. The expert path pairs local and shared projections and reuses weight blocks across token positions. These paths check the graph, tensor layouts, memory ranges and consumers before skipping intermediate operations. Unsupported cases use the previous dispatch.
+
+For MTP, the backend can unpack the codes and scales of five Q5_K draft projections into extra GPU storage. It limits this storage to 64 MiB per buffer, leaves at least 320 MiB free at allocation time and falls back when space is tight. The GGUF remains unchanged. Set `THUNDER_SWIFT_PACK13=0` to disable the extra copies.
+
+On ELF builds with the CUDA hook available, the graph can group up to 16 small metadata writes for batches of at most four tokens. It flushes pending writes before overlapping or incompatible operations and synchronizes before leaving the input loop. The single-sequence MTP context reuses one KV metadata slot after the scheduler wait. Pipeline-parallel contexts keep their existing buffers.
+
+## v2.1.0 measurements
+
+| Template | v11 decode | v12 decode | v13 decode | Change vs v11 | v13 with prompt and HTTP |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Russian guidance | 206.53 | 220.68 | **233.64** | +13.12% | 201.88 tok/s |
+| Original | 201.90 | 217.56 | **227.66** | +12.76% | 203.83 tok/s |
+
+The rates are in tokens per second. These development runs used the same merged Swift tensors, V100 and RTX 3060, temperature zero, 384 output tokens per task and no prompt reuse. The v11 column is a fresh baseline. The 18,432 v13 token IDs matched v11. On a 56,389-token input, decode reached 213.04 tokens/s with the original template. Prompt processing took 29.54 of 31.36 seconds. The tests did not fill the configured context window.
+
+See [the measurement protocol](benchmarks/swift-volta-v13.md) and [per-task data](benchmarks/swift-volta-v13.json) for natural stopping, MTP acceptance, cache reuse, memory use and limitations.
 
 ## v2.0.0 measurements
 
@@ -81,14 +108,24 @@ On two longer inputs with the original template, v11 reached 217.49 tokens/s at 
 
 ## Reproducing the CUDA checks
 
+The model name and preset checks also run on a POSIX host without a GPU.
+
+```bash
+c++ -std=c++17 tests/swift-volta/v21/settings.cpp -o build/swift-settings
+build/swift-settings
+```
+
 Build the shared CUDA backend and select an idle V100 with `CUDA_VISIBLE_DEVICES`. From the repository root, run the following commands.
 
 ```bash
+bash tests/swift-volta/v21/compare.sh build/bin build/bin
 bash tests/swift-volta/v2/compare.sh build/bin build/bin
 bash tests/swift-volta/check.sh build
 ```
 
-The first command runs both kernel selections against the same library. You may instead pass two ABI-compatible directories containing the reference and candidate CUDA libraries. It compiles 23 small graphs with generated inputs, compares 301,612,368 bytes of output per selection, and checks the activation messages. A separate router case disables the grid optimization to check the fallback. The second command runs six earlier comparisons with the v2 paths disabled.
+The first command compares the v2.0 and v2.1 selections across 49 generated cases, checks 779,663,384 bytes of output per selection and tests the shared expert fallback. Use Linux with a shared CUDA build and allow at least 256 MiB of temporary disk space. You can also give the script separate v2.0 and v2.1 library directories, in that order. The metadata slot in the MTP context needs a separate server test.
+
+The second command checks the earlier v10 and v11 paths on 23 graphs, including a separate router fallback. The final command runs six legacy comparisons with v2 paths disabled.
 
 Run `python3 profiles/test_profiles.py` and `python3 profiles/test_swift_prepare.py` to test the launcher and the preparation tool. Install the local GGUF reader and set `THUNDER_SERVER_HELP_BINARY` to your server executable to include all checks.
 

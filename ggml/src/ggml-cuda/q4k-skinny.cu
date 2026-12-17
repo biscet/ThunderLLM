@@ -10,6 +10,7 @@
 #include "convert.cuh"
 #include "q-skinny-common.cuh"
 #include "q4k-skinny.cuh"
+#include "swift-config.cuh"
 
 #include <algorithm>
 #include <vector>
@@ -716,6 +717,276 @@ __global__ void qskinny_to_f16_kernel(half * __restrict__ output, const uint8_t 
 
 // ---- 1Cat fp8_qpn8_sm70.cu:207-432 (main kernel, adapted to the codec) ----
 
+// MTP Q5_K: independent K partitions may be produced by different
+// CTAs, then combined with the same sixteen additions in FP32.
+template <int K, int M, int Warps>
+static __global__ void swift_q5draft12(const uint8_t * __restrict__ codes,
+                                       const half * __restrict__ input,
+                                       float * __restrict__ partial) {
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    constexpr int  SplitK = 16, RowTiles = 1, NAcc = 2;
+    constexpr int  n = K == 8192 ? 256 : 2048;
+    constexpr int  k = K, m = M;
+    constexpr bool M1Only = M == 1;
+    using codec           = qskinny_codec<GGML_TYPE_Q5_K>;
+    static_assert(RowTiles == 1 || RowTiles == 2, "Q4_K skinny supports one or two 8-row tiles");
+    static_assert(!M1Only || RowTiles == 1, "Q4_K skinny M=1 specialization uses one row tile");
+
+    const int                        lane                = threadIdx.x & 31;
+    const int                        warp                = (threadIdx.x >> 5) + Warps * blockIdx.y;
+    const int                        tile                = blockIdx.x;
+    const int                        quadpair            = (lane >> 2) & 3;
+    const int                        row                 = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int                        groups_k16          = k >> 4;
+    // one iteration per 32-value sub-block; SplitK divides the sub-block count, the meta is
+    // reloaded whenever the 256-value super-block index changes
+    const int                        sub_blocks          = k >> 5;
+    const int                        sub_blocks_per_warp = sub_blocks / SplitK;
+    const int                        sub_block_begin     = warp * sub_blocks_per_warp;
+    const typename codec::record_t * code_ptr =
+        reinterpret_cast<const typename codec::record_t *>(codes) + (size_t) tile * groups_k16 * 32 + lane;
+    // meta stride and offset are per codec type
+    const uint8_t * meta_ptr = codes + codec::codes_bytes(n, k) + (size_t) codec::meta_bytes * (tile * 32 + lane);
+
+    float accum[RowTiles][NAcc][8];
+#        pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+        for (int chain = 0; chain < NAcc; ++chain) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                accum[row_tile][chain][i] = 0.0f;
+            }
+        }
+    }
+    int                    loaded_meta_kb = -1;
+    typename codec::meta_t meta           = {};
+
+#        pragma unroll 8
+    for (int sub_block = sub_block_begin; sub_block < sub_block_begin + sub_blocks_per_warp; ++sub_block) {
+        const int kb = sub_block >> 3;
+        if (kb != loaded_meta_kb) {
+            // one meta per 256 values; shared by the 8 sub-blocks that follow
+            meta           = codec::load_meta(meta_ptr + (size_t) kb * n * codec::meta_bytes);
+            loaded_meta_kb = kb;
+        }
+
+        const int          group      = sub_block << 1;
+        const qskinny_code records[2] = {
+            // record load per codec type
+            codec::load_record(code_ptr + (size_t) (group + 0) * 32),
+            codec::load_record(code_ptr + (size_t) (group + 1) * 32),
+        };
+        half2 weights[codec::values_per_sub_block / 2];
+        codec::decode(records, meta, sub_block & 7, weights);
+
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+#        pragma unroll
+        for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+            uint4     input01       = make_uint4(0, 0, 0, 0);
+            uint4     input23       = make_uint4(0, 0, 0, 0);
+            uint4     input45       = make_uint4(0, 0, 0, 0);
+            uint4     input67       = make_uint4(0, 0, 0, 0);
+            const int input_row_idx = row_tile * 8 + row;
+            {
+                const half * input_row = input + (size_t) (input_row_idx % m) * k;
+                input01                = *reinterpret_cast<const uint4 *>(input_row + group * 16);
+                input23                = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 8);
+                input45                = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 16);
+                input67                = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 24);
+            }
+
+            const unsigned * a0 = reinterpret_cast<const unsigned *>(&input01);
+            const unsigned * a1 = reinterpret_cast<const unsigned *>(&input23);
+            const unsigned * a2 = reinterpret_cast<const unsigned *>(&input45);
+            const unsigned * a3 = reinterpret_cast<const unsigned *>(&input67);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][0], a0[0], a0[1], b[0], b[1]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][1 % NAcc], a0[2], a0[3], b[2], b[3]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][2 % NAcc], a1[0], a1[1], b[4], b[5]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][3 % NAcc], a1[2], a1[3], b[6], b[7]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][0], a2[0], a2[1], b[8], b[9]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][1 % NAcc], a2[2], a2[3], b[10], b[11]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][2 % NAcc], a3[0], a3[1], b[12], b[13]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][3 % NAcc], a3[2], a3[3], b[14], b[15]);
+        }
+    }
+
+#        pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+        for (int chain = 1; chain < NAcc; ++chain) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                accum[row_tile][0][i] += accum[row_tile][chain][i];
+            }
+        }
+    }
+
+    if (lane < 16 && (M == 4 || !(lane & 1))) {
+        const int col = tile * 32 + quadpair * 8 + (lane & 2);
+#        pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            const int r = (i & 2) + (lane & 1);
+            if (r < M) {
+                auto * out = (float2 *) (partial + (warp * M + r) * n + col + (i & 4));
+                *out       = make_float2(accum[0][0][i], accum[0][0][i + 1]);
+            }
+        }
+    }
+#    else
+    GGML_UNUSED_VARS(codes, input, partial);
+    NO_DEVICE_CODE;
+#    endif
+}
+
+template <int Count> static __global__ void swift_q5sum12(const float * __restrict__ partial, float * __restrict__ y) {
+    const int i = blockDim.x * blockIdx.x + threadIdx.x;
+    float     s = 0.f;
+#    pragma unroll
+    for (int p = 0; p < 16; p++) {
+        s += partial[i + p * Count];
+    }
+    y[i] = s;
+}
+
+template <int K, int M, int W>
+static void swift_q5launch12(ggml_backend_cuda_context & ctx, const uint8_t * x, const half * y, float * dst) {
+    constexpr int               n = K == 8192 ? 256 : 2048;
+    ggml_cuda_pool_alloc<float> parts(ctx.pool(), 16 * n * M);
+    swift_q5draft12<K, M, W><<<dim3(n / 32, 16 / W), W * 32, 0, ctx.stream()>>>(x, y, parts.get());
+    swift_q5sum12<n * M><<<n * M / 64, 64, 0, ctx.stream()>>>(parts.get(), dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// For the two 4096x2048 projections and three QKV matrices, unpack each code to one byte
+// with the original half scale and bias for each group of 32 values.
+void * swift_side13(const ggml_tensor * t, size_t requested);
+
+static bool swift_draft13_enabled() {
+    static const bool e = []() {
+        const char * f = swift_cuda_v21_setting("THUNDER_SWIFT_PACK13", "1");
+        return f && !strcmp(f, "1");
+    }();
+    return e;
+}
+
+static __global__ void swift_expand13(const uint8_t * codes, uint4 * dst, int n, int k) {
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    using codec            = qskinny_codec<GGML_TYPE_Q5_K>;
+    const int          id  = blockDim.x * blockIdx.x + threadIdx.x;
+    const int          row = (id / k) * 32 + (id & 31), j = (id % k) >> 5;
+    const auto *       p      = (const codec::record_t *) codes + 2 * (id & ~31) + (id & 31);
+    const auto *       q      = codes + codec::codes_bytes(n, k) + (row + (j / 8) * n) * 16;
+    const auto         meta   = codec::load_meta(q);
+    const qskinny_code rec[2] = { codec::load_record(p), codec::load_record(p + 32) };
+    uint8_t            a, b;
+    qskinny_codec<GGML_TYPE_Q4_K>::get_scale_min(meta, j & 7, a, b);
+    const half2 dm = *reinterpret_cast<const half2 *>(&meta.x);
+    ((half2 *) (dst + (n * k) / 16))[id] =
+        __floats2half2_rn(__half2float(__low2half(dm)) * float(a), -__half2float(__high2half(dm)) * float(b));
+#        pragma unroll
+    for (int i = 0; i < 2; i++) {
+        uint4 v = {};
+#        pragma unroll
+        for (int c = 0; c < 16; c++) {
+            const unsigned r = qskinny_code_get(rec[i], 5 * c, 5);
+            ((unsigned *) &v)[c / 4] |= r << (8 * (c & 3));
+        }
+        dst[2 * (id & ~31) + 32 * i + (id & 31)] = v;
+    }
+#    else
+    GGML_UNUSED_VARS(codes, dst, n, k);
+    NO_DEVICE_CODE;
+#    endif
+}
+
+static void swift_preserve13(ggml_tensor * t, cudaStream_t stream) {
+    const int k = t->ne[0], n = t->ne[1];
+    if (!swift_draft13_enabled() || t->type != GGML_TYPE_Q5_K ||
+        !((k == 4096 && n == 2048) || (k == 2048 && (n == 8192 || (n == 512 && !strstr(t->name, "shexp")))))) {
+        return;
+    }
+    if (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return;
+    }
+    const size_t bytes = size_t(k) * n * 9 / 8;
+    auto *       buf   = (uint4 *) swift_side13(t, bytes);
+    if (!buf) {
+        return;
+    }
+    swift_expand13<<<k * n / 8192, 256, 0, stream>>>((const uint8_t *) t->data, buf, n, k);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+static __device__ __forceinline__ void swift_unpack13(uint4 r, half2 gain, half2 bias, unsigned * v) {
+    const unsigned off  = 0x64006400u;
+    const half2    zero = *reinterpret_cast<const half2 *>(&off);
+#    pragma unroll
+    for (int i = 0; i < 2; i++) {
+        const auto * x = (const unsigned *) &r;
+#    pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const unsigned h         = __byte_perm(x[2 * i], x[2 * i + 1], 0x0400u + j * 0x0101u);
+            const unsigned raw       = 0x64006400u | (h & 0x00ff00ffu);
+            ((half2 *) v)[i * 4 + j] = __hfma2(__hsub2(*reinterpret_cast<const half2 *>(&raw), zero), gain, bias);
+        }
+    }
+}
+
+template <int K, int M, int W>
+static __global__ void swift_q513(const uint4 * weights, const uint4 * inp, float * tmp, int n) {
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    const int     warp = threadIdx.x / 32 + blockIdx.y * W, lane = threadIdx.x % 32;
+    const int     tile    = blockIdx.x;
+    constexpr int steps   = K / 512;
+    const int     id      = tile * K + warp * 32 * steps + lane;
+    const uint4 * act     = inp + (lane & (M - 1)) * (K / 8) + warp * steps * 4;
+    float         a[2][8] = {};
+#        pragma unroll 4
+    for (int i = 0; i < steps; i++) {
+        unsigned    b[16];
+        const int   row = id + 32 * i;
+        const auto  v0  = __ldcs(weights + 2 * (row & ~31) + lane);
+        const auto  v1  = __ldcs(weights + 2 * (row & ~31) + lane + 32);
+        const auto  ds  = ((const half2 *) (weights + K * n / 16))[row];
+        const half2 g = __half2half2(__low2half(ds)), m = __half2half2(__high2half(ds));
+        swift_unpack13(v0, g, m, b);
+        swift_unpack13(v1, g, m, b + 8);
+#        pragma unroll
+        for (int j = 0; j < 4; j++) {
+            auto u = act[i * 4 + j];
+            Q4K_SKINNY_MMA_8N8K4(a[0], u.x, u.y, b[4 * j], b[4 * j + 1]);
+            Q4K_SKINNY_MMA_8N8K4(a[1], u.z, u.w, b[4 * j + 2], b[4 * j + 3]);
+        }
+    }
+    if (lane < 16 && (M == 4 || !(lane & 1))) {
+        int c = tile * 32 + ((lane >> 2) & 3) * 8 + (lane & 2);
+#        pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            const int r = (i & 2) + (lane & 1);
+            if (r < M) {
+                auto * out = (float2 *) (tmp + (warp * M + r) * n + c + (i & 4));
+                *out       = make_float2(a[0][i] + a[1][i], a[0][i + 1] + a[1][i + 1]);
+            }
+        }
+    }
+#    else
+    GGML_UNUSED_VARS(weights, inp, tmp, n);
+    NO_DEVICE_CODE;
+#    endif
+}
+
+template <int K, int M, int W>
+static void swift_q5run13(ggml_backend_cuda_context & ctx, const uint4 * x, const half * y, float * dst) {
+    static_assert(K == 4096);
+    constexpr int               n = 2048;
+    ggml_cuda_pool_alloc<float> parts(ctx.pool(), 16 * n * M);
+    swift_q513<K, M, W><<<dim3(n / 32, 16 / W), W * 32, 0, ctx.stream()>>>(x, (const uint4 *) y, parts.get(), n);
+    swift_q5sum12<n * M><<<n * M / 64, 64, 0, ctx.stream()>>>(parts.get(), dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <ggml_type T, int SplitK, int NAcc, bool M1Only = false, int RowTiles = 1>
 __global__ void q4k_skinny_kernel(
     const uint8_t * __restrict__ codes, const half * __restrict__ input,
@@ -897,6 +1168,136 @@ struct q4k_skinny_multi_params {
 // Same execution as q4k_skinny_kernel, but each CTA picks its segment from blockIdx.x and
 // writes to that segment's dst with its own row length. launch_bounds keeps the register
 // count at the single-kernel level so a row tile fits two CTAs per SM.
+template <ggml_type T, int SplitK, int NAcc, bool M1Only = false, int RowTiles = 1>
+__global__ void __launch_bounds__(32 * SplitK, RowTiles == 1 ? 2 : 1) swift_multi13(const q4k_skinny_multi_params p) {
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    using codec = qskinny_codec<T>;
+    static_assert(RowTiles == 1 || RowTiles == 2, "Q4_K skinny multi supports one or two 8-row tiles");
+    static_assert(!M1Only || RowTiles == 1, "Q4_K skinny multi M=1 specialization uses one row tile");
+    __shared__ float partials[SplitK][M1Only ? 32 : RowTiles * 256];
+
+    int seg = 0;
+    while (seg + 1 < p.n_seg && (int) blockIdx.x >= p.seg[seg + 1].first_tile) {
+        ++seg;
+    }
+    const int       n      = p.seg[seg].n;
+    const int       k      = p.k;
+    const int       m      = p.m;
+    const int       tile   = (int) blockIdx.x - p.seg[seg].first_tile;
+    const uint8_t * codes  = p.seg[seg].codes;
+    const half *    input  = p.input;
+    float *         output = p.seg[seg].dst;
+
+    const int lane     = threadIdx.x & 31;
+    const int warp     = threadIdx.x >> 5;
+    const int quadpair = (lane >> 2) & 3;
+    const int row      = (lane & 3) + ((lane & 16) ? 4 : 0);
+    static_assert(NAcc == 1 && RowTiles == 1 && SplitK == 16);
+    const auto * w              = (const uint4 *) codes;
+    const auto * scales         = (const half2 *) (w + 2048 * n / 16);
+    const int    start          = tile * 2048 + warp * 128 + lane;
+    float        accum[1][1][8] = {};
+#        pragma unroll
+    for (int q = 0; q < 4; q++) {
+        const int   group = warp * 8 + 2 * q;
+        const int   id    = start + q * 32;
+        const uint4 v0 = __ldcs(w + 2 * (id & ~31) + lane), v1 = __ldcs(w + 2 * (id & ~31) + lane + 32);
+        const auto  ds = scales[id];
+        const half2 g = __half2half2(__low2half(ds)), m0 = __half2half2(__high2half(ds));
+        unsigned    weights[16];
+        swift_unpack13(v0, g, m0, weights);
+        swift_unpack13(v1, g, m0, weights + 8);
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+#        pragma unroll
+        for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+            uint4     input01       = make_uint4(0, 0, 0, 0);
+            uint4     input23       = make_uint4(0, 0, 0, 0);
+            uint4     input45       = make_uint4(0, 0, 0, 0);
+            uint4     input67       = make_uint4(0, 0, 0, 0);
+            const int input_row_idx = row_tile * 8 + row;
+            {
+                const half * input_row = input + (size_t) (input_row_idx & (m - 1)) * k;
+                input01                = *reinterpret_cast<const uint4 *>(input_row + group * 16);
+                input23                = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 8);
+                input45                = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 16);
+                input67                = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 24);
+            }
+
+            const unsigned * a0 = reinterpret_cast<const unsigned *>(&input01);
+            const unsigned * a1 = reinterpret_cast<const unsigned *>(&input23);
+            const unsigned * a2 = reinterpret_cast<const unsigned *>(&input45);
+            const unsigned * a3 = reinterpret_cast<const unsigned *>(&input67);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][0], a0[0], a0[1], b[0], b[1]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][1 % NAcc], a0[2], a0[3], b[2], b[3]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][2 % NAcc], a1[0], a1[1], b[4], b[5]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][3 % NAcc], a1[2], a1[3], b[6], b[7]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][0], a2[0], a2[1], b[8], b[9]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][1 % NAcc], a2[2], a2[3], b[10], b[11]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][2 % NAcc], a3[0], a3[1], b[12], b[13]);
+            Q4K_SKINNY_MMA_8N8K4(accum[row_tile][3 % NAcc], a3[2], a3[3], b[14], b[15]);
+        }
+    }
+
+#        pragma unroll
+    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+        for (int chain = 1; chain < NAcc; ++chain) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                accum[row_tile][0][i] += accum[row_tile][chain][i];
+            }
+        }
+    }
+
+    if constexpr (M1Only) {
+        if ((lane & 17) == 0) {
+#        pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+#        pragma unroll
+                for (int offset = 0; offset < 2; ++offset) {
+                    const int i                               = pair * 4 + offset;
+                    const int output_col                      = offset | (((lane >> 1) & 1) << 1) | (pair << 2);
+                    partials[warp][quadpair * 8 + output_col] = accum[0][0][i];
+                }
+            }
+        }
+    } else {
+#        pragma unroll
+        for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
+#        pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int output_row = row_tile * 8 + (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+                const int output_col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+                partials[warp][output_row * 32 + quadpair * 8 + output_col] = accum[row_tile][0][i];
+            }
+        }
+    }
+    __syncthreads();
+
+    // fixed reduction order over the split-K warps keeps the result reproducible
+    constexpr int kOutputElements = M1Only ? 32 : RowTiles * 256;
+    for (int element = threadIdx.x; element < kOutputElements; element += blockDim.x) {
+        float value = 0.0f;
+#        pragma unroll
+        for (int k_warp = 0; k_warp < SplitK; ++k_warp) {
+            value += partials[k_warp][element];
+        }
+        if constexpr (M1Only) {
+            output[tile * 32 + element] = value;
+        } else {
+            const int output_row = element >> 5;
+            const int output_col = element & 31;
+            if (output_row < m) {
+                output[(size_t) output_row * n + tile * 32 + output_col] = value;
+            }
+        }
+    }
+#    else
+    NO_DEVICE_CODE;
+    GGML_UNUSED(p);
+#    endif
+}
+
 template <ggml_type T, int SplitK, int NAcc, bool M1Only = false, int RowTiles = 1>
 __global__ void __launch_bounds__(32 * SplitK, RowTiles == 1 ? 2 : 1)
 q4k_skinny_multi_kernel(const q4k_skinny_multi_params p) {
@@ -1577,6 +1978,32 @@ static bool q4k_skinny_mul_mat_dispatch(ggml_type type, const uint8_t * codes, c
     }
 }
 
+// Consume the exact half-precision input tiles without materializing either normalized row.
+void swift_eh13_mul(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const half * x, ggml_tensor * out) {
+    if (out->ne[1] == 4) {
+        if (swift_draft13_enabled()) {
+            auto * p = (const uint4 *) swift_side13(w, 0);
+            if (p) {
+                swift_q5run13<4096, 4, 4>(ctx, p, x, (float *) out->data);
+                return;
+            }
+        }
+        swift_q5launch12<4096, 4, 2>(ctx, (const uint8_t *) w->data, x, (float *) out->data);
+    } else {
+        const bool ok = q4k_skinny_mul_mat_dispatch(GGML_TYPE_Q5_K, (const uint8_t *) w->data, x, (float *) out->data,
+                                                    2048, 4096, 16, ctx.stream());
+        GGML_ASSERT(ok);
+    }
+}
+
+void swift_mtpup13(const void * codes, const half * x, float * out, int tokens, cudaStream_t stream);
+
+void swift_mtpup13(const void * codes, const half * x, float * out, int tokens, cudaStream_t stream) {
+    const bool success =
+        q4k_skinny_mul_mat_dispatch(GGML_TYPE_Q5_K, (const uint8_t *) codes, x, out, 8192, 256, tokens, stream);
+    GGML_ASSERT(success);
+}
+
 bool ggml_cuda_q4k_skinny_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
                                   const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(ggml_cuda_q4k_skinny_is_repacked(src0));
@@ -1594,6 +2021,79 @@ bool ggml_cuda_q4k_skinny_mul_mat(ggml_backend_cuda_context & ctx, const ggml_te
     GGML_ASSERT(to_fp16 != nullptr);
     to_fp16(src1->data, input.get(), m * k, ctx.stream());
 
+    static const int q512 = []() {
+        const char * f = swift_cuda_v21_setting("THUNDER_SWIFT_Q512", "2");
+        return f && *f >= '1' && *f <= '4' && !f[1] ? int(*f - '0') : 0;
+    }();
+    if (q512 && src0->type == GGML_TYPE_Q5_K && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA &&
+        ((k == 8192 && n == 256 && m == 1) || (k == 4096 && n == 2048 && (m == 1 || m == 4)))) {
+        static const bool notice = []() {
+            GGML_LOG_WARN("Swift Q512: split projection active\n");
+            return true;
+        }();
+        GGML_UNUSED(notice);
+        if (q512 == 2 && k == 4096 && swift_draft13_enabled()) {
+            auto * p = (const uint4 *) swift_side13(src0, 0);
+            if (p) {
+                if (m == 1) {
+                    swift_q5run13<4096, 1, 4>(ctx, p, input.get(), (float *) dst->data);
+                } else {
+                    swift_q5run13<4096, 4, 4>(ctx, p, input.get(), (float *) dst->data);
+                }
+                static const bool notice = []() {
+                    GGML_LOG_WARN("Swift pack13: exact Q5_K fragments active\n");
+                    return true;
+                }();
+                GGML_UNUSED(notice);
+                return true;
+            }
+        }
+        if (k == 8192 && m == 1) {
+            if (q512 == 1) {
+                swift_q5launch12<8192, 1, 1>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            if (q512 == 2) {
+                swift_q5launch12<8192, 1, 2>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            if (q512 == 3) {
+                swift_q5launch12<8192, 1, 4>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            if (q512 == 4) {
+                swift_q5launch12<8192, 1, 8>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            return true;
+        }
+        if (k == 4096 && m == 1) {
+            if (q512 == 1) {
+                swift_q5launch12<4096, 1, 1>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            if (q512 == 2) {
+                swift_q5launch12<4096, 1, 2>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            if (q512 == 3) {
+                swift_q5launch12<4096, 1, 4>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            if (q512 == 4) {
+                swift_q5launch12<4096, 1, 8>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            return true;
+        }
+        if (k == 4096 && m == 4) {
+            if (q512 == 1) {
+                swift_q5launch12<4096, 4, 1>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            if (q512 == 2) {
+                swift_q5launch12<4096, 4, 2>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            if (q512 == 3) {
+                swift_q5launch12<4096, 4, 4>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            if (q512 == 4) {
+                swift_q5launch12<4096, 4, 8>(ctx, (const uint8_t *) src0->data, input.get(), (float *) dst->data);
+            }
+            return true;
+        }
+    }
     return q4k_skinny_mul_mat_dispatch(src0->type, (const uint8_t *) src0->data, input.get(),
                                        (float *) dst->data, (int) n, (int) k, (int) m,
                                        ctx.stream());
@@ -1724,6 +2224,28 @@ bool ggml_cuda_q4k_skinny_mul_mat_multi(ggml_backend_cuda_context & ctx,
     to_fp16(src1->data, input.get(), m * k, ctx.stream());
     p.input = input.get();
 
+    if (swift_draft13_enabled() && k == 2048 && (m == 1 || m == 4) && src0s[0]->type == GGML_TYPE_Q5_K) {
+        auto expanded = p;
+        bool ok       = true;
+        for (int i = 0; i < n_nodes; i++) {
+            expanded.seg[i].codes = (const uint8_t *) swift_side13(src0s[i], 0);
+            ok                    = ok && expanded.seg[i].codes;
+        }
+        if (ok) {
+            if (m == 1) {
+                swift_multi13<GGML_TYPE_Q5_K, 16, 1, true, 1><<<p.n_tiles, 512, 0, ctx.stream()>>>(expanded);
+            } else {
+                swift_multi13<GGML_TYPE_Q5_K, 16, 1, false, 1><<<p.n_tiles, 512, 0, ctx.stream()>>>(expanded);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            static const bool notice = []() {
+                GGML_LOG_WARN("Swift multi13: exact Q5_K multi projection active\n");
+                return true;
+            }();
+            GGML_UNUSED(notice);
+            return true;
+        }
+    }
     if (m <= 16) {
         q4k_skinny_multi_mul_mat_launch(src0s[0]->type, p, ctx.stream());
         return true;
@@ -1867,6 +2389,7 @@ void ggml_cuda_q4k_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_t
     CUDA_CHECK(cudaFree(meta_tmp));
 
     t->extra = &q4k_skinny_marker;
+    swift_preserve13(t, stream);
 }
 
 void ggml_cuda_q4k_skinny_prepass(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {

@@ -15,6 +15,7 @@
 #include "llama-checked-topk.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-swift.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -1031,7 +1032,15 @@ void llama_context::sched_reserve() {
 
 
 
-    const bool double_buffer_inputs = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+    // A single MTP sequence can stage KV metadata in one copy. Keep the
+    // scheduler wait before reusing the input slot, including on replay.
+    const bool swift_kv13 = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+            model.arch == LLM_ARCH_QWEN4EXP && cparams.n_seq_max == 1 &&
+            !cparams.pipeline_parallel && llama_swift_v21_enabled("THUNDER_SWIFT_KVIN13");
+    if (swift_kv13) {
+        LLAMA_LOG_INFO("Swift kvin13: single MTP metadata slot active\n");
+    }
+    const bool double_buffer_inputs = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !swift_kv13;
 
 
     sched_new(max_nodes, cparams.pipeline_parallel || double_buffer_inputs);

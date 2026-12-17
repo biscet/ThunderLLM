@@ -403,8 +403,8 @@ template <int Fma> static __device__ __forceinline__ float swift_gdn11_update(fl
     return g * s + k * d;
 }
 
-template <int Threads, bool Staged, int Fma>
-static __global__ void __launch_bounds__(Threads, 2) swift_gdn11(swift_gdn11_args a) {
+template <int Threads, bool Staged, int Fma, bool Stage12 = false>
+static __global__ void __launch_bounds__(Threads, Stage12 ? 5 : 2) swift_gdn11(swift_gdn11_args a) {
     constexpr int cols = Threads / 8;
     const int     tid = threadIdx.x, lane = tid & 7, h = blockIdx.x;
     const int     offset = blockIdx.y * cols;
@@ -420,11 +420,27 @@ static __global__ void __launch_bounds__(Threads, 2) swift_gdn11(swift_gdn11_arg
         s[r] = a.state[si + 8 * r];
     }
 
+    __shared__ float  q12[4][128], k12[8][128];
     __shared__ float4 qq[4][32], kk[8][32];
     __shared__ float  vv[8][cols];
     __shared__ float  decay[8], betas[8];
     if constexpr (Staged) {
-        if (tid < 128) {
+        if constexpr (Stage12) {
+            // Load two Q/K rows on each pass. Each compute warp then
+            // broadcasts the same eight scalars to four groups of lanes.
+            static_assert(Threads == 256);
+#pragma unroll
+            for (int p = 0; p < 2; p++) {
+                const int c = tid + p * Threads;
+                const int t = c / 128, j = c % 128;
+                const int base = qkhead + t * 2048 + j;
+                q12[t][j]      = __ldg(a.q + base);
+                k12[4 + t][j]  = __ldg(a.k + base);
+                if (t < nr) {
+                    k12[t][j] = __ldg(a.pk + base);
+                }
+            }
+        } else if (tid < 128) {
             const int t = tid >> 5, j = tid & 31;
             const int base = qkhead + t * 2048;
             qq[t][j]       = swift_gdn11_pack(a.q + base, j);
@@ -470,19 +486,29 @@ static __global__ void __launch_bounds__(Threads, 2) swift_gdn11(swift_gdn11_arg
             g = decay[t];
             b = betas[t];
             v = vv[t][tid / 8];
+            if constexpr (Stage12) {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float4 u = kk[t][lane + 8 * j];
-                k[4 * j]       = u.x;
-                k[4 * j + 1]   = u.y;
-                k[4 * j + 2]   = u.z;
-                k[4 * j + 3]   = u.w;
-                if (t >= 4) {
-                    const float4 z = qq[t - 4][lane + 8 * j];
-                    q[4 * j]       = z.x;
-                    q[4 * j + 1]   = z.y;
-                    q[4 * j + 2]   = z.z;
-                    q[4 * j + 3]   = z.w;
+                for (int r = 0; r < 16; ++r) {
+                    k[r] = k12[t][lane + 8 * r];
+                    if (t >= 4) {
+                        q[r] = q12[t - 4][lane + 8 * r];
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float4 u = kk[t][lane + 8 * j];
+                    k[4 * j]       = u.x;
+                    k[4 * j + 1]   = u.y;
+                    k[4 * j + 2]   = u.z;
+                    k[4 * j + 3]   = u.w;
+                    if (t >= 4) {
+                        const float4 z = qq[t - 4][lane + 8 * j];
+                        q[4 * j]       = z.x;
+                        q[4 * j + 1]   = z.y;
+                        q[4 * j + 2]   = z.z;
+                        q[4 * j + 3]   = z.w;
+                    }
                 }
             }
         } else {
@@ -647,7 +673,20 @@ static void ggml_cuda_op_gated_delta_net_impl(
         ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA) {
         const swift_gdn11_args a{ q_d,     k_d,       v_d,     g_d,   b_d,   rep.pk,  rep.pv,
                                   rep.pgb, rep.n_rep, state_d, dst_d, scale, int(sv2) };
-        swift_gdn11<256, true, 0><<<dim3(32, 4), 256, 0, stream>>>(a);
+        static const bool      stage12 = [] {
+            const char * s = swift_cuda_v21_setting("THUNDER_SWIFT_GDN12", "1");
+            return s && s[0] == '1' && !s[1];
+        }();
+        if (stage12) {
+            swift_gdn11<256, true, 0, true><<<dim3(32, 4), 256, 0, stream>>>(a);
+            static const bool notice12 = [] {
+                GGML_LOG_WARN("THUNDER_SWIFT_GDN12=1: SM70 contiguous Q/K staging active\n");
+                return true;
+            }();
+            GGML_UNUSED(notice12);
+        } else {
+            swift_gdn11<256, true, 0><<<dim3(32, 4), 256, 0, stream>>>(a);
+        }
         CUDA_CHECK(cudaGetLastError());
         static const bool notice = []() {
             GGML_LOG_WARN("THUNDER_SWIFT_GDN11=%d: SM70 verifier replay active\n", mode11);

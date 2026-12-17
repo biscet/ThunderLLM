@@ -146,7 +146,108 @@ static __global__ void swift_qknorm8(const float4 * __restrict__ x,
     (key ? k : q)[row * 32 + tid] = r;
 }
 
-static bool swift_qknorm8_try(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int i, swift_mm5_state * st = nullptr) {
+// One CTA owns all four time steps of one 128-channel head. The four
+// Q/K rows use the exact same float4 order and warp tree as qknorm8.
+// A tail of independent warps consumes the staged beta/alpha product.
+struct swift_window13_src {
+    const ggml_tensor *hist, *ids, *mm, *weight;
+};
+
+static int swift_window13_mode() {
+    static const int mode = []() {
+        const char * s = swift_cuda_v21_setting("THUNDER_SWIFT_WINDOW13", "1");
+        return s && s[0] >= '1' && s[0] <= '3' && !s[1] ? int(*s - '0') : 0;
+    }();
+    return mode;
+}
+
+struct swift_window13_args {
+    float *        hist;
+    const int *    ids;
+    const float *  fresh;
+    const float4 * weight;
+    float *        dst;
+    float4 *       q, *k;
+    float          eps_q, eps_k, scale_q, scale_k;
+    const float *  ab, *dt, *a;
+    float *        bout, *gout;
+};
+
+template <int NT> static __global__ void swift_window13(swift_window13_args p) {
+    constexpr int n     = 128 / NT;
+    const int     group = blockIdx.x, tid = threadIdx.x;
+    const int     lane = tid & 31;
+    if (group >= 64) {
+        const int   row         = (group - 64) * (NT / 32) + tid / 32;
+        const int   pos         = row * 64 + lane;
+        const float b           = ggml_cuda_op_sigmoid_single(p.ab[pos]);
+        const float z           = p.ab[pos + 32] + p.dt[lane];
+        const float gate        = (z > 20.f ? z : log1pf(expf(z))) * p.a[lane];
+        p.bout[row * 32 + lane] = b;
+        p.gout[row * 32 + lane] = gate;
+        return;
+    }
+    __shared__ __align__(16) float vals[4][128];
+#pragma unroll
+    for (int u = 0; u < n; ++u) {
+        const int cc = tid + NT * u, c = group * 128 + cc;
+        float     v[7];
+#pragma unroll
+        for (int r = 0; r < 3; r++) {
+            v[r] = p.hist[p.ids[r] * 8192 + c];
+        }
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            v[r + 3] = p.fresh[r * 12288 + c];
+        }
+        const float4 h    = p.weight[c];
+        const float  w[4] = { h.x, h.y, h.z, h.w };
+#pragma unroll
+        for (int r = 0; r < 7; r++) {
+            p.hist[r * 8192 + c] = v[r];
+        }
+#pragma unroll
+        for (int t = 0; t < 4; t++) {
+            float s = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                s += v[t + j] * w[j];
+            }
+            s += 0.f;
+            const float y       = ggml_cuda_op_silu_single(s);
+            p.dst[t * 8192 + c] = y;
+            vals[t][cc]         = y;
+        }
+    }
+    if (group >= 32) {
+        return;
+    }
+    const bool key = group >= 16;
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < n; ++u) {
+        const int    t   = tid / 32 + (NT / 32) * u;
+        const int    row = t * 16 + (group & 15);
+        const float4 v   = reinterpret_cast<const float4 *>(vals[t])[lane];
+        float        tmp = 0.f;
+        tmp += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        tmp               = warp_reduce_sum<32>(tmp);
+        const float scale = rsqrtf(tmp / 128.f + (key ? p.eps_k : p.eps_q));
+        const float out   = key ? p.scale_k : p.scale_q;
+        float4      r     = make_float4(scale * v.x, scale * v.y, scale * v.z, scale * v.w);
+        r.x *= out;
+        r.y *= out;
+        r.z *= out;
+        r.w *= out;
+        (key ? p.k : p.q)[row * 32 + lane] = r;
+    }
+}
+
+static bool swift_qknorm8_try(ggml_backend_cuda_context * ctx,
+                              ggml_cgraph *               g,
+                              int                         i,
+                              swift_mm5_state *           st  = nullptr,
+                              const swift_window13_src *  win = nullptr) {
     static const bool enabled = [] {
         const char * s = swift_cuda_v2_setting("THUNDER_SWIFT_QKNORM8", "1");
         return s && s[0] == '1' && !s[1];
@@ -206,11 +307,61 @@ static bool swift_qknorm8_try(ggml_backend_cuda_context * ctx, ggml_cgraph * g, 
         if (!swift_mm5_apart(m.beta_out, m.gate_out)) {
             return false;
         }
-        swift_qknorm8<true><<<132, 32, 0, ctx->stream()>>>(
-            (const float4 *) x->data, (float4 *) q->data, (float4 *) k->data, ggml_get_op_params_f32(rnq, 0),
-            ggml_get_op_params_f32(rnk, 0), ggml_get_op_params_f32(q, 0), ggml_get_op_params_f32(k, 0), st->tmp.get(),
-            (const float *) m.dt->data, (const float *) m.a->data, (float *) m.beta_out->data,
-            (float *) m.gate_out->data);
+        if (win) {
+            for (const auto * p : { m.dt, m.a }) {
+                if (!swift_mm5_apart(win->hist, p) || !swift_mm5_apart(x, p)) {
+                    return false;
+                }
+            }
+            const ggml_tensor * writes[] = { q, k, m.beta_out, m.gate_out };
+            for (const auto * p : writes) {
+                for (const auto * src : { win->hist, win->ids, win->mm, win->weight }) {
+                    if (!swift_mm5_apart(p, src)) {
+                        return false;
+                    }
+                }
+            }
+            swift_window13_args args{ (float *) win->hist->data,
+                                      (const int *) win->ids->data,
+                                      (const float *) win->mm->data,
+                                      (const float4 *) win->weight->data,
+                                      (float *) x->data,
+                                      (float4 *) q->data,
+                                      (float4 *) k->data,
+                                      ggml_get_op_params_f32(rnq, 0),
+                                      ggml_get_op_params_f32(rnk, 0),
+                                      ggml_get_op_params_f32(q, 0),
+                                      ggml_get_op_params_f32(k, 0),
+                                      st->tmp.get(),
+                                      (const float *) m.dt->data,
+                                      (const float *) m.a->data,
+                                      (float *) m.beta_out->data,
+                                      (float *) m.gate_out->data };
+            switch (swift_window13_mode()) {
+                case 1:
+                    swift_window13<128><<<65, 128, 0, ctx->stream()>>>(args);
+                    break;
+                case 2:
+                    swift_window13<64><<<66, 64, 0, ctx->stream()>>>(args);
+                    break;
+                case 3:
+                    swift_window13<32><<<68, 32, 0, ctx->stream()>>>(args);
+                    break;
+                default:
+                    return false;
+            }
+            static const bool notice = []() {
+                GGML_LOG_WARN("Swift window13: convolution + Q/K norm + gate active\n");
+                return true;
+            }();
+            GGML_UNUSED(notice);
+        } else {
+            swift_qknorm8<true><<<132, 32, 0, ctx->stream()>>>(
+                (const float4 *) x->data, (float4 *) q->data, (float4 *) k->data, ggml_get_op_params_f32(rnq, 0),
+                ggml_get_op_params_f32(rnk, 0), ggml_get_op_params_f32(q, 0), ggml_get_op_params_f32(k, 0),
+                st->tmp.get(), (const float *) m.dt->data, (const float *) m.a->data, (float *) m.beta_out->data,
+                (float *) m.gate_out->data);
+        }
         st->pending            = -1;
         static const bool info = []() {
             GGML_LOG_WARN("Swift gate10: packed QK and gating active\n");
@@ -599,6 +750,16 @@ static bool swift_window9_try(ggml_backend_cuda_context * ctx,
         return false;
     }
     GGML_ASSERT(mi == i + 1 && st.pending > ci + 2);
+    if (swift_window13_mode() && ci + 15 < g->n_nodes && st.pending == ci + 9 && g->nodes[ci + 3]->op == GGML_OP_VIEW &&
+        g->nodes[ci + 3]->src[0] == y && g->nodes[ci + 4]->op == GGML_OP_RMS_NORM &&
+        g->nodes[ci + 4]->src[0] == g->nodes[ci + 3] && (g->nodes[ci + 4]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        const swift_window13_src win{ hist, ids, mm, w };
+        if (swift_qknorm8_try(ctx, g, ci + 4, &st, &win)) {
+            i = ci + 15;
+            return true;
+        }
+    }
+
     const int threads = 32 << (swift_window9_mode() - 1);
     swift_window9<true><<<8192 / threads, threads, 0, ctx->stream()>>>((float *) hist->data, (const int *) ids->data,
                                                                        (const float *) fresh->data,

@@ -1,0 +1,576 @@
+{
+  "title": "Swift-Qwen4-35B-A3B on Volta",
+  "measured_on": "2026-12-16",
+  "runtime": {
+    "name": "ThunderLLM",
+    "base_revision": "364ec05",
+    "stages": [
+      "v11",
+      "v12",
+      "v13"
+    ],
+    "description": "These measurements cover three development builds with different kernel sets on the same base revision."
+  },
+  "model": {
+    "name": "Swift-Qwen4-35B-A3B",
+    "quantization": "Q4_K_M",
+    "merged_adapters": [
+      "LangLeak v1",
+      "Russian Fix"
+    ],
+    "external_adapters": 0,
+    "weights": "All stages loaded the same merged language shards with their original GGUF headers.",
+    "tested_language_shards_sha256": [
+      "26aefb752601f40e2a80eab7de835b79cabed967fc58d43791b8dd471d97202e",
+      "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+  },
+  "setup": {
+    "gpus": {
+      "main": "Tesla PG500-216 32 GiB",
+      "secondary": "NVIDIA GeForce RTX 3060 12 GiB"
+    },
+    "os": "Ubuntu",
+    "parallel_slots": 1,
+    "context_tokens": 524800,
+    "kv_cache": "Q8_0",
+    "output_head_in_memory": "Q8_0",
+    "per_layer_embeddings": "Pinned host memory",
+    "mtp_max_proposals": 3,
+    "mtp_vocabulary_rows": 120864,
+    "verification_vocabulary_rows": 248320,
+    "reasoning_effort": "high",
+    "reasoning_budget": -1,
+    "templates": {
+      "ru": "Russian guidance",
+      "turbo": "Original"
+    }
+  },
+  "metrics": {
+    "decode_tps": "1000 * (total output tokens - response count) / total decode_ms",
+    "end_to_end_tps": "Total output tokens / total wall_s. Wall time includes prompt processing and local HTTP, excluding model load and warm-up.",
+    "accepted_pct": "100 * accepted MTP proposals / total MTP proposals",
+    "aggregation": "Pool counts and times before dividing. Compute gains before rounding."
+  },
+  "fixed_length": {
+    "languages": [
+      "English",
+      "Russian"
+    ],
+    "tasks_per_run": 12,
+    "warmup_output_tokens_per_run": 64,
+    "output_tokens_per_task": 384,
+    "ignore_eos": true,
+    "temperature": 0,
+    "seed": 41,
+    "cache_prompt": false,
+    "task_ids": [
+      "paired-radio-order-ru",
+      "writing-explain-03",
+      "he-119-en",
+      "writing-planning-04",
+      "paired-stock-shortages-ru",
+      "writing-story-02",
+      "rummlu-11154",
+      "he-026-ru",
+      "writing-comparison-03",
+      "paired-scale-drawing-en",
+      "writing-dialogue-02",
+      "mbpp-20"
+    ],
+    "ordering": "Each per-task array follows task_ids. Within a profile all runs have the same prompt lengths, token sequences and draft counts.",
+    "run_hash_format": "SHA-256 of a compact JSON array of 12 arrays of output token IDs in task order, UTF-8, no whitespace or trailing newline.",
+    "profiles": {
+      "ru": {
+        "prompt_tokens_per_task": [337, 246, 362, 258, 352, 237, 684, 297, 242, 304, 242, 214],
+        "proposals_per_task": [333, 474, 306, 420, 372, 525, 462, 309, 426, 396, 459, 432],
+        "accepted_per_task": [275, 225, 284, 246, 260, 209, 230, 283, 243, 251, 230, 242],
+        "output_token_ids_sha256_per_run": "66ba833e50afe834ab64f685ad55e3d8647dda5437aa81f2141a882b57d44ce4",
+        "v11": {
+          "decode_tps": 206.532633,
+          "end_to_end_tps": 181.25177,
+          "decode_ms": 22253.142,
+          "wall_s": 25.4232,
+          "accepted_pct": 60.602361,
+          "runs": [
+            {
+              "decode_tps": 206.532633,
+              "end_to_end_tps": 181.25177,
+              "decode_ms": 22253.142,
+              "wall_s": 25.4232,
+              "decode_ms_per_task": [1498.547, 2128.03, 1387.89, 1900.767, 1707.059, 2373.262, 2117.985, 1414.093, 1917.966, 1806.962, 2070.3, 1930.281],
+              "wall_s_per_task": [1.7883, 2.3586, 1.6885, 2.1322, 1.9869, 2.5934, 2.5335, 1.687, 2.1449, 2.0657, 2.2929, 2.1513]
+            }
+          ]
+        },
+        "v12": {
+          "decode_tps": 220.677342,
+          "end_to_end_tps": 192.041609,
+          "decode_ms": 41653.574,
+          "wall_s": 47.9896,
+          "accepted_pct": 60.602361,
+          "runs": [
+            {
+              "decode_tps": 221.321335,
+              "end_to_end_tps": 192.481203,
+              "decode_ms": 20766.186,
+              "wall_s": 23.94,
+              "decode_ms_per_task": [1398.695, 1981.662, 1303.103, 1766.194, 1585.429, 2206.241, 1971.091, 1314.593, 1788.289, 1687.892, 1936.861, 1826.136],
+              "wall_s_per_task": [1.6874, 2.2242, 1.6079, 1.9972, 1.863, 2.4254, 2.3867, 1.5863, 2.0111, 1.9461, 2.1584, 2.0463]
+            },
+            {
+              "decode_tps": 220.037086,
+              "end_to_end_tps": 191.604018,
+              "decode_ms": 20887.388,
+              "wall_s": 24.0496,
+              "decode_ms_per_task": [1419.501, 2000.782, 1306.268, 1772.563, 1593.776, 2214.11, 1981.025, 1317.417, 1796.459, 1697.492, 1948.157, 1839.838],
+              "wall_s_per_task": [1.7084, 2.2295, 1.6034, 2.0026, 1.8716, 2.4342, 2.3987, 1.5905, 2.0218, 1.9581, 2.1702, 2.0606]
+            }
+          ]
+        },
+        "v13": {
+          "decode_tps": 233.637015,
+          "end_to_end_tps": 201.884341,
+          "decode_ms": 39343.081,
+          "wall_s": 45.6499,
+          "accepted_pct": 60.602361,
+          "runs": [
+            {
+              "decode_tps": 234.83318,
+              "end_to_end_tps": 202.779416,
+              "decode_ms": 19571.34,
+              "wall_s": 22.7242,
+              "decode_ms_per_task": [1331.451, 1881.201, 1232.677, 1672.012, 1507.612, 2086.203, 1864.479, 1242.434, 1697.306, 1581.669, 1792.235, 1682.061],
+              "wall_s_per_task": [1.6189, 2.1187, 1.5309, 1.9046, 1.7868, 2.3059, 2.2805, 1.5175, 1.9208, 1.8396, 1.9992, 1.9008]
+            },
+            {
+              "decode_tps": 232.452974,
+              "end_to_end_tps": 200.997134,
+              "decode_ms": 19771.741,
+              "wall_s": 22.9257,
+              "decode_ms_per_task": [1343.939, 1892.615, 1241.303, 1682.913, 1517.512, 2093.696, 1877.609, 1249.156, 1699.626, 1611.918, 1831.042, 1730.412],
+              "wall_s_per_task": [1.6344, 2.1203, 1.5434, 1.9119, 1.7941, 2.3116, 2.2959, 1.5203, 1.9229, 1.8697, 2.0521, 1.9491]
+            }
+          ]
+        },
+        "v13_vs_v11": {
+          "decode_delta_tps": 27.104382,
+          "decode_gain_pct": 13.123535,
+          "faster_responses": 24,
+          "matching_token_ids": 9216
+        }
+      },
+      "turbo": {
+        "prompt_tokens_per_task": [202, 111, 227, 123, 217, 102, 549, 162, 107, 169, 107, 79],
+        "proposals_per_task": [363, 474, 318, 447, 459, 486, 474, 333, 471, 372, 444, 435],
+        "accepted_per_task": [263, 227, 279, 235, 230, 221, 225, 275, 227, 260, 235, 238],
+        "output_token_ids_sha256_per_run": "fa519a9dcb095f4f146f0fab17ae3a84894396c2eabf99657850d4cf36a7b1bc",
+        "v11": {
+          "decode_tps": 201.903711,
+          "end_to_end_tps": 182.667227,
+          "decode_ms": 22763.326,
+          "wall_s": 25.2262,
+          "accepted_pct": 57.427108,
+          "runs": [
+            {
+              "decode_tps": 201.903711,
+              "end_to_end_tps": 182.667227,
+              "decode_ms": 22763.326,
+              "wall_s": 25.2262,
+              "decode_ms_per_task": [1641.389, 2133.7, 1416.184, 1962.398, 2070.419, 2189.898, 2142.771, 1505.575, 2116.083, 1674.994, 1995.736, 1914.179],
+              "wall_s_per_task": [1.8674, 2.3073, 1.6442, 2.1346, 2.2961, 2.3508, 2.53, 1.7043, 2.2822, 1.8767, 2.1608, 2.0718]
+            }
+          ]
+        },
+        "v12": {
+          "decode_tps": 217.563778,
+          "end_to_end_tps": 195.618535,
+          "decode_ms": 42249.68,
+          "wall_s": 47.1121,
+          "accepted_pct": 57.427108,
+          "runs": [
+            {
+              "decode_tps": 216.848803,
+              "end_to_end_tps": 195.012125,
+              "decode_ms": 21194.491,
+              "wall_s": 23.6293,
+              "decode_ms_per_task": [1535.795, 1994.506, 1345.391, 1866.027, 1933.803, 1987.777, 1956.33, 1382.22, 1924.422, 1569.467, 1864.969, 1833.784],
+              "wall_s_per_task": [1.7565, 2.1641, 1.5726, 2.0364, 2.1584, 2.1467, 2.346, 1.5768, 2.0881, 1.7675, 2.0279, 1.9883]
+            },
+            {
+              "decode_tps": 218.283483,
+              "end_to_end_tps": 196.228729,
+              "decode_ms": 21055.189,
+              "wall_s": 23.4828,
+              "decode_ms_per_task": [1536.506, 1981.104, 1346.473, 1864.514, 1925.951, 1987.966, 1955.532, 1370.39, 1922.618, 1527.082, 1808.167, 1828.886],
+              "wall_s_per_task": [1.754, 2.1492, 1.5744, 2.0359, 2.1496, 2.1478, 2.3365, 1.5664, 2.0868, 1.7261, 1.9734, 1.9827]
+            }
+          ]
+        },
+        "v13": {
+          "decode_tps": 227.657036,
+          "end_to_end_tps": 203.830221,
+          "decode_ms": 40376.525,
+          "wall_s": 45.2141,
+          "accepted_pct": 57.427108,
+          "runs": [
+            {
+              "decode_tps": 227.645032,
+              "end_to_end_tps": 203.719832,
+              "decode_ms": 20189.327,
+              "wall_s": 22.6193,
+              "decode_ms_per_task": [1437.856, 1879.76, 1274.651, 1769.768, 1835.847, 1927.416, 1898.129, 1325.577, 1862.208, 1486.731, 1756.687, 1734.697],
+              "wall_s_per_task": [1.6594, 2.0481, 1.5014, 1.9389, 2.0609, 2.0857, 2.2848, 1.5205, 2.0278, 1.6828, 1.9178, 1.8912]
+            },
+            {
+              "decode_tps": 227.669041,
+              "end_to_end_tps": 203.94073,
+              "decode_ms": 20187.198,
+              "wall_s": 22.5948,
+              "decode_ms_per_task": [1452.363, 1879.277, 1277.317, 1774.167, 1843.409, 1935.498, 1906.14, 1318.405, 1819.407, 1484.303, 1762.407, 1734.505],
+              "wall_s_per_task": [1.6696, 2.0469, 1.5024, 1.9439, 2.0642, 2.0942, 2.285, 1.5098, 1.9829, 1.6822, 1.9255, 1.8882]
+            }
+          ]
+        },
+        "v13_vs_v11": {
+          "decode_delta_tps": 25.753325,
+          "decode_gain_pct": 12.755251,
+          "faster_responses": 24,
+          "matching_token_ids": 9216
+        }
+      }
+    },
+    "baseline_notes": [
+      "One v11 run per profile served as the shared baseline for v12 and v13. The earlier v11 two-run means were 206.27 tokens/s with ru and 200.92 with turbo.",
+      "The turbo v11 process loaded a profiling library. Trace collection started after timing."
+    ]
+  },
+  "chat": {
+    "cache_prompt": false,
+    "stop": "Natural end of response",
+    "top_k": 20,
+    "top_p": 0.95,
+    "min_p": 0.0,
+    "profiles": {
+      "ru": {
+        "cases_per_run": 14,
+        "output_tokens_per_run": 5824,
+        "temperature": 0.5,
+        "seeds": [7, 41, 97],
+        "v11": {
+          "decode_tps": 179.217139,
+          "wall_s_per_run": 36.67075,
+          "runs": [
+            {
+              "decode_tps": 179.328797,
+              "end_to_end_tps": 158.665294,
+              "decode_ms": 32398.589,
+              "wall_s": 36.7062
+            },
+            {
+              "decode_tps": 179.105619,
+              "end_to_end_tps": 158.972357,
+              "decode_ms": 32438.96,
+              "wall_s": 36.6353
+            }
+          ]
+        },
+        "v12": {
+          "decode_tps": 191.269351,
+          "wall_s_per_run": 34.61775,
+          "runs": [
+            {
+              "decode_tps": 191.448361,
+              "end_to_end_tps": 168.090995,
+              "decode_ms": 30347.609,
+              "wall_s": 34.6479
+            },
+            {
+              "decode_tps": 191.090675,
+              "end_to_end_tps": 168.384045,
+              "decode_ms": 30404.414,
+              "wall_s": 34.5876
+            }
+          ]
+        },
+        "v13": {
+          "decode_tps": 202.747391,
+          "wall_s_per_run": 32.85615,
+          "runs": [
+            {
+              "decode_tps": 203.053881,
+              "end_to_end_tps": 177.195779,
+              "decode_ms": 28613.095,
+              "wall_s": 32.8676
+            },
+            {
+              "decode_tps": 202.441825,
+              "end_to_end_tps": 177.319324,
+              "decode_ms": 28699.603,
+              "wall_s": 32.8447
+            }
+          ]
+        },
+        "v13_vs_v11": {
+          "decode_delta_tps": 23.530253,
+          "decode_gain_pct": 13.129466
+        }
+      },
+      "turbo": {
+        "cases_per_run": 64,
+        "output_tokens_per_run": 24139,
+        "temperature": 1.0,
+        "seeds": [41],
+        "v11": {
+          "decode_tps": 209.686921,
+          "wall_s_per_run": 131.6877,
+          "runs": [
+            {
+              "decode_tps": 209.686921,
+              "end_to_end_tps": 183.304895,
+              "decode_ms": 114814.028,
+              "wall_s": 131.6877
+            }
+          ]
+        },
+        "v12": {
+          "decode_tps": 224.785592,
+          "wall_s_per_run": 123.8895,
+          "runs": [
+            {
+              "decode_tps": 224.785592,
+              "end_to_end_tps": 194.842985,
+              "decode_ms": 107102.06,
+              "wall_s": 123.8895
+            }
+          ]
+        },
+        "v13": {
+          "decode_tps": 234.636689,
+          "wall_s_per_run": 119.3658,
+          "runs": [
+            {
+              "decode_tps": 234.636689,
+              "end_to_end_tps": 202.227104,
+              "decode_ms": 102605.437,
+              "wall_s": 119.3658
+            }
+          ]
+        },
+        "v13_vs_v11": {
+          "decode_delta_tps": 24.949768,
+          "decode_gain_pct": 11.898581
+        }
+      }
+    },
+    "scope": "The two templates used different tasks and sampling settings. The retrieval case is excluded from profile rates. The v11 results come from the earlier chat trials.",
+    "retrieval": {
+      "cases_per_run": 1,
+      "output_tokens_per_run": 84,
+      "temperature": 0,
+      "profile": "ru",
+      "prompt_tokens": 19767,
+      "correct_identifiers": 3,
+      "requested_identifiers": 3,
+      "seeds": [41],
+      "v11": {
+        "decode_tps": 262.899913,
+        "wall_s_per_run": 10.7518,
+        "runs": [
+          {
+            "decode_tps": 262.618336,
+            "end_to_end_tps": 7.836771,
+            "decode_ms": 316.048,
+            "wall_s": 10.7187
+          },
+          {
+            "decode_tps": 263.182093,
+            "end_to_end_tps": 7.788667,
+            "decode_ms": 315.371,
+            "wall_s": 10.7849
+          }
+        ]
+      },
+      "v12": {
+        "decode_tps": 277.382313,
+        "wall_s_per_run": 10.771,
+        "runs": [
+          {
+            "decode_tps": 274.881768,
+            "end_to_end_tps": 7.822759,
+            "decode_ms": 301.948,
+            "wall_s": 10.7379
+          },
+          {
+            "decode_tps": 279.92877,
+            "end_to_end_tps": 7.774826,
+            "decode_ms": 296.504,
+            "wall_s": 10.8041
+          }
+        ]
+      },
+      "v13": {
+        "decode_tps": 295.669861,
+        "wall_s_per_run": 10.77545,
+        "runs": [
+          {
+            "decode_tps": 290.740442,
+            "end_to_end_tps": 7.816062,
+            "decode_ms": 285.478,
+            "wall_s": 10.7471
+          },
+          {
+            "decode_tps": 300.769317,
+            "end_to_end_tps": 7.775042,
+            "decode_ms": 275.959,
+            "wall_s": 10.8038
+          }
+        ]
+      },
+      "v13_vs_v11": {
+        "decode_delta_tps": 32.769949,
+        "decode_gain_pct": 12.4648
+      }
+    },
+    "checks": {
+      "stages": [
+        "v11",
+        "v12",
+        "v13"
+      ],
+      "main_requests": 79,
+      "repeat_requests": 15,
+      "main_output_tokens": 30047,
+      "matched": [
+        "message hashes",
+        "answer text",
+        "reasoning hashes and lengths",
+        "output lengths",
+        "stop reasons",
+        "MTP proposal and acceptance counts"
+      ],
+      "passage_questions": {
+        "passed": 20,
+        "total": 20
+      },
+      "python_tasks": {
+        "passed": 33,
+        "total": 34,
+        "failed": [
+          "mbpp-277"
+        ]
+      }
+    }
+  },
+  "long_inputs": {
+    "profile": "turbo",
+    "runs_per_input_per_stage": 1,
+    "output_tokens": 384,
+    "ignore_eos": true,
+    "cache_prompt": false,
+    "seed": 41,
+    "temperature": 0,
+    "notes": "The v11 measurements come from earlier trials. Every stage produced identical token IDs and draft counts for each length.",
+    "results": [
+      {
+        "prompt_tokens": 19599,
+        "proposals": 363,
+        "accepted": 262,
+        "v11": {
+          "decode_tps": 217.487592,
+          "end_to_end_tps": 31.909855,
+          "decode_ms": 1761.02,
+          "wall_s": 12.0339,
+          "prefill_s": 10.262699
+        },
+        "v12": {
+          "decode_tps": 230.070517,
+          "end_to_end_tps": 32.109708,
+          "decode_ms": 1664.707,
+          "wall_s": 11.959,
+          "prefill_s": 10.284267
+        },
+        "v13": {
+          "decode_tps": 239.947124,
+          "end_to_end_tps": 32.304741,
+          "decode_ms": 1596.185,
+          "wall_s": 11.8868,
+          "prefill_s": 10.280335
+        }
+      },
+      {
+        "prompt_tokens": 56389,
+        "proposals": 402,
+        "accepted": 250,
+        "v11": {
+          "decode_tps": 193.591368,
+          "end_to_end_tps": 12.21009,
+          "decode_ms": 1978.394,
+          "wall_s": 31.4494,
+          "prefill_s": 29.451661
+        },
+        "v12": {
+          "decode_tps": 204.191415,
+          "end_to_end_tps": 12.217704,
+          "decode_ms": 1875.691,
+          "wall_s": 31.4298,
+          "prefill_s": 29.535047
+        },
+        "v13": {
+          "decode_tps": 213.041831,
+          "end_to_end_tps": 12.244976,
+          "decode_ms": 1797.769,
+          "wall_s": 31.3598,
+          "prefill_s": 29.542414
+        }
+      }
+    ]
+  },
+  "prefix_reuse": {
+    "profile": "turbo",
+    "stages": [
+      "v11",
+      "v12",
+      "v13"
+    ],
+    "temperature": 0,
+    "seed": 41,
+    "cache_prompt": true,
+    "output_tokens_per_request": 128,
+    "cached_tokens_per_request": [0, 903, 903, 0, 3255, 3255],
+    "processed_tokens_per_request": [907, 4, 4, 3259, 4, 4],
+    "matched": [
+      "output token sequence hashes",
+      "prefix lengths",
+      "MTP proposal and acceptance counts"
+    ]
+  },
+  "cuda_checks": {
+    "stages": [
+      "v11",
+      "v13"
+    ],
+    "matching_tests": 49,
+    "matching_output_bytes_per_stage": 779663384,
+    "shared_expert_fallback_matches": true
+  },
+  "host_memory": {
+    "stage": "v13",
+    "profile": "turbo",
+    "scope": "Service cgroup including the long-input session",
+    "limit_bytes": 13958643712,
+    "peak_bytes": 13893636096,
+    "swap_peak_bytes": 0,
+    "oom_kills": 0
+  },
+  "limitations": [
+    "All measurements used one machine and a single request slot. The results depend on hardware, inputs and runtime settings.",
+    "The longest timed input used 56,389 tokens. The full 524,800-token window and vision quality remain untested.",
+    "Output agreement covers the reported inputs and seeds only. This regression suite does not measure general model quality."
+  ],
+  "source_report_sha256": {
+    "v11": "9fa0802c97871f7e5aa5a3a64e9308c06744dd2ede2cfa9e08b43f345eb92722",
+    "v12": "0dfb2357f06712a52577e9ed27a319182632c269f4ba2f3f249e979e0c846d80",
+    "v13": "b3f08ebb0fbd3abe7c396c5a884ce25846841ca9b6737c0acc4eb3ae392814d9"
+  }
+}

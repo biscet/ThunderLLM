@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
+#include "llama-swift.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -1064,7 +1065,7 @@ bool llama_model_loader::is_swift_head(const ggml_tensor * tensor, ggml_backend_
         return false;
     }
     std::string name;
-    return get_key(LLM_KV_GENERAL_NAME, name, false) && name.find("Swift-Qwen4") != std::string::npos;
+    return get_key(LLM_KV_GENERAL_NAME, name, false) && llama_swift_model_name(name);
 }
 
 // checks if the weight tensor can be used with the specified buffer type and device

@@ -30,3 +30,12 @@ static inline const char * swift_cuda_v2_setting(const char * name, const char *
     }
     return swift_cuda_setting(name, preset);
 }
+
+// v2.1 layers the v12/v13 paths on top of v2.0. Both opt-outs take priority.
+static inline const char * swift_cuda_v21_setting(const char * name, const char * preset) {
+    const char * enabled = std::getenv("THUNDER_SWIFT_VOLTA_V21");
+    if (enabled && std::strcmp(enabled, "0") == 0) {
+        return nullptr;
+    }
+    return swift_cuda_v2_setting(name, preset);
+}

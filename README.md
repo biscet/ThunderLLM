@@ -4,6 +4,15 @@
 
 Run GGUF models locally on Volta and mixed NVIDIA GPUs. ThunderLLM builds on llama.cpp and includes an OpenAI-compatible HTTP server, a CLI and a quantizer.
 
+## What's new in v2.1.0
+
+| Change | What to expect |
+| --- | --- |
+| [Q4-VOLTA](https://huggingface.co/biscet/Qwen4-35B-A3B-Q4-VOLTA) | The `swift-512k` profile recognizes the released GGUF name and converts the F16 output head to Q8_0 in memory. Keep the existing shards and remove the old name override. |
+| [Swift on a V100](docs/benchmarks/swift-volta-v13.md) | The v13 development build decoded **233.64 tokens/s** with Russian guidance and **227.66 tokens/s** with the original template. That is a **13.12%** and **12.76%** gain over v11 on the same fixed-length tasks. Including input processing and local HTTP, the rates were 201.88 and 203.83 tokens/s. |
+| [CUDA and MTP](docs/swift-volta.md#switching-kernel-sets) | The V100 combines attention operations, reuses expert weights and packs five draft projections. Small metadata writes can share a transfer. Prefix reuse stays enabled. |
+| [Upgrade and verification](docs/swift-volta.md#upgrading-to-v210) | Rebuild the server and its libraries together. Set `THUNDER_SWIFT_VOLTA_V21=0` to select the v2.0 kernels. The [CUDA suite](tests/swift-volta/v21/compare.sh) compares 49 cases byte for byte. |
+
 ## What's new in v2.0.1
 
 | Change | How it works |

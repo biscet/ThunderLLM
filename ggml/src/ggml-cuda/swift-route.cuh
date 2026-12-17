@@ -46,7 +46,25 @@ void swift_pair11_tail(ggml_backend_cuda_context & ctx,
 // Compute the independent projections of the shared expert alongside
 // routing. Use only graph-private outputs and immutable weights. The
 // usual tail matcher must still prove that intermediate nodes are dead.
+bool swift_route13(ggml_backend_cuda_context & ctx,
+                   const ggml_tensor *         bank,
+                   const ggml_tensor *         gate,
+                   float *                     work,
+                   const float *               logits,
+                   float *                     weights,
+                   int32_t *                   ids,
+                   float                       clamp,
+                   const ggml_tensor *         x,
+                   const ggml_tensor *         side_w);
+void swift_gate13_launch(ggml_backend_cuda_context & ctx,
+                         ggml_tensor *               gate,
+                         const block_q8_1 *          q,
+                         float *                     work,
+                         const ggml_tensor *         gw,
+                         const ggml_tensor *         uw);
+
 struct swift_pair11 {
+    const ggml_tensor *         gate13 = nullptr, *up13 = nullptr;
     ggml_cuda_pool_alloc<float> work;
     int                         target = -1, mode = 0;
     int                         packing  = 0;
@@ -167,8 +185,15 @@ struct swift_pair11 {
         if (use == 2) {
             q = (block_q8_1 *) (work.get() + 71040);
         }
-        swift_pair11_launch(*ctx, work.get(), (const float *) logits->data, (float *) weights->data,
-                            (int32_t *) ids->data, clamp, q, x, gw, uw, sw, use ? use + 2 : mode);
+        if (use == 2 &&
+            swift_route13(*ctx, g->nodes[next + 1]->src[0], g->nodes[next + 1], work.get(),
+                          (const float *) logits->data, (float *) weights->data, (int32_t *) ids->data, clamp, x, sw)) {
+            gate13 = gw;
+            up13   = uw;
+        } else {
+            swift_pair11_launch(*ctx, work.get(), (const float *) logits->data, (float *) weights->data,
+                                (int32_t *) ids->data, clamp, q, x, gw, uw, sw, use ? use + 2 : mode);
+        }
         target = j;
         return true;
     }
@@ -232,7 +257,13 @@ static bool swift_try_route10(ggml_backend_cuda_context * ctx,
                              ggml_get_op_params_f32(clamp, 0), (const float *) x->data, packed.get());
     }
     const char * const * ptrs = ggml_cuda_mul_mat_id_mmvq_prologue(*ctx, gate);
-    swift_gate10_launch(*ctx, gate, ptrs, packed11);
+    if (pair.gate13) {
+        GGML_ASSERT(!ptrs);
+        swift_gate13_launch(*ctx, gate, packed11, pair.work.get(), pair.gate13, pair.up13);
+        pair.gate13 = pair.up13 = nullptr;
+    } else {
+        swift_gate10_launch(*ctx, gate, ptrs, packed11);
+    }
     static const bool once = []() {
         GGML_LOG_WARN("Swift moe10: router + SM70 input quantization active\n");
         return true;

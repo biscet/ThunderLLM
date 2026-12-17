@@ -49,6 +49,9 @@
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#    include "ggml-cuda/vecdotq.cuh"
+#endif
 #include "ggml-cuda/moe-grouped.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -1269,7 +1272,21 @@ struct ggml_backend_cuda_buffer_context {
         name(GGML_CUDA_NAME + std::to_string(device)) {
     }
 
+#ifdef GGML_SWIFT_CUDA
+    struct swift_frag13 {
+        const void * w;
+        void *       p;
+        size_t       n;
+    };
+
+    std::vector<swift_frag13> swift13;
+#endif
     ~ggml_backend_cuda_buffer_context() {
+#ifdef GGML_SWIFT_CUDA
+        for (const auto & f : swift13) {
+            CUDA_CHECK(cudaFree(f.p));
+        }
+#endif
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -1282,6 +1299,40 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
     return buffer->iface.free_buffer == ggml_backend_cuda_buffer_free_buffer;
 }
+
+#ifdef GGML_SWIFT_CUDA
+// Called at repack time or while dispatching immutable model weights.
+void * swift_side13(const ggml_tensor * t, size_t requested) {
+    if (!t || !t->buffer || !ggml_backend_buffer_is_cuda(t->buffer)) {
+        return nullptr;
+    }
+    auto & list  = ((ggml_backend_cuda_buffer_context *) t->buffer->context)->swift13;
+    size_t total = 0;
+    for (const auto & item : list) {
+        if (item.w == t->data) {
+            return item.p;
+        }
+        total += item.n;
+    }
+    if (!requested || requested + total > (64ull << 20)) {
+        return nullptr;
+    }
+    size_t free_bytes, capacity;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &capacity));
+    if (free_bytes < requested + (320ull << 20)) {
+        return nullptr;
+    }
+    void * p      = nullptr;
+    auto   status = cudaMalloc(&p, requested);
+    if (status == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    CUDA_CHECK(status);
+    list.push_back({ t->data, p, requested });
+    return p;
+}
+#endif
 
 static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -1310,9 +1361,99 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     return GGML_STATUS_SUCCESS;
 }
 
+#if defined(GGML_SWIFT_CUDA) && defined(__ELF__)
+// The Swift small-batch input builder performs only writes. Copy the
+// caller's short-lived arrays immediately and finish the transfer before
+// set_inputs returns. Keep other calls synchronous and in program order.
+struct swift_inputs12 {
+    struct item {
+        unsigned * dst;
+        unsigned   count;
+        unsigned   src[32];
+    };
+
+    item items[16];
+};
+
+static __global__ void swift_scatter12(swift_inputs12 packet) {
+    const auto & v = packet.items[blockIdx.x];
+    if (threadIdx.x < v.count) {
+        v.dst[threadIdx.x] = v.src[threadIdx.x];
+    }
+}
+
+struct swift_input_batch12 {
+    swift_inputs12 data;
+    int            count, dev, depth;
+
+    void flush() {
+        if (!count) {
+            return;
+        }
+        int previous;
+        CUDA_CHECK(cudaGetDevice(&previous));
+        ggml_cuda_set_device(dev);
+        swift_scatter12<<<count, 32, 0, cudaStreamPerThread>>>(data);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        ggml_cuda_set_device(previous);
+        count = 0;
+    }
+
+    bool add(int device, void * dst, const void * src, size_t bytes) {
+        if (!depth) {
+            return false;
+        }
+        if (!bytes || ((uintptr_t(dst) | bytes) & 3) || bytes > 128 ||
+            ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_VOLTA) {
+            flush();
+            return false;
+        }
+        if (device != dev || count == 16) {
+            flush();
+        }
+        const auto addr = uintptr_t(dst);
+        for (int i = 0; i < count; ++i) {
+            const auto prior = uintptr_t(data.items[i].dst);
+            if (addr < prior + data.items[i].count * 4 && prior < addr + bytes) {
+                flush();
+                break;
+            }
+        }
+        dev      = device;
+        auto & v = data.items[count++];
+        v.dst    = (unsigned *) dst;
+        v.count  = unsigned(bytes / 4);
+        memcpy(v.src, src, bytes);
+        return true;
+    }
+};
+
+static thread_local swift_input_batch12 swift_inputs_batch12 = {};
+
+extern "C" __attribute__((visibility("default"))) void ggml_cuda_swift_inputs12(bool begin) {
+    auto & b = swift_inputs_batch12;
+    b.flush();
+    if (begin) {
+        ++b.depth;
+        static const bool notice = []() {
+            GGML_LOG_WARN("Swift inputs12: batched metadata transfers active\n");
+            return true;
+        }();
+        GGML_UNUSED(notice);
+    } else {
+        GGML_ASSERT(b.depth > 0);
+        --b.depth;
+    }
+}
+#endif
+
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+#if defined(GGML_SWIFT_CUDA) && defined(__ELF__)
+    swift_inputs_batch12.flush();
+#endif
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1321,6 +1462,11 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+#if defined(GGML_SWIFT_CUDA) && defined(__ELF__)
+    if (swift_inputs_batch12.add(ctx->device, (char *) tensor->data + offset, data, size)) {
+        return;
+    }
+#endif
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_memcpy_h2d_async((char *) tensor->data + offset, data, size, cudaStreamPerThread);
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1329,6 +1475,9 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+#if defined(GGML_SWIFT_CUDA) && defined(__ELF__)
+    swift_inputs_batch12.flush();
+#endif
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1338,6 +1487,9 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+#if defined(GGML_SWIFT_CUDA) && defined(__ELF__)
+    swift_inputs_batch12.flush();
+#endif
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_memcpy_2d_h2d_async((char *) tensor->data + offset, stride_tensor, (const char *) data, stride_data, size, n_copies, cudaStreamPerThread);
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1347,6 +1499,9 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+#if defined(GGML_SWIFT_CUDA) && defined(__ELF__)
+    swift_inputs_batch12.flush();
+#endif
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
@@ -1356,6 +1511,9 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+#if defined(GGML_SWIFT_CUDA) && defined(__ELF__)
+    swift_inputs_batch12.flush();
+#endif
     ggml_cuda_set_device(ctx->device);
 
     if (!ggml_cuda_pinned_memory_disabled() &&
@@ -10601,11 +10759,19 @@ static bool ggml_cuda_moe_reduce_dst_ok(const ggml_tensor * dst, const ggml_tens
     return true;
 }
 
+bool swift_end12(ggml_backend_cuda_context & ctx,
+                 const ggml_tensor *         down,
+                 const ggml_tensor *         weights,
+                 const ggml_tensor *         result,
+                 const ggml_tensor *         res,
+                 const ggml_tensor *         dw,
+                 float *                     work);
 
-
-
-
-static int ggml_cuda_try_fuse_moe_down_reduce(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+static int ggml_cuda_try_fuse_moe_down_reduce(ggml_backend_cuda_context * cuda_ctx,
+                                              ggml_cgraph *               cgraph,
+                                              const int                   i,
+                                              int &                       target,
+                                              float *                     work) {
     ggml_tensor * down = cgraph->nodes[i];
     if (i + 1 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL) {
         return 0;
@@ -10633,14 +10799,56 @@ static int ggml_cuda_try_fuse_moe_down_reduce(ggml_backend_cuda_context * cuda_c
         return 0;
     }
     const char * const * expert_ptrs = ggml_cuda_mul_mat_id_mmvq_prologue(*cuda_ctx, down);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Only the paired launch may set target. It already checked the
+    // repacked shared weights and staged act/side in graph-private work.
+    // Require exact adjacency and verify that no skipped result is live.
+    static const bool finish = []() {
+        const char * f = swift_cuda_v21_setting("THUNDER_SWIFT_END12", "1");
+        const char * t = swift_cuda_v2_setting("THUNDER_SWIFT_TAIL10", "1");
+        return f && !strcmp(f, "1") && t && !strcmp(t, "1");
+    }();
+    if (finish && work && target == i + count && target + 7 < cgraph->n_nodes && !expert_ptrs && !match.expert_scale &&
+        cuda_ctx->stream_context().concurrent_events.empty()) {
+        auto **       n         = cgraph->nodes + target;
+        const ggml_op ops12[]   = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT,
+                                    GGML_OP_MUL_MAT, GGML_OP_UNARY,   GGML_OP_MUL, GGML_OP_ADD };
+        const int     indexes[] = { target,     target + 1, target + 2, target + 3,
+                                    target + 4, target + 5, target + 6, target + 7 };
+        const auto *  r = match.dst, *add = n[7], *sx = n[3], *sig = n[5], *mul = n[6];
+        bool          ok = ggml_can_fuse_subgraph_ext(cgraph, indexes, 8, ops12, indexes + 7, 1) &&
+                  ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID && sig->src[0] == n[4] && mul->src[0] == sx &&
+                  mul->src[1] == sig && add->src[0] == r && add->src[1] == mul && ggml_are_same_shape(add, r) &&
+                  ggml_are_same_shape(add, sx) && ggml_are_same_shape(mul, sx) && ggml_is_matrix(r) &&
+                  r->ne[0] == 2048 && r->ne[1] == 4 && ggml_nelements(sig) == 4 && ggml_are_same_shape(n[4], sig) &&
+                  n[4]->ne[0] == 1 && ggml_cuda_fused_output_ranges_ok(add, { r, sx });
+        for (int k = 0; k < 8; k++) {
+            ok = ok && n[k]->op == ops12[k] && (n[k]->flags & GGML_TENSOR_FLAG_COMPUTE);
+        }
+        for (const auto * t : { r, add, sx, sig, mul }) {
+            ok = ok && t->buffer && t->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) &&
+                 t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->data && !(uintptr_t(t->data) % 4);
+        }
+        // The local reduction reads IDs, coefficients and bank while
+        // emitting the final add. None of those inputs can be clobbered.
+        ok = ok && !ggml_cuda_cpy_ranges_overlap(add, down->src[2]) &&
+             !ggml_cuda_cpy_ranges_overlap(add, match.weights) && !ggml_cuda_cpy_ranges_overlap(add, down->src[0]) &&
+             !ggml_cuda_cpy_ranges_overlap(r, down->src[0]);
+        for (int k : { 0, 1, 3, 4 }) {
+            ok = ok && !ggml_cuda_cpy_ranges_overlap(add, n[k]->src[0]) &&
+                 !ggml_cuda_cpy_ranges_overlap(r, n[k]->src[0]);
+        }
+        if (ok && swift_end12(*cuda_ctx, down, match.weights, add, r, sx->src[0], work)) {
+            target = -1;
+            return count + 7;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(target, work);
+#endif
     ggml_cuda_mmvq_moe_down_reduce(*cuda_ctx, down, match.weights, match.expert_scale, match.dst, expert_ptrs);
     return count - 1;
 }
-
-
-
-
-
 
 struct ggml_cuda_moe_ffn_match {
     ggml_tensor * gate_up = nullptr;
@@ -10788,6 +10996,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx,
     }
 
 #ifdef GGML_SWIFT_CUDA
+    if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && swift_eh13_try(cuda_ctx, cgraph, i)) {
+        return 10;
+    }
+    if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && swift_preattn12_try(cuda_ctx, cgraph, i)) {
+        return 20;
+    }
+    if (cgraph->nodes[i]->op == GGML_OP_QSA_ATTN && swift_attn13_try(cuda_ctx, cgraph, i)) {
+        return 8;
+    }
     if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && swift_attn11_try(cuda_ctx, cgraph, i)) {
         return 5;
     }
@@ -10839,6 +11056,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx,
     ggml_tensor * node = cgraph->nodes[i];
 
 #ifdef GGML_SWIFT_CUDA
+    if (node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY) {
+        const int n = swift_last_hc13(cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n;
+        }
+    }
+    if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_UNARY) {
+        const int n = swift_mtp_hc13(cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n;
+        }
+    }
     if (node->op == GGML_OP_RMS_NORM) {
         const int n = swift_hc6_try(cuda_ctx, cgraph, i, hc9);
         if (n > 0) {
@@ -10927,7 +11156,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx,
     if (node->op == GGML_OP_MUL_MAT_ID) {
         int n_skip = ggml_cuda_try_fuse_moe_ffn(cuda_ctx, cgraph, i);
         if (n_skip == 0) {
-            n_skip = ggml_cuda_try_fuse_moe_down_reduce(cuda_ctx, cgraph, i);
+#ifdef GGML_SWIFT_CUDA
+            n_skip = ggml_cuda_try_fuse_moe_down_reduce(cuda_ctx, cgraph, i, hc9.pair.target,
+                                                        hc9.pair.target < 0 ? nullptr : hc9.pair.work.get());
+#else
+            int unused_target = -1;
+            n_skip            = ggml_cuda_try_fuse_moe_down_reduce(cuda_ctx, cgraph, i, unused_target, nullptr);
+#endif
         }
         if (n_skip > 0) {
             return n_skip;

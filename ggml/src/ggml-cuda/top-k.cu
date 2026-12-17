@@ -680,6 +680,124 @@ static __global__ void __launch_bounds__(1024, 1) swift_sorted64(const float *  
         }
     }
 }
+
+// For each row, only groups containing one of the 64 largest maxima
+// can contain a top-64 token. A discarded group has at least 64 distinct
+// witnesses ahead of every one of its keys, including on exact ties.
+// Use the original score and inverted full token ID in all comparisons.
+static __global__ void swift_max12(const float * logits, swift_key * keys) {
+    const int      lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const unsigned i = blockIdx.x * 256 + threadIdx.x;
+    swift_key      x = swift_key_of(logits[blockIdx.y * 248320 + i], i);
+#pragma unroll
+    for (int t = 16; t; t /= 2) {
+        const swift_key other = __shfl_xor_sync(0xffffffffu, x, t);
+        if (other > x) {
+            x = other;
+        }
+    }
+    __shared__ swift_key part[8];
+    if (!lane) {
+        part[warp] = x;
+    }
+    __syncthreads();
+    if (!warp) {
+        x = part[lane & 7];
+#pragma unroll
+        for (int t = 4; t; t /= 2) {
+            const swift_key other = __shfl_xor_sync(0xffffffffu, x, t);
+            if (other > x) {
+                x = other;
+            }
+        }
+        if (!lane) {
+            keys[blockIdx.y * 970 + blockIdx.x] = x;
+        }
+    }
+}
+
+template <int PASS>
+static __global__ void __launch_bounds__(1024, 1) swift_sort12(const float *     logits,
+                                                               const swift_key * in,
+                                                               swift_key *       out,
+                                                               int *             ids,
+                                                               int               k) {
+    const unsigned       i   = threadIdx.x;
+    const unsigned       off = blockIdx.x * 1024 + i;
+    __shared__ swift_key buf[1024];
+    swift_key            x = 0;
+    if constexpr (PASS == 0) {
+        if (i < 970) {
+            x = in[blockIdx.y * 970 + i];
+        }
+    } else if constexpr (PASS == 1) {
+        const unsigned winner = ~unsigned(in[blockIdx.y * 64 + off / 256]);
+        const unsigned idx    = (winner & ~255u) + (off & 255u);
+        x                     = swift_key_of(logits[blockIdx.y * 248320 + idx], idx);
+    } else {
+        x = in[blockIdx.y * 1024 + i];
+    }
+    if constexpr (PASS < 2) {
+        // Sort each warp. Merge adjacent warps as complementary halves.
+#pragma unroll
+        for (int size = 2; size <= 32; size <<= 1) {
+#pragma unroll
+            for (int stride = size / 2; stride; stride >>= 1) {
+                const swift_key y  = __shfl_xor_sync(0xffffffffu, x, stride);
+                const bool      hi = ((i & stride) == 0) == ((i & size) == 0);
+                if (hi ? (y > x) : (y < x)) {
+                    x = y;
+                }
+            }
+        }
+        buf[i] = x;
+        __syncthreads();
+        swift_key y = buf[i ^ 32];
+        if ((i & 32) ? (y < x) : (y > x)) {
+            x = y;
+        }
+        x = swift_half_merge(x);
+    }
+#pragma unroll
+    for (int gap = 64; gap <= 512; gap *= 2) {
+        // Within each surviving 64, pair a sorted prefix with the next
+        // prefix reversed, discard the lower half and sort the upper half.
+        __syncthreads();
+        if ((i & (gap - 1)) < 64) {
+            buf[i] = x;
+        }
+        __syncthreads();
+        const bool active = (i & (2 * gap - 1)) < 64;
+        if (active) {
+            swift_key y = buf[i ^ (gap | 63)];
+            if (y > x) {
+                x = y;
+            }
+        }
+        __syncthreads();
+        if (active) {
+            buf[i] = x;
+        }
+        __syncthreads();
+        if (active) {
+            swift_key y = buf[i ^ 32];
+            if ((i & 32) ? (y < x) : (y > x)) {
+                x = y;
+            }
+            x = swift_half_merge(x);
+        }
+    }
+    if constexpr (PASS == 2) {
+        if (i < unsigned(k)) {
+            ids[blockIdx.y * k + i] = int(~unsigned(x));
+        }
+    } else {
+        if (i < 64) {
+            out[(blockIdx.y * gridDim.x + blockIdx.x) * 64 + i] = x;
+        }
+    }
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -729,9 +847,25 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             GGML_UNUSED(announced);
             ggml_cuda_pool_alloc<swift_key> keys(pool, 4 * (243 + 16) * 64);
             swift_key *                     a = keys.get(), *b = a + 4 * 243 * 64;
-            swift_sorted64<0><<<dim3(243, 4), 1024, 0, stream>>>(src0_d, nullptr, a, nullptr, int(k));
-            swift_sorted64<1><<<dim3(16, 4), 1024, 0, stream>>>(nullptr, a, b, nullptr, int(k));
-            swift_sorted64<2><<<dim3(1, 4), 1024, 0, stream>>>(nullptr, b, nullptr, dst_d, int(k));
+            static const bool               sort12 = [] {
+                const char * f = swift_cuda_v21_setting("THUNDER_SWIFT_SORT12", "1");
+                return f && !strcmp(f, "1");
+            }();
+            if (sort12) {
+                swift_max12<<<dim3(970, 4), 256, 0, stream>>>(src0_d, a);
+                swift_sort12<0><<<dim3(1, 4), 1024, 0, stream>>>(nullptr, a, b, nullptr, int(k));
+                swift_sort12<1><<<dim3(16, 4), 1024, 0, stream>>>(src0_d, b, a, nullptr, int(k));
+                swift_sort12<2><<<dim3(1, 4), 1024, 0, stream>>>(nullptr, a, nullptr, dst_d, int(k));
+                static const bool notice = []() {
+                    GGML_LOG_WARN("Swift sort12: exact grouped top-k active\n");
+                    return true;
+                }();
+                GGML_UNUSED(notice);
+            } else {
+                swift_sorted64<0><<<dim3(243, 4), 1024, 0, stream>>>(src0_d, nullptr, a, nullptr, int(k));
+                swift_sorted64<1><<<dim3(16, 4), 1024, 0, stream>>>(nullptr, a, b, nullptr, int(k));
+                swift_sorted64<2><<<dim3(1, 4), 1024, 0, stream>>>(nullptr, b, nullptr, dst_d, int(k));
+            }
             CUDA_CHECK(cudaGetLastError());
             return;
         }

@@ -16,6 +16,7 @@
 // blocks of 2048 pools.
 
 #include "qsa.cuh"
+#include "unary.cuh"
 #include "lightning-indexer.cuh"
 
 #include <cfloat>
@@ -1093,11 +1094,255 @@ static __device__ __forceinline__ float qsa_reduce12(const float (&part)[16], co
 }
 
 static __device__ __forceinline__ int qsa_head_of_lane(const int lane) {
-    return ((lane >> 4) & 1)*8 + ((lane >> 3) & 1)*4 + ((lane >> 2) & 1)*2 + ((lane >> 1) & 1);
+    return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
 }
 
 // chunked attention, one block per (chunk of QSA_CHUNK selected cells, KV head, token): partial accumulators,
 // maxima and sums per chunk, combined by qsa_attn_merge_kernel
+
+// Reduce the live heads only. Keep the XOR shuffle order 16, 8, 4, 2, 1
+// from qsa_reduce12. At the end, lane i < Heads owns the score for head i.
+template <int Heads> static __device__ __forceinline__ float swift_qsa12_reduce(float (&p)[Heads], int lane) {
+#pragma unroll
+    for (int mask = 16; mask >= Heads; mask /= 2) {
+#pragma unroll
+        for (int i = 0; i < Heads; i++) {
+            p[i] += __shfl_xor_sync(0xffffffffu, p[i], mask);
+        }
+    }
+#pragma unroll
+    for (int mask = Heads / 2; mask >= 1; mask /= 2) {
+#pragma unroll
+        for (int i = 0; i < mask; i++) {
+            const bool  hi = (lane & mask) != 0;
+            const float lo = p[i], up = p[i + mask];
+            p[i] = (hi ? up : lo) + __shfl_xor_sync(0xffffffffu, hi ? lo : up, mask);
+        }
+    }
+    return p[0];
+}
+
+struct swift_qsa12_smem {
+    __align__(16) float sq[8][256];
+    float sp[8][65];
+    int   scell[64];
+    uint4 raw_v[64][17], raw_k[64][17];
+};
+
+template <int Heads, int Threads, int NC, int UNROLL, int Mode>
+static __device__ __forceinline__ void swift_kv12_inner(const float * __restrict__ q,
+                                                        const int64_t s_qh,
+                                                        const int64_t s_qt,
+                                                        const qsa_kv  kv,
+                                                        const int32_t * __restrict__ ids,
+                                                        const int   n_sel,
+                                                        const int   n_tps,
+                                                        const float scale,
+                                                        float * __restrict__ part_acc,
+                                                        float * __restrict__ part_m,
+                                                        float * __restrict__ part_l,
+                                                        const int          n_chunks,
+                                                        const int64_t      scratch_stride,
+                                                        swift_qsa12_smem & S,
+                                                        int                tile) {
+    constexpr int groups = 8 / Heads;
+    constexpr int warps = Threads / 32, width = Heads * 256 / Threads;
+    static_assert(64 % (warps * NC) == 0 && width >= 1 && (Heads * 256) % Threads == 0);
+    const int qi = blockIdx.x, chunk = tile / groups, kvh = blockIdx.y, h0 = (tile % groups) * Heads;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int c0    = chunk * 64;
+    const int first = (kvh * n_chunks + chunk) * 8 + h0;
+    part_m += qi * scratch_stride + first;
+    part_l += qi * scratch_stride + first;
+    ids += int64_t(qi) * n_sel + c0;
+    if (ids[0] < 0) {
+        if (t < Heads) {
+            part_m[t] = -FLT_MAX;
+            part_l[t] = 0.f;
+        }
+        return;
+    }
+    part_acc += qi * scratch_stride + first * 256;
+    q += qi * s_qt + (kvh * 8 + h0) * s_qh;
+    const int64_t s      = qi / n_tps;
+    const char *  k_base = kv.k + kvh * kv.nbk1 + s * kv.nbk3;
+    const char *  v_base = kv.v + kvh * kv.nbv1 + s * kv.nbv3;
+    auto &        sq     = S.sq;
+    auto &        sp     = S.sp;
+    auto &        scell  = S.scell;
+    auto &        raw_v  = S.raw_v;
+    auto &        raw_k  = S.raw_k;
+    if (t < 64) {
+        scell[t] = c0 + t < n_sel ? ids[t] : -1;
+    }
+#pragma unroll
+    for (int h = 0; h < width; h++) {
+        const int hh = h * Threads / 256 + t / 256;
+        const int z  = t % 256;
+        // Separate low/high groups of four so consecutive lanes read contiguous float4s.
+        const int qs = (z & 3) + ((z >> 3) * 4) + ((z & 4) << 5);
+        sq[hh][qs]   = q[hh * s_qh + z];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j <= (64 * 17 / Threads); j++) {
+        const int offset = t + Threads * j;
+        if (offset < 64 * 17) {
+            const int r    = offset / 17;
+            const int ix   = offset % 17;
+            const int cell = scell[r];
+            uint4     v4 = make_uint4(0, 0, 0, 0), k4 = v4;
+            if (cell >= 0) {
+                v4 = reinterpret_cast<const uint4 *>(v_base + cell * kv.nbv2)[ix];
+                k4 = reinterpret_cast<const uint4 *>(k_base + cell * kv.nbk2)[ix];
+            }
+            raw_v[r][ix] = v4;
+            raw_k[r][ix] = k4;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 64 / warps; i += NC) {
+        float kk[NC][8];
+#pragma unroll
+        for (int j = 0; j < NC; j++) {
+            const char * row = (const char *) raw_k[warp + warps * (i + j)];
+            qsa_load8<GGML_TYPE_Q8_0>(row, lane * 8, kk[j]);
+        }
+        float pp[NC][Heads];
+#pragma unroll
+        for (int h = 0; h < Heads; h++) {
+            const float4 qa = *reinterpret_cast<const float4 *>(&sq[h][lane * 4]);
+            const float4 qb = *reinterpret_cast<const float4 *>(&sq[h][lane * 4 + 128]);
+#pragma unroll
+            for (int j = 0; j < NC; j++) {
+                pp[j][h] = kk[j][0] * qa.x + kk[j][1] * qa.y + kk[j][2] * qa.z + kk[j][3] * qa.w + kk[j][4] * qb.x +
+                           kk[j][5] * qb.y + kk[j][6] * qb.z + kk[j][7] * qb.w;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NC; j++) {
+            const float sj = swift_qsa12_reduce<Heads>(pp[j], lane);
+            const int   c  = warp + warps * (i + j);
+            if (lane < Heads) {
+                sp[lane][c] = scell[c] >= 0 ? sj * scale : -FLT_MAX;
+            }
+        }
+    }
+    __syncthreads();
+    float(*spt)[Heads] = reinterpret_cast<float(*)[Heads]>(&sq[0][0]);
+    if (warp < Heads) {
+        const float a = sp[warp][lane], b = sp[warp][lane + 32];
+        const float m        = qsa_warp_max(fmaxf(a, b));
+        const float ea       = scell[lane] >= 0 ? __expf(a - m) : 0.f;
+        const float eb       = scell[lane + 32] >= 0 ? __expf(b - m) : 0.f;
+        spt[lane][warp]      = ea;
+        spt[lane + 32][warp] = eb;
+        const float l        = qsa_warp_sum(ea + eb);
+        if (!lane) {
+            part_m[warp] = m;
+            part_l[warp] = l;
+        }
+    }
+    __syncthreads();
+    // Retain original cell order for every FP32 multiply-add.
+    int limit = 64;
+    if constexpr (Mode > 0) {
+        const unsigned lo = __ballot_sync(0xffffffffu, scell[lane] >= 0);
+        const unsigned hi = __ballot_sync(0xffffffffu, scell[lane + 32] >= 0);
+        limit             = hi ? 64 - __clz(hi) : 32 - __clz(lo);
+    }
+    float     acc[width] = {};
+    const int base       = width * (t / 256);
+#pragma unroll UNROLL
+    for (int c = 0; c < limit; c++) {
+        const float val = qsa_load1<GGML_TYPE_Q8_0>((const char *) raw_v[c], t % 256);
+#pragma unroll
+        for (int h = 0; h < width; h++) {
+            if (scell[c] >= 0) {
+                acc[h] = fmaf(spt[c][base + h], val, acc[h]);
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < width; h++) {
+        part_acc[(base + h) * 256 + (t % 256)] = acc[h];
+    }
+}
+
+// All tokens share the same grid. For the first few chunks, use several
+// blocks per KV head when the prefix is short. Skip the extra blocks on
+// longer rows. The tail uses all eight heads per block in either case.
+static __global__ void __launch_bounds__(256) swift_kv12_chunk(const float * __restrict__ q,
+                                                               const int64_t s_qh,
+                                                               const int64_t s_qt,
+                                                               const qsa_kv  kv,
+                                                               const int32_t * __restrict__ ids,
+                                                               const int   n_sel,
+                                                               const int   n_tps,
+                                                               const float scale,
+                                                               float * __restrict__ part_acc,
+                                                               float * __restrict__ part_m,
+                                                               float * __restrict__ part_l,
+                                                               const int     n_chunks,
+                                                               const int64_t scratch_stride) {
+    constexpr int H = 2, Cut = 4, Threads = 256;
+    static_assert(QSA_CHUNK == 64 && QSA_HD == 256 && sizeof(block_q8_0) == 34);
+    __shared__ swift_qsa12_smem S;
+    const int                   qi       = blockIdx.x;
+    const auto *                selected = ids + int64_t(qi) * n_sel;
+    constexpr int               groups   = 8 / H;
+    constexpr int               extra    = Cut * (groups - 1);
+    const int                   z        = blockIdx.z;
+    const bool                  split    = selected[Cut * 64] < 0;
+    if (z < Cut * groups && split) {
+        swift_kv12_inner<H, Threads, 4, 16, 1>(q, s_qh, s_qt, kv, ids, n_sel, n_tps, scale, part_acc, part_m, part_l,
+                                               n_chunks, scratch_stride, S, z);
+    } else {
+        const int tile = split ? z - extra : z;
+        if (tile >= n_chunks) {
+            return;
+        }
+        swift_kv12_inner<8, Threads, 4, 16, 0>(q, s_qh, s_qt, kv, ids, n_sel, n_tps, scale, part_acc, part_m, part_l,
+                                               n_chunks, scratch_stride, S, tile);
+    }
+}
+
+static __global__ void __launch_bounds__(256) swift_mid13_chunk(const float * __restrict__ q,
+                                                                const int64_t s_qh,
+                                                                const int64_t s_qt,
+                                                                const qsa_kv  kv,
+                                                                const int32_t * __restrict__ ids,
+                                                                const int   n_sel,
+                                                                const int   n_tps,
+                                                                const float scale,
+                                                                float * __restrict__ part_acc,
+                                                                float * __restrict__ part_m,
+                                                                float * __restrict__ part_l,
+                                                                const int     n_chunks,
+                                                                const int64_t scratch_stride) {
+    constexpr int H = 2, Cut = 9, Threads = 256;
+    static_assert(QSA_CHUNK == 64 && QSA_HD == 256 && sizeof(block_q8_0) == 34);
+    __shared__ swift_qsa12_smem S;
+    const int                   qi       = blockIdx.x;
+    const auto *                selected = ids + int64_t(qi) * n_sel;
+    constexpr int               groups   = 8 / H;
+    constexpr int               extra    = Cut * (groups - 1);
+    const int                   z        = blockIdx.z;
+    const bool                  split    = selected[Cut * 64] < 0;
+    if (z < Cut * groups && split) {
+        swift_kv12_inner<H, Threads, 4, 16, 1>(q, s_qh, s_qt, kv, ids, n_sel, n_tps, scale, part_acc, part_m, part_l,
+                                               n_chunks, scratch_stride, S, z);
+    } else {
+        const int tile = split ? z - extra : z;
+        if (tile >= n_chunks) {
+            return;
+        }
+        swift_kv12_inner<8, Threads, 4, 16, 0>(q, s_qh, s_qt, kv, ids, n_sel, n_tps, scale, part_acc, part_m, part_l,
+                                               n_chunks, scratch_stride, S, tile);
+    }
+}
+
 template <int QSA_G, ggml_type TK, ggml_type TV, int NC, bool StageK>
 static __global__ void __launch_bounds__(QSA_CHUNK_THREADS) swift_kv10_chunk(const float * __restrict__ q,
                                                                              const int64_t s_qh,
@@ -1500,11 +1745,100 @@ static __global__ void __launch_bounds__(QSA_CHUNK_THREADS) qsa_attn_chunk_kerne
         if (scell[c] < 0) {
             continue;
         }
-        fold(c, qsa_load1<TV>(v_base + scell[c]*kv.nbv2, t));
+        fold(c, qsa_load1<TV>(v_base + scell[c] * kv.nbv2, t));
     }
 #pragma unroll
     for (int h = 0; h < QSA_G; ++h) {
-        part_acc[((int64_t) slot*QSA_G + h)*QSA_HD + t] = acc[h];
+        part_acc[((int64_t) slot * QSA_G + h) * QSA_HD + t] = acc[h];
+    }
+}
+
+template <int QSA_G, bool Pair>
+static __global__ void __launch_bounds__(QSA_HD) swift_merge13(const float * __restrict__ part_acc,
+                                                               const float * __restrict__ part_m,
+                                                               const float * __restrict__ part_l,
+                                                               const int /*n_chunks*/,
+                                                               const int64_t scratch_stride,
+                                                               float * __restrict__ dst,
+                                                               const int64_t s_dh,
+                                                               const int64_t s_dt,
+                                                               const float * __restrict__ gate) {
+    const int qi = blockIdx.y;
+    const int h  = blockIdx.x;  // query head
+    const int d  = threadIdx.x;
+
+    part_acc += qi * scratch_stride;
+    part_m += qi * scratch_stride;
+    part_l += qi * scratch_stride;
+
+    const int kvh = h / QSA_G;
+    const int hl  = h % QSA_G;
+
+    // Each warp loads all the chunk statistics once. Keep the two
+    // sequential FP32 reductions and all masked-cell skips unchanged.
+    const int      lane  = d & 31;
+    const int      first = kvh * 33 * QSA_G + hl;
+    const float    top   = part_m[first + lane * QSA_G];
+    const float    len   = part_l[first + lane * QSA_G];
+    const float    end   = part_m[first + 32 * QSA_G];
+    const float    last  = part_l[first + 32 * QSA_G];
+    const float    M     = fmaxf(qsa_warp_max(top), end);
+    const int      ix    = Pair ? (d / 32) * 64 + lane : d;
+    float          L = 0.f, acc = 0.f, acc1 = 0.f;
+    const unsigned active = __ballot_sync(0xffffffffu, top != -FLT_MAX);
+    const int      count  = 32 - __clz(active);
+    const float    w      = __expf(top - M);
+#pragma unroll 4
+    for (int c = 0; c < count; c++) {
+        const float wc = __shfl_sync(0xffffffffu, w, c);
+        const float lc = __shfl_sync(0xffffffffu, len, c);
+        if ((active >> c) & 1u) {
+            L   = fmaf(lc, wc, L);
+            acc = fmaf(part_acc[(first + c * QSA_G) * QSA_HD + ix], wc, acc);
+            if constexpr (Pair) {
+                acc1 = fmaf(part_acc[(first + c * QSA_G) * QSA_HD + ix + 32], wc, acc1);
+            }
+        }
+    }
+    if (end != -FLT_MAX) {
+        const float wc = __expf(end - M);
+        L              = fmaf(last, wc, L);
+        acc            = fmaf(part_acc[(first + 32 * QSA_G) * QSA_HD + ix], wc, acc);
+        if constexpr (Pair) {
+            acc1 = fmaf(part_acc[(first + 32 * QSA_G) * QSA_HD + ix + 32], wc, acc1);
+        }
+    }
+
+    // Fold the normalized QSA result into the same 64-point FWHT used by
+    // attn11. The first five stages are entirely within a warp.
+    const int   d0    = Pair ? (d / 32) * 64 + lane : d;
+    const int   index = qi * s_dt + h * s_dh + d0;
+    const int   gi    = (qi * 16 + h) * 512 + d0;
+    const float gain  = ggml_cuda_op_sigmoid_single(gate[gi]);
+    float       a     = __fmul_rn(L > 0.f ? acc / L : 0.f, .125f);
+    if constexpr (Pair) {
+        const float gain1 = ggml_cuda_op_sigmoid_single(gate[gi + 32]);
+        float       b     = __fmul_rn(L > 0.f ? acc1 / L : 0.f, .125f);
+#pragma unroll
+        for (int mask = 1; mask < 32; mask *= 2) {
+            const float aa = ggml_cuda_shfl_xor(a, mask, 32);
+            const float bb = ggml_cuda_shfl_xor(b, mask, 32);
+            a              = (lane & mask) ? aa - a : a + aa;
+            b              = (lane & mask) ? bb - b : b + bb;
+        }
+        dst[index]      = (a + b) * gain;
+        dst[index + 32] = (a - b) * gain1;
+    } else {
+#pragma unroll
+        for (int mask = 1; mask < 32; mask *= 2) {
+            const float aa = ggml_cuda_shfl_xor(a, mask, 32);
+            a              = (lane & mask) ? aa - a : a + aa;
+        }
+        __shared__ float sm[256];
+        sm[d] = a;
+        __syncthreads();
+        const float b = sm[d ^ 32];
+        dst[index]    = ((d & 32) ? b - a : a + b) * gain;
     }
 }
 
@@ -1987,11 +2321,15 @@ static __global__ void __launch_bounds__(QSA_PROMPT_THREADS) qsa_attn_prompt_ker
 #else
     GGML_UNUSED_VARS(q, s_qh, s_qt, kv, ids, n_sel, n_tps, scale_log2, dst, s_dh, s_dt);
     NO_DEVICE_CODE;
-#endif // QSA_VOLTA_MMA
+#endif  // QSA_VOLTA_MMA
 }
 
 template <int QSA_G, ggml_type TK, ggml_type TV>
-static void qsa_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static bool qsa_attn_launch(ggml_backend_cuda_context & ctx,
+                            ggml_tensor *               dst,
+                            const float *               gate   = nullptr,
+                            float *                     out    = nullptr,
+                            int                         mode13 = 0) {
     const ggml_tensor * q   = dst->src[0];
     const ggml_tensor * k   = dst->src[1];
     const ggml_tensor * v   = dst->src[2];
@@ -2028,11 +2366,15 @@ static void qsa_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     // capability branch, not a fallback: the prompt kernel is written for Volta's mma.m8n8k4, other GPUs run the
     // chunked kernel for every batch size
     const bool prompt = n_tokens > QSA_ATTN_CHUNK_MAX_TOKENS && GGML_CUDA_CC_IS_NVIDIA(cc) &&
-        ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_VOLTA;
+                        ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_VOLTA;
 
+    if (gate && (prompt || (n_tokens != 4 && n_tokens != 1) || n_head != 16 || n_head_kv != 2 || n_stream != 1 ||
+                 n_sel <= 32 * QSA_CHUNK || n_sel > 33 * QSA_CHUNK)) {
+        return false;
+    }
     if (prompt) {
-        const int smem = (int) sizeof(qsa_prompt_smem<QSA_G, TK, TV>);
-        auto kernel = qsa_attn_prompt_kernel<QSA_G, TK, TV>;
+        const int smem   = (int) sizeof(qsa_prompt_smem<QSA_G, TK, TV>);
+        auto      kernel = qsa_attn_prompt_kernel<QSA_G, TK, TV>;
         if constexpr (QSA_G == 8 && TK == GGML_TYPE_Q8_0 && TV == GGML_TYPE_Q8_0) {
             static const bool enabled = [] {
                 const char * value = std::getenv("GGML_CUDA_SM70_QSA_VMAX");
@@ -2082,33 +2424,75 @@ static void qsa_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                     return true;
                 }();
                 GGML_UNUSED(notice);
-                switch (mode) {
-                    case 1:
-                        swift_kv10_chunk<QSA_G, TK, TV, 2, false>
-                            <<<dim3((unsigned) n_chunks, (unsigned) n_head_kv, (unsigned) n_tokens), QSA_CHUNK_THREADS,
-                               0, stream>>>(q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale, part_acc, part_m, part_l,
-                                            n_chunks, stride);
-                        break;
-                    case 2:
-                        swift_kv10_chunk<QSA_G, TK, TV, 4, false>
-                            <<<dim3((unsigned) n_chunks, (unsigned) n_head_kv, (unsigned) n_tokens), QSA_CHUNK_THREADS,
-                               0, stream>>>(q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale, part_acc, part_m, part_l,
-                                            n_chunks, stride);
-                        break;
-                    case 3:
-                        swift_kv10_chunk<QSA_G, TK, TV, 2, true>
-                            <<<dim3((unsigned) n_chunks, (unsigned) n_head_kv, (unsigned) n_tokens), QSA_CHUNK_THREADS,
-                               0, stream>>>(q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale, part_acc, part_m, part_l,
-                                            n_chunks, stride);
-                        break;
-                    case 4:
-                        swift_kv10_chunk<QSA_G, TK, TV, 4, true>
-                            <<<dim3((unsigned) n_chunks, (unsigned) n_head_kv, (unsigned) n_tokens), QSA_CHUNK_THREADS,
-                               0, stream>>>(q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale, part_acc, part_m, part_l,
-                                            n_chunks, stride);
-                        break;
+                static const bool qsa12 = [] {
+                    const char * s = swift_cuda_v21_setting("THUNDER_SWIFT_QSA12", "1");
+                    return s && s[0] == '1' && !s[1];
+                }();
+                if (qsa12 && mode == 4 && n_chunks == 33 && n_head_kv == 2) {
+                    static const bool mid13 = []() {
+                        const char * f = swift_cuda_v21_setting("THUNDER_SWIFT_MID13", "1");
+                        return f && !strcmp(f, "1");
+                    }();
+                    if (n_tokens == 1 && mid13) {
+                        swift_mid13_chunk<<<dim3(1, 2, (unsigned) n_chunks + 27), 256, 0, stream>>>(
+                            q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale, part_acc, part_m, part_l, n_chunks, stride);
+                        static const bool notice = []() {
+                            GGML_LOG_WARN("Swift mid13: one-row QSA split active\n");
+                            return true;
+                        }();
+                        GGML_UNUSED(notice);
+                    } else {
+                        swift_kv12_chunk<<<dim3((unsigned) n_tokens, 2, (unsigned) n_chunks + 12), 256, 0, stream>>>(
+                            q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale, part_acc, part_m, part_l, n_chunks, stride);
+                    }
+                    static const bool once = [] {
+                        GGML_LOG_WARN("THUNDER_SWIFT_QSA12=1: SM70 token-first QSA grid active\n");
+                        return true;
+                    }();
+                    GGML_UNUSED(once);
+                } else {
+                    switch (mode) {
+                        case 1:
+                            swift_kv10_chunk<QSA_G, TK, TV, 2, false>
+                                <<<dim3((unsigned) n_chunks, (unsigned) n_head_kv, (unsigned) n_tokens),
+                                   QSA_CHUNK_THREADS, 0, stream>>>(q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale,
+                                                                   part_acc, part_m, part_l, n_chunks, stride);
+                            break;
+                        case 2:
+                            swift_kv10_chunk<QSA_G, TK, TV, 4, false>
+                                <<<dim3((unsigned) n_chunks, (unsigned) n_head_kv, (unsigned) n_tokens),
+                                   QSA_CHUNK_THREADS, 0, stream>>>(q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale,
+                                                                   part_acc, part_m, part_l, n_chunks, stride);
+                            break;
+                        case 3:
+                            swift_kv10_chunk<QSA_G, TK, TV, 2, true>
+                                <<<dim3((unsigned) n_chunks, (unsigned) n_head_kv, (unsigned) n_tokens),
+                                   QSA_CHUNK_THREADS, 0, stream>>>(q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale,
+                                                                   part_acc, part_m, part_l, n_chunks, stride);
+                            break;
+                        case 4:
+                            swift_kv10_chunk<QSA_G, TK, TV, 4, true>
+                                <<<dim3((unsigned) n_chunks, (unsigned) n_head_kv, (unsigned) n_tokens),
+                                   QSA_CHUNK_THREADS, 0, stream>>>(q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale,
+                                                                   part_acc, part_m, part_l, n_chunks, stride);
+                            break;
+                    }
                 }
             }
+        }
+        if (gate) {
+            if (!fast_chunk) {
+                return false;
+            }
+            if (mode13 == 1) {
+                swift_merge13<QSA_G, false><<<dim3(16, (unsigned) n_tokens), 256, 0, stream>>>(
+                    part_acc, part_m, part_l, n_chunks, stride, out, s_dh, s_dt, gate);
+            } else {
+                swift_merge13<QSA_G, true><<<dim3(16, (unsigned) n_tokens), 128, 0, stream>>>(
+                    part_acc, part_m, part_l, n_chunks, stride, out, s_dh, s_dt, gate);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return true;
         }
         if (!fast_chunk) {
             qsa_attn_chunk_kernel<QSA_G, TK, TV>
@@ -2124,10 +2508,18 @@ static void qsa_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         }
     }
     CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
-template <int QSA_G>
-static void qsa_attn_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+bool swift_attn13_launch(ggml_backend_cuda_context & ctx,
+                         ggml_tensor *               dst,
+                         const float *               gate,
+                         float *                     out,
+                         int                         mode) {
+    return qsa_attn_launch<8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst, gate, out, mode);
+}
+
+template <int QSA_G> static void qsa_attn_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
 
