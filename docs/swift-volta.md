@@ -2,7 +2,11 @@
 
 The `swift-512k` profile runs a two-shard Swift-Qwen4-35B-A3B GGUF with MTP on a 32 GiB V100. A second GPU hosts the vision projector and, when possible, prompt checkpoints. The per-layer embedding table (PLE) stays in pinned host memory. The tested auxiliary device was an RTX 3060. The profile uses a single slot and binds to loopback.
 
-## Upgrading to v2.2.0
+## Upgrading to v2.2.1
+
+The `swift-512k` launcher accepts one local LoRA with `--fast`. If you have the v2.2.0 server and its matching libraries, update `profiles/launch.py` in that checkout. Its JSON profiles are unchanged. Existing commands without `--lora` work as before. On older builds, rebuild the server and libraries together.
+
+### Upgrading to v2.2.0
 
 Rebuild the server and its shared libraries together. The `swift-512k` launcher selects v14 Standard. Existing model shards, projector, MTP IDs and optional Russian template still work. Add `--fast` to opt in to lower-precision projections. On the [archived comparison](benchmarks/swift-volta-v14.md), Standard reproduced all 79 older answers. Fast changed 52 of them.
 
@@ -58,6 +62,32 @@ The model alias is `oboro-swift`. The default port is 8080. Use `--port` to chan
 The profile sets the context to 524,800 tokens, uses Q8_0 for both KV caches, and allows three MTP proposals per step. No separate generation or reasoning limit is set. The context and available memory still bound each request.
 
 Both templates reuse matching prompt prefixes by default. The first request after a restart starts with an empty slot. An unrelated request can replace the prefix. A follow-up may need to replay a few tokens after the last checkpoint. To check reuse, read `usage.prompt_tokens_details.cached_tokens` in the chat completion response. For streaming requests set `stream_options.include_usage` to `true`. For a cold benchmark, pass `"cache_prompt": false` on each request.
+
+## Fast with one LoRA
+
+Use a correction designed for your exact Fast weights. The profile forwards one GGUF to `llama-server` at scale 1.0. The runtime flag `--fast` selects the quantization and kernel path. A LoRA applies an additional weight update. Keep corrections for Fast off Standard and avoid reapplying language fixes already merged into the model.
+
+Supply your local paths from the preparation step. This example uses the original shards and a separate MTP vocabulary. Omit `--draft-ids` when using a compatible GGUF with embedded draft IDs.
+
+```bash
+export LORA=/path/to/fast-correction.gguf
+python3 profiles/launch.py swift-512k --fast --lora "$LORA" \
+  --server build/bin/llama-server --devices "$MAIN_GPU,$AUX_GPU" \
+  --model "$MODEL" --mmproj "$MMPROJ" --draft-ids swift-ids.bin
+```
+
+Check the printed plan for `THUNDER_SWIFT_FAST=1` and a single `--lora` path. To start, use the same command with the swap limit and `--execute`.
+
+```bash
+systemd-run --user --scope -p MemorySwapMax=0 \
+  python3 profiles/launch.py swift-512k --fast --lora "$LORA" \
+  --server build/bin/llama-server --devices "$MAIN_GPU,$AUX_GPU" \
+  --model "$MODEL" --mmproj "$MMPROJ" --draft-ids swift-ids.bin --execute
+```
+
+The launcher checks the path and basic GGUF header, rejects LFS pointers and prevents stacking. Use a path without commas, quotes or line breaks. The server validates adapter metadata, tensor names and dimensions at load time. Check the source and checksum yourself to confirm the intended base weights. A successful dry run cannot establish model compatibility.
+
+The usual GPU, host memory and swap checks apply. Allow extra memory for adapter tensors. LoRA operations can reduce throughput. The [v14 benchmarks](benchmarks/swift-volta-v14.md) cover runs without correction adapters. To compare, stop the process, remove `--lora "$LORA"` and restart with the same model, template, seed and sampling settings. Remove `--fast` too for Standard on the original F16 projections.
 
 ## Data paths and compatibility
 

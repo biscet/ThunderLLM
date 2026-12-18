@@ -50,6 +50,8 @@ Processing 56,524 tokens took 29.03 s on v13, 21.19 s on Standard and 21.32 s on
 
 Only `mbpp-277` changed from fail to pass. The 54 graded cases are a subset of the 79 replayed requests. The remaining requests cover prose, alternate seeds and long-context recall. A changed hash indicates a different sequence. It says nothing about whether the reasoning was better. In the 20 factual checks, all 20 final texts matched and only two reasoning hashes matched.
 
+The archived runs used **no residual LoRA**. A later non-blind manual review covered 24 pairs of Russian writing samples. Ten prompts ran with and without Russian guidance, with different temperatures, and two more prompts ran at two seeds each. Standard was stronger in six pairs and Fast in one. Twelve pairs were comparable and both versions had issues in five. For example, Fast sometimes omitted a required detail or repeated an unnecessary correction. The remaining request retrieved three numbers from 480 records correctly on every profile.
+
 This small development set does not establish a general quality advantage, equal bilingual fluency or a reduction in language mixing. The earlier language-mixing review covered the original merge. The full 524,800-token allocation and image understanding were outside this comparison.
 
 ## Protocol and data

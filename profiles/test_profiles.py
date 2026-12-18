@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,79 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import launch
+
+
+class FastLoraTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        folder = Path(work.name)
+        self.lora = folder / 'one adapter.gguf'
+        # Header fixture only. The server validates adapter metadata and tensors.
+        self.lora.write_bytes(struct.pack('<4sIQQ', b'GGUF', 3, 2, 4) + bytes(256))
+        model = folder / 'swift-00001-of-00002.gguf'
+        second = folder / 'swift-00002-of-00002.gguf'
+        for path in (model, second, folder / 'vision', folder / 'ids', folder / 'template'):
+            path.touch()
+        self.argv = [str(launch.HERE / 'launch.py'), 'swift-512k', '--server', sys.executable,
+                     '--devices', '0,1', '--model', str(model), '--mmproj', str(folder / 'vision'),
+                     '--draft-ids', str(folder / 'ids'), '--ru-template', str(folder / 'template')]
+        clean = patch.dict(os.environ, {'THUNDER_SWIFT_VOLTA_V2': '1', 'THUNDER_SWIFT_VOLTA_V21': '1',
+                                       'THUNDER_SWIFT_VOLTA_V22': '1'})
+        clean.start()
+        self.addCleanup(clean.stop)
+
+    def test_plan_appends_one_server_option(self):
+        def plan(*extra):
+            return json.loads(subprocess.check_output([sys.executable, *self.argv, '--fast', *extra], text=True))
+
+        before = plan()
+        after = plan('--lora', str(self.lora))
+        self.assertEqual(after['command'], before['command'] + ['--lora', str(self.lora.resolve())])
+        self.assertEqual(after['environment_overrides'], before['environment_overrides'])
+        self.assertEqual(after['environment_overrides']['THUNDER_SWIFT_FAST'], '1')
+
+    def test_invalid_combinations(self):
+        opt = ['--lora', str(self.lora)]
+        for extra, message in [(opt, 'requires --fast'), (['--fast', *opt, *opt], 'only one'),
+                               (['--fast', '--lora', str(self.lora) + '.missing'], 'does not exist')]:
+            with self.subTest(extra=extra):
+                result = subprocess.run([sys.executable, *self.argv, *extra], text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_kernel_overrides(self):
+        for key in ('THUNDER_SWIFT_VOLTA_V2', 'THUNDER_SWIFT_VOLTA_V21', 'THUNDER_SWIFT_VOLTA_V22'):
+            with self.subTest(key=key), patch.dict(os.environ, {key: '0'}):
+                with self.assertRaisesRegex(ValueError, key):
+                    launch.fast_lora_path(SimpleNamespace(fast=True, lora=[self.lora]))
+
+    def test_bad_files(self):
+        for data, reason in [(b'version https://git-lfs.github.com/spec/v1\n', 'Git LFS'),
+                             (b'GGUF', 'Expected a GGUF'),
+                             (struct.pack('<4sIQQ', b'GGUF', 3, 260, 12), 'incomplete')]:
+            self.lora.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, reason):
+                launch.fast_lora_path(SimpleNamespace(fast=True, lora=[self.lora]))
+        for name in ('a,b', 'a"b', 'a\nb'):
+            with self.assertRaisesRegex(ValueError, 'commas'):
+                launch.fast_lora_path(SimpleNamespace(fast=True, lora=[Path(name)]))
+
+    def test_execute_preserves_checks_and_adapter(self):
+        argv = [*self.argv, '--fast', '--lora', str(self.lora), '--execute']
+        with patch.object(sys, 'argv', argv), patch('launch.shutil.which', return_value='nvidia-smi'), \
+                patch('launch.check_ple_memory') as memory, patch('launch.check_volta_memory') as volta, \
+                patch('launch.idle_devices', return_value=['main', 'aux']) as idle, \
+                patch('launch.nvidia_rows', return_value=[['aux', '2000']]), patch('launch.os.execve') as execute:
+            launch.main()
+            idle.assert_called_once_with(['0', '1'], ['7.0', '8.6'])
+            memory.assert_called()
+            volta.assert_called_once_with('main')
+            execute.assert_called_once()
+            _, command, env = execute.call_args.args
+            self.assertEqual(command[-2:], ['--lora', str(self.lora.resolve())])
+            self.assertEqual(env['THUNDER_SWIFT_FAST'], '1')
+            self.assertEqual(env['CUDA_VISIBLE_DEVICES'], 'main,aux')
 
 
 class ProfileTests(unittest.TestCase):
@@ -243,6 +317,7 @@ class ProfileTests(unittest.TestCase):
     def test_every_switch_is_in_compiled_help(self):
         output = subprocess.check_output([os.environ['THUNDER_SERVER_HELP_BINARY'], '--help'], text=True)
         switches = set(re.findall(r'(?<![\w-])--?[A-Za-z][\w-]*(?![\w-])', output))
+        self.assertIn('--lora', switches)
         for name in launch.PROFILES:
             required = {a for a in launch.load_profile(name)['arguments'] if re.match(r'^--?[a-zA-Z]', a)}
             self.assertEqual(required - switches, set(), name)

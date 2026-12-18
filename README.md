@@ -4,15 +4,14 @@
 
 Run GGUF models locally on Volta and mixed NVIDIA GPUs. ThunderLLM builds on llama.cpp and includes an OpenAI-compatible HTTP server, a CLI and a quantizer.
 
-## What's new in v2.2.0
+## What's new in v2.2.1
 
-| Volta v14 | What changes for Swift-Qwen4 |
+| Swift on Volta | How to use it |
 | --- | --- |
-| [Standard](docs/swift-volta.md#upgrading-to-v220) | The default `swift-512k` profile reached **247.02 tokens/s** on the 12-task run with Russian guidance, up from 231.54 on v13. All 79 final answers and reasoning hashes matched v13. |
-| [Fast](docs/swift-volta.md#run) | Add `--fast` to convert 130 F16 attention and state projections to Q8_0 in memory and fuse eligible projections. Fast reached **268.58 tokens/s**. Keep Standard when matching earlier output matters. |
-| [Answer quality](docs/benchmarks/swift-volta-v14.md#answers-and-reasoning) | Fast passed 54/54 graded cases and Standard passed 53/54. With Fast, 27/79 final answers and 4/79 reasoning hashes matched v13. |
-| [Cold prefill](docs/benchmarks/swift-volta-v14.md#prefill-without-prefix-reuse) | Reading 56,524 tokens took 29.03 s on v13, **21.19 s** on Standard and 21.32 s on Fast. Both profiles skip unused attention scores and accelerate grouped Q6_K expert projections. |
-| [MTP and test conditions](docs/benchmarks/swift-volta-v14.md) | The draft can reuse a matching suffix or shortlist vocabulary blocks. The target verifies proposals against its full vocabulary. Figures come from archived V100 development runs. [Release and downloads](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.0) |
+| [Optional Fast LoRA](docs/swift-volta.md#fast-with-one-lora) | Start `profiles/launch.py swift-512k` with `--fast --lora FILE.gguf` to apply one local correction at scale 1.0. Omit `--lora` to run Fast alone. Standard remains the default. |
+| [Launch checks](docs/swift-volta.md#fast-with-one-lora) | Preview the server command before adding `--execute`. The launcher rejects stacked adapters, Git LFS pointers and overrides that disable Fast. |
+| [Upgrade](docs/swift-volta.md#upgrading-to-v221) | The v2.2.0 server already supports LoRA. Update the launcher to use the new option. No CUDA kernel changes. [Release and downloads](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.1) |
+| [Quality and speed](docs/benchmarks/swift-volta-v14.md#answers-and-reasoning) | The v14 measurements used no correction LoRA. Loading one adds work and may change both the answer and generation speed. |
 
 ## What the fork adds
 
@@ -24,6 +23,9 @@ The released Qwen4 tokenizer and chat support incorporate later llama.cpp work. 
 
 | Release | Feature | Details |
 | --- | --- | --- |
+| [v2.2.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.0) | [Volta v14](docs/swift-volta.md#upgrading-to-v220) | With Russian guidance, Standard decoded **247.02 tokens/s** and reproduced all 79 v13 answers. Fast converted 130 F16 projections to Q8_0 and reached **268.58 tokens/s**. |
+|  | [Cold prefill and MTP](docs/benchmarks/swift-volta-v14.md) | Standard read 56,524 tokens in **21.19 s**, Fast in **21.32 s**. MTP can reuse matching suffixes or shortlist vocabulary blocks. The target checks the full vocabulary. |
+|  | [Answer review](docs/benchmarks/swift-volta-v14.md#answers-and-reasoning) | Fast passed 54/54 automated checks and Standard passed 53/54. A separate review of 24 Russian writing pairs favored Standard in six and Fast in one. |
 | [v2.1.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.1.0) | [Q4-VOLTA](https://huggingface.co/biscet/Qwen4-35B-A3B-Q4-VOLTA) | The `swift-512k` profile recognizes the released GGUF name and converts the F16 output head to Q8_0 in memory. Keep the existing shards and remove the old name override. |
 |  | [Swift on a V100](docs/benchmarks/swift-volta-v13.md) | The v13 development build decoded **233.64 tokens/s** with Russian guidance and **227.66 tokens/s** with the original template. That is a **13.12%** and **12.76%** gain over v11 on the same fixed-length tasks. Including input processing and local HTTP, the rates were 201.88 and 203.83 tokens/s. |
 |  | [CUDA and MTP](docs/swift-volta.md#switching-kernel-sets) | The V100 combines attention operations, reuses expert weights and packs five draft projections. Small metadata writes can share a transfer. Prefix reuse stays enabled. |

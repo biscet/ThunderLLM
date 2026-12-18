@@ -6,6 +6,8 @@ Run the commands below from this directory. They print JSON containing the exact
 
 The default is v14 Standard. Add `--fast` for fitted Q8_0 projections. Answers and reasoning can change. [Comparison](../docs/benchmarks/swift-volta-v14.md)
 
+For a local correction, use [`--fast --lora FILE.gguf`](../docs/swift-volta.md#fast-with-one-lora). The profile accepts one adapter at scale 1.0. Omit `--lora` for the baseline.
+
 [Build and run the Swift profile](../docs/swift-volta.md) with a 32 GiB V100, an auxiliary RTX 3060, pinned PLE, MTP-3 and optional Russian guidance. The profile accepts locally prepared two-shard models. Use the checksum-pinned profiles below for their original Qwen4 artifacts.
 
 ## Qwen4 35B A3B UD-Q4_K_M on a 32 GiB V100

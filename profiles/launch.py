@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +41,31 @@ def model_part2(model):
     if not sibling.is_file():
         raise ValueError(f'Missing PLE shard: {sibling}')
     return sibling
+
+
+def fast_lora_path(args):
+    if not args.fast:
+        raise ValueError('The Swift profile requires --fast when using --lora.')
+    if len(args.lora) != 1:
+        raise ValueError('Select only one Fast LoRA.')
+    for key in ('THUNDER_SWIFT_VOLTA_V2', 'THUNDER_SWIFT_VOLTA_V21', 'THUNDER_SWIFT_VOLTA_V22'):
+        if os.environ.get(key) == '0' or (key.endswith('V22') and os.environ.get(key, '1') != '1'):
+            raise ValueError(f'{key} disables Fast. Unset it before loading a Fast LoRA.')
+
+    path = args.lora[0]
+    # llama-server parses --lora as a CSV list, even for one path.
+    if any(c in str(path) for c in ',"\r\n'):
+        raise ValueError('Use a LoRA path without commas, quotes or line breaks.')
+    with path.open('rb') as stream:
+        header = stream.read(48)
+    if header.startswith(b'version https://git-lfs.github.com/spec/'):
+        raise ValueError('The LoRA is a Git LFS pointer. Fetch the actual GGUF file.')
+    if len(header) < 24 or header[:4] != b'GGUF':
+        raise ValueError('Expected a GGUF LoRA file.')
+    version, tensors, fields = struct.unpack_from('<IQQ', header, 4)
+    if version not in (2, 3) or tensors < 2 or not fields or path.stat().st_size < 24 + 24 * tensors + 12 * fields:
+        raise ValueError('Invalid or incomplete GGUF LoRA header.')
+    return str(path)
 
 
 def build_plan(args, profile):
@@ -76,6 +102,8 @@ def build_plan(args, profile):
         if args.ru_template:
             command[command.index('--temp') + 1] = '0.5'
             command.extend(['--jinja', '--chat-template-file', str(args.ru_template)])
+        if args.lora:
+            command.extend(['--lora', fast_lora_path(args)])
     if args.library_dir:
         dirs = [p.expanduser().resolve() for p in args.library_dir]
         if not all(p.is_dir() for p in dirs):
@@ -184,6 +212,8 @@ def main():
                              help='maximum DFlash2 proposals per step (default 3)')
         if name == 'swift-512k':
             sub.add_argument('--fast', action='store_true', help='use v14 Fast Q8_0 projections and CUDA fusions')
+            sub.add_argument('--lora', type=file_path, action='append', metavar='GGUF',
+                             help='load one local Fast correction adapter at scale 1.0 (requires --fast)')
             sub.add_argument('--draft-ids', type=file_path, help='optional MTP vocabulary from swift_prepare.py')
             sub.add_argument('--ru-template', type=file_path, help='optional Russian guidance template')
         if name == 'qwen131k':
