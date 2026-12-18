@@ -2,6 +2,7 @@
 
 #include "llama-arch.h"
 #include "llama-ext.h"
+#include "llama-swift.h"
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -2123,31 +2124,42 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
-void llama_model_base::load_swift_draft(const char * path) {
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
-    if (!input) {
-        LLAMA_LOG_WARN("%s: cannot open THUNDER_SWIFT_DRAFT_IDS, using the full vocabulary\n", __func__);
+void llama_model_base::load_swift_draft(const char * path, std::vector<int32_t> ids) {
+    if (path && *path) {
+        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        if (!input) {
+            LLAMA_LOG_WARN("%s: cannot open THUNDER_SWIFT_DRAFT_IDS, using the full vocabulary\n", __func__);
+            return;
+        }
+
+        // The sidecar is an increasing list of little-endian 32-bit token IDs.
+        const std::streamoff size = input.tellg();
+        if (size < 1024 * 4 || size > 160000 * 4 || size % (32 * 4) != 0) {
+            throw std::runtime_error("invalid Swift draft vocabulary size");
+        }
+        std::vector<uint8_t> data(size);
+        input.seekg(0);
+        if (!input.read(reinterpret_cast<char *>(data.data()), size)) {
+            throw std::runtime_error("cannot read Swift draft vocabulary");
+        }
+        ids.resize(size / 4);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const uint8_t * p = data.data() + 4 * i;
+            const uint32_t  id =
+                uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+            if (id >= output->ne[1]) {
+                throw std::runtime_error("invalid Swift draft token ID");
+            }
+            ids[i] = int32_t(id);
+        }
+    }
+    if (ids.empty()) {
         return;
     }
-
-    // The sidecar is an increasing list of little-endian 32-bit token IDs.
-    const std::streamoff size = input.tellg();
-    if (size < 1024*4 || size > 160000*4 || size % (32*4) != 0) {
-        throw std::runtime_error("invalid Swift draft vocabulary size");
-    }
-    std::vector<uint8_t> data(size);
-    input.seekg(0);
-    if (!input.read(reinterpret_cast<char *>(data.data()), size)) {
-        throw std::runtime_error("cannot read Swift draft vocabulary");
-    }
-    std::vector<int32_t> ids(size/4);
     for (size_t i = 0; i < ids.size(); ++i) {
-        const uint8_t * p = data.data() + 4*i;
-        const uint32_t id = uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
-        if (id >= output->ne[1] || (i == 0 ? id != 0 : id <= uint32_t(ids[i - 1]))) {
+        if (ids[i] < 0 || ids[i] >= output->ne[1] || (i == 0 ? ids[i] != 0 : ids[i] <= ids[i - 1])) {
             throw std::runtime_error("invalid Swift draft token IDs");
         }
-        ids[i] = int32_t(id);
     }
 
     ggml_context_ptr ctx { ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }) };
@@ -2846,11 +2858,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (arch == LLM_ARCH_QWEN4EXP && ml.load_mtp && output && output->type == GGML_TYPE_Q8_0) {
         const char * path = std::getenv("THUNDER_SWIFT_DRAFT_IDS");
-        if (path && *path && output->buffer && output->data && !output->extra && !output->view_src &&
-                !output_s && !output_in_s && !output_b && !get_w_scale(output) &&
-                !hdmd.weight_blocks.count(output->name) && vocab.n_tokens() == output->ne[1] &&
-                ml.is_swift_head(output, ggml_backend_buffer_get_type(output->buffer))) {
-            load_swift_draft(path);
+        if (((path && *path) || llama_swift_v22_enabled()) && output->buffer && output->data && !output->extra &&
+            !output->view_src && !output_s && !output_in_s && !output_b && !get_w_scale(output) &&
+            !hdmd.weight_blocks.count(output->name) && vocab.n_tokens() == output->ne[1] &&
+            ml.is_swift_head(output, ggml_backend_buffer_get_type(output->buffer))) {
+            load_swift_draft(path, path && *path ? std::vector<int32_t>{} : ml.swift_draft_ids());
         }
     }
 

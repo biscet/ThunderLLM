@@ -5,6 +5,7 @@
 !swift-volta/
 !swift-volta/v2/
 !swift-volta/v21/
+!swift-volta/v22/
 !llama-context/
 *.o
 ggml-common.h

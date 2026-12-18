@@ -11,6 +11,7 @@
 #include "sampling.h"
 
 #include "../src/llama-ext.h"
+#include "../src/llama-swift.h"
 
 #include <algorithm>
 #include <cassert>
@@ -3884,12 +3885,70 @@ struct common_speculative_impl_draft_mtp_v100 : public common_speculative_impl {
         return true;
     }
 
-
-
-
-
+    // Re-propose three tokens already present in this slot's *current*
+    // accepted prefix. No history table or state survives the call. A
+    // rollback or a prefix-cache restore is reflected in dp.prompt itself.
+    bool swift_match14(common_speculative_draft_params_vec & dparams) {
+        static const int width = [] {
+            if (!llama_swift_v22_enabled()) {
+                return 0;
+            }
+            const char * f = std::getenv("THUNDER_SWIFT_MATCH14");
+            if (!f) {
+                return 10;
+            }
+            if (!*f) {
+                return 0;
+            }
+            char *     end = nullptr;
+            const long n   = std::strtol(f, &end, 10);
+            return *end || n < 6 || n > 32 ? 0 : int(n);
+        }();
+        if (!width || n_seq != 1 || dparams.size() != 1 || n_max != 3 || !reuse_accepted || !topk_device ||
+            !ring_mode || params.probabilistic || params.p_min > 0.f || params.n_min > 3 || chain_heads ||
+            is_mem_shared || n_mtp_layers != 1) {
+            return false;
+        }
+        auto & dp = dparams[0];
+        if (!dp.drafting || dp.n_max < 3 || dp.id_last < 0 || !dp.prompt || !dp.result || !dp.result->empty() ||
+            dp.use_rejection || dp.result_q || dp.pos0 < 0 || size_t(dp.pos0) != dp.prompt->size()) {
+            return false;
+        }
+        const auto & hist = *dp.prompt;
+        const int    n    = dp.pos0;
+        if (n < width + 3) {
+            return false;
+        }
+        const int stop = std::max(width - 1, n - 8192);
+        // p is the position of the sampled token in an earlier occurrence.
+        // Its next three entries must all be known before this round.
+        for (int p = n - 4; p >= stop; --p) {
+            if (hist[p] != dp.id_last || std::memcmp(hist.data() + (p - width + 1), hist.data() + (n - width + 1),
+                                                     size_t(width - 1) * sizeof(llama_token))) {
+                continue;
+            }
+            if (hist[p + 1] < 0 || hist[p + 2] < 0 || hist[p + 3] < 0) {
+                return false;
+            }
+            dp.result->assign(hist.begin() + p + 1, hist.begin() + p + 4);
+            static const bool notice = []() {
+                LOG_WRN("Swift match14: using local %d-token suffix for 3-token draft\n", width);
+                return true;
+            }();
+            (void) notice;
+            return true;
+        }
+        return false;
+    }
 
     void draft_ring(common_speculative_draft_params_vec & dparams) {
+        // Skip *only* the throwaway MTP proposal writes. No change to
+        // h_sink or KV state. The same four target rows go to process()
+        // for MTP KV catch-up; accept() retains/captures the correct hidden
+        // row and server_slot::mem.seq_rm still removes rejected KV rows.
+        if (swift_match14(dparams)) {
+            return;
+        }
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();

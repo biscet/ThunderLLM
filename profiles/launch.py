@@ -70,6 +70,7 @@ def build_plan(args, profile):
     command = [str(binary)] + [item.format_map(values) for item in profile['arguments']]
     overrides = dict(profile['environment'], CUDA_VISIBLE_DEVICES=','.join(devices))
     if args.profile == 'swift-512k':
+        overrides['THUNDER_SWIFT_FAST'] = '1' if args.fast else '0'
         if args.draft_ids:
             overrides['THUNDER_SWIFT_DRAFT_IDS'] = str(args.draft_ids)
         if args.ru_template:
@@ -182,6 +183,7 @@ def main():
             sub.add_argument('--draft-length', type=int, choices=(2, 3), default=3,
                              help='maximum DFlash2 proposals per step (default 3)')
         if name == 'swift-512k':
+            sub.add_argument('--fast', action='store_true', help='use v14 Fast Q8_0 projections and CUDA fusions')
             sub.add_argument('--draft-ids', type=file_path, help='optional MTP vocabulary from swift_prepare.py')
             sub.add_argument('--ru-template', type=file_path, help='optional Russian guidance template')
         if name == 'qwen131k':

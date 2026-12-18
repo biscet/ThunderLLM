@@ -1,3 +1,5 @@
+#include "swift-config.cuh"
+#include <cstdlib>
 #include "moe-grouped.cuh"
 
 #include "mmid.cuh"
@@ -259,6 +261,110 @@ static void moe_grouped_launch_dispatch(
     }
 }
 
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The expansion maps every unsigned 6-bit code x to the signed byte x - 32.
+// x + 96 fits in one byte (no carry between bytes). This removes the second
+// dp4a of the original Q6_K dot product, which subtracts 32 per activation.
+static __device__ __forceinline__ int swift_q6_signed14(unsigned lo, unsigned hi, int group) {
+    const unsigned x = ((lo >> (4*group)) & 0x0f0f0f0fu) | (((hi >> (4*group)) << 4) & 0x30303030u);
+    return (int) ((x + 0x60606060u) ^ 0x80808080u);
+}
+
+// XOR reductions of sixteen columns in the original 16,8,4,2,1 order.
+// Each step assigns alternate half-warps/subgroups to different columns.
+// The two lanes left for column e are 2*e and 2*e + 1.
+template<int N>
+static __device__ __forceinline__ float swift_q6_reduce14(float (&s)[16], int lane) {
+    if constexpr (N == 1) {
+        return s[0] + ggml_cuda_shfl_xor(s[0], 1, 32);
+    } else {
+        const bool hi = (lane & N) != 0;
+#pragma unroll
+        for (int i=0; i<N/2; ++i) {
+            const float a = s[i], b = s[i+N/2];
+            s[i] = (hi ? b : a) + ggml_cuda_shfl_xor(hi ? a : b, N, 32);
+        }
+        return swift_q6_reduce14<N/2>(s, lane);
+    }
+}
+
+static __global__ void __launch_bounds__(256, 3) swift_preq6_14(
+        const block_q6_K * __restrict__ bank, const int32_t * __restrict__ bounds,
+        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ ids_src1,
+        const block_q8_1 * __restrict__ xq, float * __restrict__ dst) {
+    static_assert(QI6_K == 32 && QR6_K == 2 && VDR_Q6_K_Q8_1_MMVQ == 2 && QK8_1 == 32,
+                  "requires the 512-wide single-trip Q6_K MMVQ layout");
+    constexpr int CT = 16, ROWS = 32;
+    const int expert = blockIdx.x;
+    const int start = bounds[expert], end = bounds[expert+1];
+    if (start >= end) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row0 = blockIdx.y*ROWS;
+    const int iqs = 2*(lane%16);
+    const int kb = lane/16;
+    const int g0 = kb*8 + (iqs/16)*4 + ((iqs/8)&1);
+    const int scale = (iqs/16)*8 + (iqs%16)/4;
+    __shared__ int2 u[CT][2][32];
+    __shared__ float2 d[CT][8];
+    __shared__ float out[CT][ROWS+1];
+
+    // Every column is owned by just one CTA for this row tile.
+    for (int cg = start; cg < end; cg += CT) {
+        const int n = min(CT, end-cg);
+        // Prepack the Q8_1 data in the exact lane order used in vec_dot_q6_K_q8_1.
+        // Padded columns repeat the last row, and are not written to the output.
+#pragma unroll
+        for (int e = warp; e < CT; e += 8) {
+            const int src = ids_src1[cg+min(e,n-1)];
+            const auto * y = xq + src*16 + g0;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                u[e][j][lane] = make_int2(get_int_b4(y[2*j].qs,iqs%8),
+                                           get_int_b4(y[2*j].qs,iqs%8+1));
+            }
+            if (lane%4 == 0) d[e][lane/4] = make_float2(__low2float(y[0].ds),__low2float(y[2].ds));
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int rr = warp; rr < ROWS; rr += 8) {
+            const auto * b = bank + ((expert*2048 + row0 + rr)*2 + kb);
+            const int shift = 2*((iqs/8)&1);
+            const int off = (iqs/16)*8 + iqs%8;
+            int w[2][2];
+#pragma unroll
+            for (int j=0; j<2; ++j) {
+                const unsigned vl = (unsigned) get_int_b2(b->ql, iqs+j);
+                const unsigned vh = (unsigned) get_int_b2(b->qh, off+j) >> shift;
+                w[0][j] = swift_q6_signed14(vl,vh,0);
+                w[1][j] = swift_q6_signed14(vl,vh,1);
+            }
+            const int s0=b->scales[scale], s1=b->scales[scale+4];
+            const float gain=b->d;
+            float acc[CT];
+#pragma unroll
+            for (int e=0; e<CT; ++e) {
+                const int2 a = u[e][0][lane], z = u[e][1][lane];
+                const float2 dy = d[e][lane/4];
+                const int m = ggml_cuda_dp4a(w[0][1],a.y,ggml_cuda_dp4a(w[0][0],a.x,0));
+                const int n1 = ggml_cuda_dp4a(w[1][1],z.y,ggml_cuda_dp4a(w[1][0],z.x,0));
+                float sumf = 0.0f;
+                sumf += dy.x * (m * s0);
+                sumf += dy.y * (n1 * s1);
+                acc[e] = 0.0f + gain*sumf;
+            }
+            const float value = swift_q6_reduce14<CT>(acc,lane);
+            if ((lane&1)==0) out[lane>>1][rr] = value;
+        }
+        __syncthreads();
+        for (int i=tid; i<n*ROWS; i+=256) {
+            const int e=i/ROWS;
+            dst[ids_dst[cg+e]*2048 + row0 + i%ROWS] = out[e][i%ROWS];
+        }
+    }
+}
+#endif
+
 bool ggml_cuda_moe_grouped_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const char * const * expert_ptrs) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -349,6 +455,26 @@ bool ggml_cuda_moe_grouped_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tens
                 xq, (float *) dst->data, ne01, nblocks_weight, nblocks_row_q8, nb01, nb02, dst_stride_col, ne02, stream, expert_ptrs, ncols_avg);
             break;
         case GGML_TYPE_Q6_K:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (const bool enabled = [] {
+                    const char * mode = swift_cuda_v22_setting("THUNDER_SWIFT_PREQ614", "1");
+                    return mode && mode[0]=='1' && mode[1]=='\0';
+                }(); enabled && !expert_ptrs && ne00==512 && ne01==2048 && ne02==256 &&
+                ne10==512 && ne11==8 && n_expert_used==8 && ne12>=128 && ne12<=2048 &&
+                nblocks_row_q8==16 && nblocks_weight==2 && dst_stride_col==2048 &&
+                ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+                cc==GGML_CUDA_CC_VOLTA) {
+                static const bool notice = [] {
+                    GGML_LOG_WARN("Swift preq614: SM70 packed grouped Q6_K prefill active\n");
+                    return true;
+                }();
+                (void) notice;
+                swift_preq6_14<<<dim3(256,64),256,0,stream>>>(
+                    (const block_q6_K *) src0->data, expert_bounds.get(), ids_dst.get(),
+                    ids_src1.get(), xq, (float *) dst->data);
+                break;
+            }
+#endif
             moe_grouped_launch_dispatch<GGML_TYPE_Q6_K>((const char *) src0->data, expert_bounds.get(), ids_dst.get(), ids_src1.get(),
                 xq, (float *) dst->data, ne01, nblocks_weight, nblocks_row_q8, nb01, nb02, dst_stride_col, ne02, stream, expert_ptrs, ncols_avg);
             break;

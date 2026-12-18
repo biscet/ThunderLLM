@@ -784,6 +784,14 @@ static void qsa_select_topk(const float * scores, const int64_t n_pool, const in
 #undef QSA_TOPK_ARGS
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+void swift_prefill14(
+        const float * q_d, size_t nbq1, size_t nbq2, int64_t n_batch,
+        const ggml_tensor * k, const int32_t * cells_d, int64_t n_pool, float head_scale,
+        float * dst_d, size_t nb1, cudaStream_t stream,
+        const int32_t * rng, int64_t s_rng, int n_top);
+#endif
+
 void ggml_cuda_op_qsa_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // pool rows (ggml_qsa_select_pool): the sources are q, k, pool_rng, pool_cells and a row holds the kept pools
     const bool pool_only = ggml_get_op_params_i32(dst, 3) == 1;
@@ -822,10 +830,30 @@ void ggml_cuda_op_qsa_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         const int64_t nt = std::min<int64_t>(tile, n_tokens - t0);
 
         const float * q_d = (const float *) ((const char *) q->data + t0*q->nb[2]);
-        ggml_cuda_lightning_indexer_scores(q_d, q->nb[1], q->nb[2], nt, k, (const int32_t *) pcell->data, n_pool,
-                                           head_scale, scores.get(), n_pool*sizeof(float), stream);
-
         const int32_t * rng = (const int32_t *) ((const char *) prng->data + t0*prng->nb[1]);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // qsa_topk_wide_kernel is the sole consumer here. It reads a query's scores
+        // only in [lo, hi), and reads none at all when hi - lo <= n_top.
+        static const bool prefill14 = [] {
+            const char * mode = swift_cuda_v22_setting("THUNDER_SWIFT_PREFILL14", "1");
+            return mode && std::strcmp(mode, "1") == 0;
+        }();
+        if (prefill14 && n_pool > QSA_TOPK_REG_MAX && !use_mb && nt >= 16 &&
+                k->type == GGML_TYPE_Q8_0 && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA &&
+                volta_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
+            static const bool notice = [] {
+                GGML_LOG_WARN("Swift prefill14: SM70 QSA visible score tiles active\n");
+                return true;
+            }();
+            (void) notice;
+            swift_prefill14(q_d, q->nb[1], q->nb[2], nt, k, (const int32_t *) pcell->data, n_pool,
+                            head_scale, scores.get(), n_pool*sizeof(float), stream, rng, s_rng, n_top);
+        } else
+#endif
+        {
+            ggml_cuda_lightning_indexer_scores(q_d, q->nb[1], q->nb[2], nt, k, (const int32_t *) pcell->data, n_pool,
+                                               head_scale, scores.get(), n_pool*sizeof(float), stream);
+        }
         const int32_t * tx  = pool_only ? nullptr : (const int32_t *) ((const char *) tidx->data + t0*tidx->nb[1]);
         int32_t       * o   = (int32_t *) ((char *) dst->data + t0*dst->nb[1]);
         if (pool_only) {
@@ -1129,7 +1157,7 @@ struct swift_qsa12_smem {
     uint4 raw_v[64][17], raw_k[64][17];
 };
 
-template <int Heads, int Threads, int NC, int UNROLL, int Mode>
+template <int Heads, int Threads, int NC, int UNROLL, int Mode, int Roll=8>
 static __device__ __forceinline__ void swift_kv12_inner(const float * __restrict__ q,
                                                         const int64_t s_qh,
                                                         const int64_t s_qt,
@@ -1201,7 +1229,7 @@ static __device__ __forceinline__ void swift_kv12_inner(const float * __restrict
         }
     }
     __syncthreads();
-#pragma unroll
+#pragma unroll Roll
     for (int i = 0; i < 64 / warps; i += NC) {
         float kk[NC][8];
 #pragma unroll
@@ -1304,6 +1332,35 @@ static __global__ void __launch_bounds__(256) swift_kv12_chunk(const float * __r
             return;
         }
         swift_kv12_inner<8, Threads, 4, 16, 0>(q, s_qh, s_qt, kv, ids, n_sel, n_tps, scale, part_acc, part_m, part_l,
+                                               n_chunks, scratch_stride, S, tile);
+    }
+}
+
+template<int NC, int Fold, int Roll>
+static __global__ void __launch_bounds__(256)
+        swift_kv14_chunk(const float * __restrict__ q, const int64_t s_qh, const int64_t s_qt, const qsa_kv kv,
+                         const int32_t * __restrict__ ids, const int n_sel, const int n_tps, const float scale,
+                         float * __restrict__ part_acc, float * __restrict__ part_m, float * __restrict__ part_l,
+                         const int n_chunks, const int64_t scratch_stride) {
+    constexpr int H=2, Threads=256;
+    // The host extends z by 3 blocks for each split chunk. Use the same
+    // kernel at both cutoffs to avoid duplicating the scoring code.
+    const int Cut=(int(gridDim.z)-n_chunks)/3;
+    static_assert(QSA_CHUNK == 64 && QSA_HD == 256 && sizeof(block_q8_0) == 34);
+    __shared__ swift_qsa12_smem S;
+    const int qi = blockIdx.x;
+    const auto * selected = ids + int64_t(qi) * n_sel;
+    constexpr int groups = 8 / H;
+    const int extra = Cut * (groups - 1);
+    const int z = blockIdx.z;
+    const bool split = selected[Cut * 64] < 0;
+    if (z < Cut * groups && split) {
+        swift_kv12_inner<H, Threads, NC, Fold, 1, Roll>(q, s_qh, s_qt, kv, ids, n_sel, n_tps, scale, part_acc, part_m, part_l,
+                                               n_chunks, scratch_stride, S, z);
+    } else {
+        const int tile = split ? z - extra : z;
+        if (tile >= n_chunks) return;
+        swift_kv12_inner<8, Threads, NC, Fold, 0, Roll>(q, s_qh, s_qt, kv, ids, n_sel, n_tps, scale, part_acc, part_m, part_l,
                                                n_chunks, scratch_stride, S, tile);
     }
 }
@@ -2433,7 +2490,20 @@ static bool qsa_attn_launch(ggml_backend_cuda_context & ctx,
                         const char * f = swift_cuda_v21_setting("THUNDER_SWIFT_MID13", "1");
                         return f && !strcmp(f, "1");
                     }();
-                    if (n_tokens == 1 && mid13) {
+                    static const int compact14=[](){
+                        const char *f=swift_cuda_v22_setting("THUNDER_SWIFT_QSA14", "3");
+                        return f && f[0]>='1' && f[0]<='3' && !f[1]?int(*f-'0'):0;
+                    }();
+                    if((n_tokens==4 && (compact14&1)) || (n_tokens==1 && mid13 && (compact14&2))){
+                        const int extra=n_tokens==4?12:27;
+                        swift_kv14_chunk<4,4,1><<<dim3((unsigned)n_tokens,2,(unsigned)n_chunks+extra),256,0,stream>>>(
+                            q_d,s_qh,s_qt,kv,i_d,n_sel,n_tps,scale,part_acc,part_m,part_l,n_chunks,stride);
+                        static const bool notice=[](){
+                            GGML_LOG_WARN("Swift qsa14: compact chunk kernel %d\n",compact14);
+                            return true;
+                        }();
+                        GGML_UNUSED(notice);
+                    }else if(n_tokens==1 && mid13){
                         swift_mid13_chunk<<<dim3(1, 2, (unsigned) n_chunks + 27), 256, 0, stream>>>(
                             q_d, s_qh, s_qt, kv, i_d, n_sel, n_tps, scale, part_acc, part_m, part_l, n_chunks, stride);
                         static const bool notice = []() {

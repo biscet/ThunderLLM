@@ -4,38 +4,38 @@
 
 Run GGUF models locally on Volta and mixed NVIDIA GPUs. ThunderLLM builds on llama.cpp and includes an OpenAI-compatible HTTP server, a CLI and a quantizer.
 
-## What's new in v2.1.0
+## What's new in v2.2.0
 
-| Change | What to expect |
+| Volta v14 | What changes for Swift-Qwen4 |
 | --- | --- |
-| [Q4-VOLTA](https://huggingface.co/biscet/Qwen4-35B-A3B-Q4-VOLTA) | The `swift-512k` profile recognizes the released GGUF name and converts the F16 output head to Q8_0 in memory. Keep the existing shards and remove the old name override. |
-| [Swift on a V100](docs/benchmarks/swift-volta-v13.md) | The v13 development build decoded **233.64 tokens/s** with Russian guidance and **227.66 tokens/s** with the original template. That is a **13.12%** and **12.76%** gain over v11 on the same fixed-length tasks. Including input processing and local HTTP, the rates were 201.88 and 203.83 tokens/s. |
-| [CUDA and MTP](docs/swift-volta.md#switching-kernel-sets) | The V100 combines attention operations, reuses expert weights and packs five draft projections. Small metadata writes can share a transfer. Prefix reuse stays enabled. |
-| [Upgrade and verification](docs/swift-volta.md#upgrading-to-v210) | Rebuild the server and its libraries together. Set `THUNDER_SWIFT_VOLTA_V21=0` to select the v2.0 kernels. The [CUDA suite](tests/swift-volta/v21/compare.sh) compares 49 cases byte for byte. |
-
-## What's new in v2.0.1
-
-| Change | How it works |
-| --- | --- |
-| [Swift KV cache](docs/swift-volta.md#run) | Both chat templates in `swift-512k` now reuse matching prompt prefixes by default. Update the profile, restart the server and remove any client override that sets `cache_prompt` to `false`. |
-| Cache hits | Read `usage.prompt_tokens_details.cached_tokens` in the response. For streaming, set `stream_options.include_usage` to `true`. The first request after a restart starts with an empty cache. |
-
-## What's new in v2.0.0
-
-| Change | How it works |
-| --- | --- |
-| [Swift-Qwen4 on Volta](docs/swift-volta.md) | The `swift-512k` profile uses the new CUDA paths with either chat template. Set `THUNDER_SWIFT_VOLTA_V2=0` before launch to keep the previous kernel selection. |
-| Expert routing | The V100 prepares shared expert projections while selecting local experts. The gate and down projections reuse inputs across more output rows. |
-| Four-position MTP verification | Fused kernels read recurrent state, update the attention index, and write rotated keys and values to the Q8_0 cache. The target still verifies proposals with its full vocabulary. |
-| [Decode measurements](docs/swift-volta.md#v200-measurements) | Two runs of 12 fixed-length tasks on Swift-Qwen4-35B-A3B Q4_K_M averaged **200.92 tokens/s** with the original template and **206.27 tokens/s** with Russian guidance. The rates exclude prompt processing and vary with the workload. |
-| [CUDA tests](tests/swift-volta/v2/compare.sh) | 23 synthetic tests compare binary outputs between kernel selections. A separate model check matched all 79 answers and reasoning hashes against the previous optimization stage. |
-| Shared libraries | The libllama and libllama-common SONAME major version is now 2. Rebuild applications that link to these libraries and use a matching set of binaries. |
+| [Standard](docs/swift-volta.md#upgrading-to-v220) | The default `swift-512k` profile reached **247.02 tokens/s** on the 12-task run with Russian guidance, up from 231.54 on v13. All 79 final answers and reasoning hashes matched v13. |
+| [Fast](docs/swift-volta.md#run) | Add `--fast` to convert 130 F16 attention and state projections to Q8_0 in memory and fuse eligible projections. Fast reached **268.58 tokens/s**. Keep Standard when matching earlier output matters. |
+| [Answer quality](docs/benchmarks/swift-volta-v14.md#answers-and-reasoning) | Fast passed 54/54 graded cases and Standard passed 53/54. With Fast, 27/79 final answers and 4/79 reasoning hashes matched v13. |
+| [Cold prefill](docs/benchmarks/swift-volta-v14.md#prefill-without-prefix-reuse) | Reading 56,524 tokens took 29.03 s on v13, **21.19 s** on Standard and 21.32 s on Fast. Both profiles skip unused attention scores and accelerate grouped Q6_K expert projections. |
+| [MTP and test conditions](docs/benchmarks/swift-volta-v14.md) | The draft can reuse a matching suffix or shortlist vocabulary blocks. The target verifies proposals against its full vocabulary. Figures come from archived V100 development runs. [Release and downloads](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.0) |
 
 ## What the fork adds
 
 ThunderLLM builds on llama.cpp revision `abca6920`. It combines the NVIDIA V100 backend from llama.cpp-v100 and EAGLE4 from cafe-llama.cpp with changes for Qwen, GLM, mixed-GPU serving and LibreChat. [Upstream base](https://github.com/ggml-org/llama.cpp/commit/abca6920035ed77c1d80eaf23d066e9d3a7c5b23) · [Source history and credits](docs/thunderllm-runtime.md) · [All changes since the fork point](https://github.com/biscet/ThunderLLM/compare/abca6920035ed77c1d80eaf23d066e9d3a7c5b23...runtime)
 
 The released Qwen4 tokenizer and chat support incorporate later llama.cpp work. The source inventory identifies the origin of the CUDA kernels and their licenses. To list every changed path locally, run `git diff --find-renames --name-status abca6920 HEAD`. [Qwen4 source review](profiles/qwen4-source-review.json) · [Component credits and licenses](licenses/README.md)
+
+### Swift support in earlier releases
+
+| Release | Feature | Details |
+| --- | --- | --- |
+| [v2.1.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.1.0) | [Q4-VOLTA](https://huggingface.co/biscet/Qwen4-35B-A3B-Q4-VOLTA) | The `swift-512k` profile recognizes the released GGUF name and converts the F16 output head to Q8_0 in memory. Keep the existing shards and remove the old name override. |
+|  | [Swift on a V100](docs/benchmarks/swift-volta-v13.md) | The v13 development build decoded **233.64 tokens/s** with Russian guidance and **227.66 tokens/s** with the original template. That is a **13.12%** and **12.76%** gain over v11 on the same fixed-length tasks. Including input processing and local HTTP, the rates were 201.88 and 203.83 tokens/s. |
+|  | [CUDA and MTP](docs/swift-volta.md#switching-kernel-sets) | The V100 combines attention operations, reuses expert weights and packs five draft projections. Small metadata writes can share a transfer. Prefix reuse stays enabled. |
+|  | [Upgrade and verification](docs/swift-volta.md#upgrading-to-v210) | Rebuild the server and its libraries together. Set `THUNDER_SWIFT_VOLTA_V21=0` to select the v2.0 kernels. The [CUDA suite](tests/swift-volta/v21/compare.sh) compares 49 cases byte for byte. |
+| [v2.0.1](https://github.com/biscet/ThunderLLM/releases/tag/v2.0.1) | [Swift KV cache](docs/swift-volta.md#run) | Both chat templates in `swift-512k` now reuse matching prompt prefixes by default. Update the profile, restart the server and remove any client override that sets `cache_prompt` to `false`. |
+|  | Cache hits | Read `usage.prompt_tokens_details.cached_tokens` in the response. For streaming, set `stream_options.include_usage` to `true`. The first request after a restart starts with an empty cache. |
+| [v2.0.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.0.0) | [Swift-Qwen4 on Volta](docs/swift-volta.md) | The `swift-512k` profile uses the new CUDA paths with either chat template. Set `THUNDER_SWIFT_VOLTA_V2=0` before launch to keep the previous kernel selection. |
+|  | Expert routing | The V100 prepares shared expert projections while selecting local experts. The gate and down projections reuse inputs across more output rows. |
+|  | Four-position MTP verification | Fused kernels read recurrent state, update the attention index, and write rotated keys and values to the Q8_0 cache. The target still verifies proposals with its full vocabulary. |
+|  | [Decode measurements](docs/swift-volta.md#v200-measurements) | Two runs of 12 fixed-length tasks on Swift-Qwen4-35B-A3B Q4_K_M averaged **200.92 tokens/s** with the original template and **206.27 tokens/s** with Russian guidance. The rates exclude prompt processing and vary with the workload. |
+|  | [CUDA tests](tests/swift-volta/v2/compare.sh) | 23 synthetic tests compare binary outputs between kernel selections. A separate model check matched all 79 answers and reasoning hashes against the previous optimization stage. |
+|  | Shared libraries | The libllama and libllama-common SONAME major version is now 2. Rebuild applications that link to these libraries and use a matching set of binaries. |
 
 ### Models and hardware configurations
 

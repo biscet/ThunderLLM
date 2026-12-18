@@ -284,11 +284,12 @@ static __device__ __forceinline__ void lightning_indexer_read8(const char * __re
     }
 }
 
-template <ggml_type TYPE_K>
+template <ggml_type TYPE_K, bool VISIBLE_ONLY = false>
 static __global__ void __launch_bounds__(128) lightning_indexer_scores_volta_kernel(
         const float * __restrict__ Q, const char * __restrict__ K, const int32_t * __restrict__ cells, const float w,
         float * __restrict__ dst, const size_t nbq1, const size_t nbq2, const size_t nbk2, const size_t nb1,
-        const int64_t n_batch, const int64_t n_kv) {
+        const int64_t n_batch, const int64_t n_kv,
+        const int32_t * __restrict__ rng, const int64_t s_rng, const int n_top) {
 #if LIGHTNING_INDEXER_VOLTA_MMA
     constexpr int   VQ       = 16;   // tokens per block (one m16 tile)
     constexpr int   VITER    = 4;    // 16-key tiles per warp
@@ -303,6 +304,24 @@ static __global__ void __launch_bounds__(128) lightning_indexer_scores_volta_ker
     const int lane = t & 31;
     const int warp = t >> 5;
     const int64_t q0 = (int64_t) blockIdx.y*VQ;
+
+    // Test all sixteen rows, including disjoint or nonmonotone sequence ranges.
+    // The block covers 4 warps x VITER iterations x 16 keys. Only skip it if
+    // no consumer reads any of its scores. Keep the original WMMA computation,
+    // reduction order and output stride for every tile that may be read.
+    if constexpr (VISIBLE_ONLY) {
+        constexpr int tile_keys = 4*VITER*16;
+        const int64_t first = (int64_t) blockIdx.x * tile_keys;
+        int need = 0;
+        if (t < VQ && q0 + t < n_batch) {
+            const int32_t * limits = rng + (q0 + t)*s_rng;
+            const int64_t lo = limits[0], hi = limits[1];
+            need = hi - lo > n_top && lo < first + tile_keys && first < hi;
+        }
+        if (!__syncthreads_or(need)) {
+            return;
+        }
+    }
 
     // stage the queries of every head, split into hi/lo halves
     for (int i = t; i < VQ*4*(128/4); i += 128) {
@@ -422,10 +441,27 @@ static __global__ void __launch_bounds__(128) lightning_indexer_scores_volta_ker
 #endif // LIGHTNING_INDEXER_VOLTA_MMA
 }
 
+void swift_prefill14(
+        const float * q_d, size_t nbq1, size_t nbq2, int64_t n_batch,
+        const ggml_tensor * k, const int32_t * cells_d, int64_t n_pool, float head_scale,
+        float * dst_d, size_t nb1, cudaStream_t stream,
+        const int32_t * rng, int64_t s_rng, int n_top) {
+    GGML_ASSERT(k->ne[0] == 128 && k->ne[1] == 1 && k->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(k->nb[0] == ggml_type_size(k->type) && nbq2 % sizeof(float) == 0);
+    constexpr int VQ = 16;
+    constexpr int KEYS_PER_BLOCK = 4*4*16;
+    const dim3 grid((unsigned) ((n_pool + KEYS_PER_BLOCK - 1)/KEYS_PER_BLOCK),
+                    (unsigned) ((n_batch + VQ - 1)/VQ), 1);
+    lightning_indexer_scores_volta_kernel<GGML_TYPE_Q8_0, true>
+            <<<grid, 128, sizeof(lightning_indexer_scores_volta_smem), stream>>>(
+            q_d, (const char *) k->data, cells_d, head_scale, dst_d, nbq1, nbq2,
+            k->nb[2], nb1, n_batch, n_pool, rng, s_rng, n_top);
+}
+
 #define LIGHTNING_INDEXER_SCORES_VOLTA_CASE(type_K)                                       \
     if (k->type == (type_K)) {                                                            \
         lightning_indexer_scores_volta_kernel<type_K><<<grid, block, smem, stream>>>(     \
-            q_d, k_d, cells_d, head_scale, dst_d, nbq1, nbq2, k->nb[2], nb1, n_batch, n_pool); \
+            q_d, k_d, cells_d, head_scale, dst_d, nbq1, nbq2, k->nb[2], nb1, n_batch, n_pool, nullptr, 0, 0); \
     } else
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

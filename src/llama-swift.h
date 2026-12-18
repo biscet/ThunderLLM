@@ -21,3 +21,12 @@ static inline bool llama_swift_v21_enabled(const char * name) {
     }
     return flag && std::strcmp(flag, "1") == 0;
 }
+
+static inline bool llama_swift_v22_enabled() {
+    return llama_swift_v21_enabled("THUNDER_SWIFT_VOLTA_V22");
+}
+
+static inline bool llama_swift_fast_enabled() {
+    const char * fast = std::getenv("THUNDER_SWIFT_FAST");
+    return fast && std::strcmp(fast, "1") == 0 && llama_swift_v22_enabled();
+}

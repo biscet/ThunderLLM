@@ -363,9 +363,13 @@ static bool swift_mm5_try(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int 
     }
     const auto * first = g->nodes[pos];
     const auto * x     = first->src[1];
-    if (!x || x->ne[0] != 2048 || x->ne[1] != 4 || first->src[0]->type != GGML_TYPE_F16) {
-        return false;
-    }
+    if (!x || x->ne[0] != 2048 || x->ne[1] != 4 || !first->src[0]) return false;
+    static const bool q8_proj14=[](){
+        const char *f=swift_cuda_v22_setting("THUNDER_SWIFT_PIN14", "5", true);
+        return f && (f[0]>='1' && f[0]<='5') && !f[1];
+    }();
+    const bool q8pair=q8_proj14 && first->ne[0]==12288 && first->src[0]->type==GGML_TYPE_Q8_0;
+    if (!q8pair && first->src[0]->type != GGML_TYPE_F16) return false;
     const auto & dev = ggml_cuda_info().devices[ctx->device];
     if (dev.cc != GGML_CUDA_CC_VOLTA || dev.warp_size != 32 || !ctx->stream_context().concurrent_events.empty() ||
         ggml_cuda_fusion_disabled()) {
@@ -390,6 +394,13 @@ static bool swift_mm5_try(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int 
             return false;
         }
         const auto * w = d->src[0];
+        if (q8pair) {
+            return w && w->buffer && w->buffer->buft==buft && w->data && !((uintptr_t)w->data%16) &&
+                   w->type==GGML_TYPE_Q8_0 && w->ne[0]==2048 && w->ne[1]==rows &&
+                   ggml_is_matrix(w) && ggml_is_contiguous(w) && w->op==GGML_OP_NONE && !w->view_src &&
+                   ggml_backend_buffer_get_usage(w->buffer)!=GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                   ggml_cuda_q8_skinny_is_repacked(w) && !ggml_cuda_op_mul_mat_use_fwht(d);
+        }
         return matrix(w, GGML_TYPE_F16, 2048, rows, alignof(half2)) && !w->view_src && w->op == GGML_OP_NONE &&
                ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                !ggml_cuda_op_mul_mat_use_fwht(d) && !ggml_cuda_should_use_mmvf(w, dev.cc, 32, 4) &&
@@ -476,6 +487,27 @@ static bool swift_mm5_try(ggml_backend_cuda_context * ctx, ggml_cgraph * g, int 
         }
         p[a] = { (const half2 *) d->src[0]->data, (float *) d->data, int(d->ne[0]) };
         rows += p[a].rows;
+    }
+    if (q8pair) {
+        // Preserve the original point of publication for beta/alpha. Adjacent
+        // and separated projections obey the same liveness checks as F16.
+        GGML_ASSERT(n==2 && p[0].rows==12288 && p[1].rows==64);
+        const ggml_tensor *ws[4]={first->src[0],g->nodes[ids[1]]->src[0]};
+        ggml_tensor beta=*g->nodes[ids[1]];
+        if (staged) {
+            if (!st.tmp.get()) st.tmp.alloc(ctx->pool(),64*4);
+            beta.data=st.tmp.get();
+        }
+        ggml_tensor *ds[4]={g->nodes[pos],&beta};
+        if (!ggml_cuda_q8_skinny_mul_mat_multi(*ctx,ws,ds,2,x)) return false;
+        if (staged) st.pending=ids[1];
+        else pos+=1;
+        static const bool notice=[](){
+            GGML_LOG_WARN("Swift pin14: Q8 SSM pair 12288+64 active\n");
+            return true;
+        }();
+        (void)notice;
+        return true;
     }
     if (staged) {
         if (!st.tmp.get()) {

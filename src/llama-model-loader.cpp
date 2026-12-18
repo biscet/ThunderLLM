@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
+#include "llama-swift-quant.h"
 #include "llama-swift.h"
 #include "llama.h"
 
@@ -1052,10 +1053,22 @@ static bool swift_head_q8_enabled() {
 }
 
 bool llama_model_loader::is_swift_head(const ggml_tensor * tensor, ggml_backend_buffer_type_t buft) {
-    if (get_arch() != LLM_ARCH_QWEN4EXP || !tensor || !buft || files.empty() ||
-            std::strcmp(ggml_get_name(tensor), "output.weight") != 0 || !get_weight("output.weight") ||
-            tensor->ne[0] != 2048 || tensor->ne[1] != 248320 ||
-            !ggml_is_matrix(tensor) || !ggml_is_contiguous(tensor)) {
+    return tensor && std::strcmp(ggml_get_name(tensor), "output.weight") == 0 && tensor->ne[0] == 2048 &&
+           tensor->ne[1] == 248320 && is_swift_matrix(tensor, buft);
+}
+
+bool llama_model_loader::is_swift_projection(const ggml_tensor * t, ggml_backend_buffer_type_t buft) {
+    if (!llama_swift_fast_enabled() || !t || !swift_projection_name(ggml_get_name(t))) {
+        return false;
+    }
+    const auto rows = t->ne[1];
+    return (t->ne[0] == 2048 || t->ne[0] == 4096) &&
+           (rows == 64 || rows == 512 || rows == 2048 || rows == 8192 || rows == 12288) && is_swift_matrix(t, buft);
+}
+
+bool llama_model_loader::is_swift_matrix(const ggml_tensor * tensor, ggml_backend_buffer_type_t buft) {
+    if (get_arch() != LLM_ARCH_QWEN4EXP || !buft || files.empty() || !get_weight(ggml_get_name(tensor)) ||
+        !ggml_is_matrix(tensor) || !ggml_is_contiguous(tensor)) {
         return false;
     }
     auto * dev = ggml_backend_buft_get_device(buft);
@@ -1065,7 +1078,25 @@ bool llama_model_loader::is_swift_head(const ggml_tensor * tensor, ggml_backend_
         return false;
     }
     std::string name;
-    return get_key(LLM_KV_GENERAL_NAME, name, false) && llama_swift_model_name(name);
+    if (get_key(LLM_KV_GENERAL_NAME, name, false) && llama_swift_model_name(name)) {
+        return true;
+    }
+    std::string profile;
+    return get_key("thunderllm.swift.profile", profile, false) && profile == "v14-fast";
+}
+
+std::vector<int32_t> llama_model_loader::swift_draft_ids() {
+    std::vector<int32_t> ids;
+    const char *         key = "thunderllm.swift.draft_ids";
+    const int            idx = gguf_find_key(metadata, key);
+    if (idx >= 0) {
+        if (gguf_get_kv_type(metadata, idx) != GGUF_TYPE_ARRAY || gguf_get_arr_type(metadata, idx) != GGUF_TYPE_INT32 ||
+            gguf_get_arr_n(metadata, idx) != 120864) {
+            throw std::runtime_error("invalid embedded Swift draft vocabulary");
+        }
+        get_arr(key, ids);
+    }
+    return ids;
 }
 
 // checks if the weight tensor can be used with the specified buffer type and device
@@ -1778,8 +1809,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     // Keep the GGUF source type, offsets and byte counts intact. Only the device copy is Q8_0.
-    if (tn.tensor == LLM_TENSOR_OUTPUT && cur->type == GGML_TYPE_F16 && !is_lazy &&
-            swift_head_q8_enabled() && is_swift_head(cur, buft)) {
+    if (cur->type == GGML_TYPE_F16 && !is_lazy &&
+        ((tn.tensor == LLM_TENSOR_OUTPUT && swift_head_q8_enabled() && is_swift_head(cur, buft)) ||
+         is_swift_projection(cur, buft))) {
         ggml_tensor q8 = t_meta;
         q8.type  = GGML_TYPE_Q8_0;
         q8.nb[0] = ggml_type_size(q8.type);
@@ -2498,8 +2530,10 @@ bool llama_model_loader::load_all_data(
 
         if (cur->type == GGML_TYPE_Q8_0 && weight->tensor->type == GGML_TYPE_F16) {
             const auto * src = weight->tensor;
-            if (!cur->buffer || !cur->data || !is_swift_head(cur, ggml_backend_buffer_get_type(cur->buffer)) ||
-                    !ggml_are_same_shape(src, cur) || !ggml_is_contiguous(src)) {
+            auto *       buft = cur->buffer ? ggml_backend_buffer_get_type(cur->buffer) : nullptr;
+            const bool   fit  = is_swift_projection(cur, buft);
+            if (!cur->data || (!fit && !is_swift_head(cur, buft)) || !ggml_are_same_shape(src, cur) ||
+                !ggml_is_contiguous(src)) {
                 throw std::runtime_error("invalid F16 to Q8_0 output conversion");
             }
             constexpr int64_t chunk = 512;
@@ -2517,13 +2551,19 @@ bool llama_model_loader::load_all_data(
                 }
                 ggml_fp16_to_fp32_row(data, vals.data(), rows*cols);
                 const size_t written = ggml_quantize_chunk(cur->type, vals.data(), bytes.data(), 0, rows, cols, nullptr);
-                if (written != rows*cur->nb[1] || !ggml_validate_row_data(cur->type, bytes.data(), written)) {
+                if (written != rows * cur->nb[1]) {
+                    throw std::runtime_error("invalid Swift Q8_0 row size");
+                }
+                if (fit) {
+                    swift_fit14(vals.data(), bytes.data(), rows * cols);
+                }
+                if (!ggml_validate_row_data(cur->type, bytes.data(), written)) {
                     throw std::runtime_error("invalid Swift Q8_0 output rows");
                 }
                 ggml_backend_tensor_set(cur, bytes.data(), start*cur->nb[1], written);
             }
             size_done += ggml_nbytes(src);
-            LLAMA_LOG_INFO("%s: Swift output.weight loaded and validated, %zu bytes in Q8_0\n", __func__, n_size);
+            LLAMA_LOG_INFO("%s: Swift %s loaded and validated, %zu bytes in Q8_0\n", __func__, cur->name, n_size);
             continue;
         }
 

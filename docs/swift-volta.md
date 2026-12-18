@@ -2,9 +2,13 @@
 
 The `swift-512k` profile runs a two-shard Swift-Qwen4-35B-A3B GGUF with MTP on a 32 GiB V100. A second GPU hosts the vision projector and, when possible, prompt checkpoints. The per-layer embedding table (PLE) stays in pinned host memory. The tested auxiliary device was an RTX 3060. The profile uses a single slot and binds to loopback.
 
-## Upgrading to v2.1.0
+## Upgrading to v2.2.0
 
-Rebuild `llama-server` and use the shared libraries from that build. Updating only the profile leaves the old CUDA code in place. The Swift templates, draft IDs and KV cache settings from v2.0.1 remain compatible. The [benchmark report](benchmarks/swift-volta-v13.md) compares the kernel sets used for this release.
+Rebuild the server and its shared libraries together. The `swift-512k` launcher selects v14 Standard. Existing model shards, projector, MTP IDs and optional Russian template still work. Add `--fast` to opt in to lower-precision projections. On the [archived comparison](benchmarks/swift-volta-v14.md), Standard reproduced all 79 older answers. Fast changed 52 of them.
+
+### Upgrading to v2.1.0
+
+Rebuild `llama-server` and use the shared libraries from that build. Updating only the profile leaves the old CUDA code in place. The Swift templates, draft IDs and KV cache settings from v2.0.1 remain compatible. The [benchmark report](benchmarks/swift-volta-v13.md) compares the v11–v13 kernel sets.
 
 For [Qwen4-35B-A3B-Q4-VOLTA](https://huggingface.co/biscet/Qwen4-35B-A3B-Q4-VOLTA), keep both language shards and the BF16 projector. Remove any `--override-kv` that was added to make the name contain `Swift-Qwen4`. The loader accepts the exact Q4-VOLTA name alongside the upstream naming pattern. It still checks the architecture, tensor layout, dimensions, data type and CUDA buffer. The API alias is independent of the GGUF name.
 
@@ -31,6 +35,8 @@ python3 profiles/swift_prepare.py --model "$MODEL" \
 ```
 
 ## Run
+
+For Standard, use the command below. For Fast, add `--fast`. The dry run prints `THUNDER_SWIFT_FAST=0` or `1` under `environment_overrides`. Keep `--draft-ids` when using the original Q4-VOLTA files.
 
 ```bash
 python3 profiles/launch.py swift-512k --server build/bin/llama-server \
@@ -59,26 +65,45 @@ Both templates reuse matching prompt prefixes by default. The first request afte
 | --- | --- |
 | CUDA | `THUNDER_SWIFT_VOLTA=1` selects the Swift optimizations. The launcher also enables graph replay, QSA, the MoE down projection and MTP reuse. Other launch profiles do not enable this preset. |
 | Output matrix | For a compatible Swift-Qwen4 F16 head of 2,048 by 248,320 on CUDA, the loader converts chunks to Q8_0 in memory. The GGUF stays unchanged. Set `THUNDER_SWIFT_HEAD_Q8=0` to opt out. Keeping the original F16 matrix needs more VRAM. |
-| Draft projection | `--draft-ids` sets `THUNDER_SWIFT_DRAFT_IDS`. Omit it for full-vocabulary proposals. The optional file contains sorted, unique little-endian 32-bit IDs. The tested set had 120,864 rows, adding about 252 MiB to the Q8_0 head. Only single-token top-1 draft proposals use it. Verification uses all 248,320 rows. A LoRA on the output matrix bypasses the compact projection. Changing the head type or proposal set can change output. |
+| Draft projection | `--draft-ids` sets `THUNDER_SWIFT_DRAFT_IDS`. An explicit file takes precedence. Without a file, v14 reads `thunderllm.swift.draft_ids` if present on an eligible GGUF. Otherwise it uses the full vocabulary. The optional file contains sorted, unique little-endian 32-bit IDs. The tested set had 120,864 rows, adding about 252 MiB to the Q8_0 head. Only single-token top-1 draft proposals use it. Verification uses all 248,320 rows. A LoRA on the output matrix bypasses the compact projection. Changing the head type or proposal set can change output. |
 | Four-position verification | The Volta path groups projections, fuses eligible hyper-connection operations, specializes the indexer and Q8_0 writes, and reduces repeated expert weight reads. The optimized router reduction explicitly preserves the first rounded product and subsequent fused multiply-add order. |
 | Transfers | [Oboro VRAM](../tools/oboro-vram/README.md) pipelines eligible transfers through pinned memory when direct peer access is unavailable. Each GPU retains its own allocations. The bridge does not add hardware peer access or combine CUDA cores into one device. |
 | Checkpoints | Requests with prompt reuse enabled store checkpoints in host memory. The separate RAM prompt cache stays disabled (`--cache-ram 0`). For requests with `cache_prompt` set to `false`, the server can keep up to two target checkpoint payloads on CUDA1, with staging on CUDA0. This needs one slot, two checkpoints, CUDA hooks and enough device memory. Set `THUNDER_SWIFT_SNAP5=0` to disable checkpoint transfers. Disabling VMM or peer copies at build time omits the bridge. |
 
 ## Switching kernel sets
 
-Both templates use `THUNDER_SWIFT_VOLTA=1`. Set the following variables before starting the process. Restart after changing them. The switches leave the template, output head, draft vocabulary and prefix cache policy unchanged.
+Both templates use `THUNDER_SWIFT_VOLTA=1`. Set the following variables before starting the process. Restart after changing them. These settings preserve the chat template and prefix cache policy. Pass the original draft ID file when comparing older kernels.
 
 | Setting | Kernel selection |
 | --- | --- |
-| `swift-512k` defaults | v2.1, including the v12 and v13 work |
+| `swift-512k` defaults | v14 Standard with v13 projection precision |
+| `swift-512k --fast` | v14 Fast with fitted Q8_0 projections and fused input and output kernels |
+| `THUNDER_SWIFT_VOLTA_V22=0` | v2.1 kernels, including v12 and v13. Disables the Fast conversion and embedded draft IDs |
 | `THUNDER_SWIFT_VOLTA_V21=0` | v2.0, including v11 and single-cell recurrent state views |
-| `THUNDER_SWIFT_VOLTA_V2=0` | Original v1.1 Volta paths, overriding both newer selections |
+| `THUNDER_SWIFT_VOLTA_V2=0` | Original v1.1 Volta paths, overriding all newer selections |
 
 The SM70 kernels combine Q/K/V preparation, sparse attention reduction, rotation and gating. The expert path pairs local and shared projections and reuses weight blocks across token positions. These paths check the graph, tensor layouts, memory ranges and consumers before skipping intermediate operations. Unsupported cases use the previous dispatch.
 
 For MTP, the backend can unpack the codes and scales of five Q5_K draft projections into extra GPU storage. It limits this storage to 64 MiB per buffer, leaves at least 320 MiB free at allocation time and falls back when space is tight. The GGUF remains unchanged. Set `THUNDER_SWIFT_PACK13=0` to disable the extra copies.
 
 On ELF builds with the CUDA hook available, the graph can group up to 16 small metadata writes for batches of at most four tokens. It flushes pending writes before overlapping or incompatible operations and synchronizes before leaving the input loop. The single-sequence MTP context reuses one KV metadata slot after the scheduler wait. Pipeline-parallel contexts keep their existing buffers.
+
+## How v14 works
+
+Standard skips score tiles outside the visible range during sparse attention prefill, specializes grouped Q6_K expert down projections and uses a compact QSA kernel. During eligible single-slot MTP-3 decoding the draft can reuse three tokens after a matching ten-token suffix in the last 8,192 positions. The compact draft can rank blocks using the top two bits of Q8 codes, then reconstruct selected Q8 rows for scoring. The verifier retains the entire target vocabulary. A different draft can change output even with fixed sampling settings.
+
+Fast adds conversion of 130 F16 matrices across backbone layers 0–39 when the shape, CUDA buffer and model match. A Q8_0 block starts with the GGML reference codes. Up to two rounds fit the scale and round the codes again. A round is kept only when it reduces squared error. The output head keeps its existing Q8_0 conversion. The MTP layer, experts and projector are excluded from this fitting step.
+
+The loader accepts already converted Q8_0 tensors without requantizing them. Switching to Standard cannot recover F16 weights from a Q8_0 file. To compare profiles at the original precision, use the same original F16-containing GGUF for both runs. A compatible `qwen4exp` file can declare `thunderllm.swift.profile` as `v14-fast` and supply `thunderllm.swift.draft_ids` as 120,864 strictly increasing INT32 IDs, starting with zero. These IDs are used only for eligible compact MTP proposals.
+
+| Measurement | v13 | Standard | Fast |
+| --- | ---: | ---: | ---: |
+| Decode with Russian guidance, tok/s | 231.54 | 247.02 | 268.58 |
+| Original template, tok/s | 227.66 | 239.79 | 269.84 |
+| Cold prefill at 56,524 tokens, tok/s | 1,946.97 | 2,667.01 | 2,651.27 |
+| Graded responses | 53/54 | 53/54 | 54/54 |
+
+[Archived V100 results and limitations](benchmarks/swift-volta-v14.md) · [Per-request data](benchmarks/swift-volta-v14.json)
 
 ## v2.1.0 measurements
 
@@ -107,6 +132,14 @@ With natural stopping, the original template averaged 209.69 tokens/s on 64 requ
 On two longer inputs with the original template, v11 reached 217.49 tokens/s at 19,599 prompt tokens and 193.59 tokens/s at 56,389. Each length was measured once. The configured 524,800-token window was not filled. These numbers measure text generation and exclude vision processing.
 
 ## Reproducing the CUDA checks
+
+For v14, the first two commands below run on the host. The last command requires a shared Linux CUDA build and one idle V100. It compares Q8 projection outputs, QSA selections and grouped Q6_K outputs. The draft comparison reconstructs all rows with diagnostic mode 9. Normal mode 4 deliberately prunes candidates and needs a separate answer-level comparison.
+
+```bash
+c++ -std=c++17 -Iggml/include tests/swift-volta/v22/host.cpp -Lbuild/bin -Wl,-rpath,"$PWD/build/bin" -lggml-base -o build/swift-v14-host
+build/swift-v14-host
+CUDA_VISIBLE_DEVICES=0 bash tests/swift-volta/v22/compare.sh build/bin
+```
 
 The model name and preset checks also run on a POSIX host without a GPU.
 

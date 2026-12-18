@@ -39,3 +39,16 @@ static inline const char * swift_cuda_v21_setting(const char * name, const char 
     }
     return swift_cuda_v2_setting(name, preset);
 }
+
+// v14 uses the v2.1 paths. Only the Fast profile changes projection precision.
+static inline const char * swift_cuda_v22_setting(const char * name, const char * preset, bool fast = false) {
+    const char * enabled = std::getenv("THUNDER_SWIFT_VOLTA_V22");
+    if (enabled && std::strcmp(enabled, "0") == 0) {
+        return nullptr;
+    }
+    const char * mode = std::getenv("THUNDER_SWIFT_FAST");
+    if (fast && (!mode || std::strcmp(mode, "1") != 0)) {
+        return nullptr;
+    }
+    return swift_cuda_v21_setting(name, preset);
+}
