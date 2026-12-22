@@ -129,6 +129,12 @@ std::vector<llama_token> common_sampler_reject_core(
 
 bool common_sampler_can_sparse_reject(const struct common_sampler * gsmpl);
 
+// Checked MTP verification. The returned modifier belongs to the sampler.
+bool swift_budget17_eligible(const common_sampler * smpl);
+bool swift_budget17_safe(const common_sampler * smpl, const llama_tokens & draft);
+llama_sampler * swift17_penalties(const common_sampler * smpl);
+llama_sampler * swift18_soft(const common_sampler * smpl, const llama_vocab * vocab, float & upper);
+
 
 
 int32_t common_sampler_sparse_k(const struct common_sampler * gsmpl);

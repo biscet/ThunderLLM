@@ -4,6 +4,7 @@
 #include "llama-memory-recurrent.h"
 #include "llama-ple-reader.h"
 #include "llama-qsa.h"
+#include "llama-swift.h"
 
 #include "ggml-alloc.h"
 
@@ -871,7 +872,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_embd = cur;
 
     // The ring consumes a single top-1 proposal. Verification always uses the full head.
-    const auto & draft = head.swift_draft;
+    const auto &  draft = head.swift_draft;
+    ggml_tensor * compact_top1 = nullptr;
     if (draft.weight && draft_ring && !draft_ring_ptop && n_tokens == 1 && cur->ne[1] == 1 &&
             ggml_is_matrix(cur) && cur->ne[0] == draft.weight->ne[0] &&
             std::none_of(loras->begin(), loras->end(), [&](const auto & lora) {
@@ -879,27 +881,41 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             })) {
         auto * logits = ggml_mul_mat(ctx0, draft.weight, cur);
         prec_policy.apply(logits, head.output);
-        auto * rows = ggml_reshape_2d(ctx0, logits, 1, draft.weight->ne[1]);
-        auto * dense = ggml_set_rows(ctx0, ggml_dup(ctx0, draft.mask), rows, draft.ids);
-        cur = ggml_reshape_2d(ctx0, dense, head.output->ne[1], 1);
+        static const bool compact16 = [] {
+            const char * flag = std::getenv("THUNDER_SWIFT_COMPACT16");
+            return flag && std::strcmp(flag, "1") == 0 && llama_swift_v22_enabled() &&
+                   llama_swift_v21_enabled("THUNDER_SWIFT_TOP1");
+        }();
+        if (compact16 && cparams.logits_topk_only && cparams.logits_topk == 0 && samplers.empty() &&
+                cparams.n_seq_max == 1 && draft.weight->ne[1] == 120864 && draft.ids->type == GGML_TYPE_I32 &&
+                ggml_is_vector(draft.ids) && ggml_is_contiguous(draft.ids)) {
+            // Strictly increasing IDs starting at zero preserve the full
+            // head's tie order, including a row consisting only of -inf.
+            ggml_set_name(logits, "swift16_compact_logits");
+            auto * col   = ggml_top_k(ctx0, logits, 1);
+            auto * table = ggml_reshape_2d(ctx0, draft.ids, 1, draft.weight->ne[1]);
+            compact_top1 = ggml_get_rows(ctx0, table, col);
+        } else {
+            auto * rows  = ggml_reshape_2d(ctx0, logits, 1, draft.weight->ne[1]);
+            auto * dense = ggml_set_rows(ctx0, ggml_dup(ctx0, draft.mask), rows, draft.ids);
+            cur = ggml_reshape_2d(ctx0, dense, head.output->ne[1], 1);
+        }
     } else {
         cur = build_lora_mm(head.output, cur, head.output_s);
     }
-    cb(cur, "result_output", -1);
-    res->t_logits = cur;
-
-    ggml_build_forward_expand(gf, cur);
-
-
-
-
-
+    if (compact_top1) {
+        res->t_logits = nullptr;
+    } else {
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+        ggml_build_forward_expand(gf, cur);
+    }
 
     if (draft_ring) {
         const int64_t n_rows = cur->ne[1];
         GGML_ASSERT(n_rows <= t_draft_ring->ne[0]);
 
-        ggml_tensor * top1 = nullptr;
+        ggml_tensor * top1 = compact_top1;
         if (draft_ring_ptop) {
 
 
@@ -912,7 +928,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             ggml_build_forward_expand(gf, ptop);
 
             top1 = ggml_cont(ctx0, ggml_view_2d(ctx0, ids10, 1, n_rows, ids10->nb[1], 0));
-        } else {
+        } else if (!top1) {
             top1 = ggml_top_k(ctx0, cur, 1);
         }
         cb(top1, "draft_top1", -1);

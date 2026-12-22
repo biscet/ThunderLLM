@@ -503,6 +503,7 @@ static void top_k_bitonic_cuda(ggml_cuda_pool & pool,
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static constexpr int SWIFT_TOP1_COLS    = 248320;
+static constexpr int SWIFT_COMPACT_COLS = 120864;
 static constexpr int SWIFT_TOP1_THREADS = 256;
 static constexpr int SWIFT_TOP1_TILE    = 2 * SWIFT_TOP1_THREADS;
 static constexpr int SWIFT_TOP1_BLOCKS  = SWIFT_TOP1_COLS / SWIFT_TOP1_TILE;
@@ -528,12 +529,14 @@ static __device__ __forceinline__ swift_top1_pair swift_top1_warp(swift_top1_pai
     return best;
 }
 
-// Pass one covers 485 complete tiles of 512 logits. Pass two retains the
-// original column indices when comparing the 485 winners, including ties.
-template <bool FINAL>
+// The compact projection ends in a partial tile. Preserve the original
+// column indices when comparing tile winners, including ties.
+template <bool FINAL, int COLS = SWIFT_TOP1_COLS>
 static __global__ void swift_top1_reduce(const float * __restrict__ src,
                                          swift_top1_pair * __restrict__ partial,
                                          int * __restrict__ dst) {
+    constexpr int blocks = (COLS + SWIFT_TOP1_TILE - 1) / SWIFT_TOP1_TILE;
+    static_assert(blocks <= SWIFT_TOP1_TILE, "partial maxima must fit one tile");
     constexpr int              nwarps = SWIFT_TOP1_THREADS / WARP_SIZE;
     __shared__ swift_top1_pair winners[nwarps];
     const int                  tid  = threadIdx.x;
@@ -545,10 +548,10 @@ static __global__ void swift_top1_reduce(const float * __restrict__ src,
     for (int j = 0; j < 2; ++j) {
         const int idx = blockIdx.x * SWIFT_TOP1_TILE + tid + j * SWIFT_TOP1_THREADS;
         if (FINAL) {
-            if (idx < SWIFT_TOP1_BLOCKS) {
+            if (idx < blocks) {
                 best = swift_top1_best(best, partial[idx]);
             }
-        } else {
+        } else if (COLS % SWIFT_TOP1_TILE == 0 || idx < COLS) {
             const float v = src[idx];
             // Match top_k_bitonic_chunk, including all-NaN and all-(-inf) rows.
             best          = swift_top1_best(best, { isnan(v) ? -INFINITY : v, idx });
@@ -817,6 +820,30 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int device = ggml_cuda_get_device();
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (nrows == 1 && ncols == SWIFT_COMPACT_COLS && k == 1 &&
+        ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VOLTA &&
+        std::strcmp(src0->name, "swift16_compact_logits") == 0) {
+        static const bool enabled = [] {
+            const char * flag = swift_cuda_v22_setting("THUNDER_SWIFT_COMPACT16", nullptr);
+            const char * top1 = swift_cuda_v22_setting("THUNDER_SWIFT_TOP1", "1");
+            return flag && std::strcmp(flag, "1") == 0 && top1 && std::strcmp(top1, "1") == 0;
+        }();
+        if (enabled) {
+            constexpr int blocks = (SWIFT_COMPACT_COLS + SWIFT_TOP1_TILE - 1) / SWIFT_TOP1_TILE;
+            ggml_cuda_pool_alloc<swift_top1_pair> partial(pool, blocks);
+            swift_top1_reduce<false, SWIFT_COMPACT_COLS>
+                <<<blocks, SWIFT_TOP1_THREADS, 0, stream>>>(src0_d, partial.get(), dst_d);
+            swift_top1_reduce<true, SWIFT_COMPACT_COLS>
+                <<<1, SWIFT_TOP1_THREADS, 0, stream>>>(src0_d, partial.get(), dst_d);
+            CUDA_CHECK(cudaGetLastError());
+            static const bool announced = [] {
+                GGML_LOG_WARN("Swift compact16: two-pass SM70 top-1 active\n");
+                return true;
+            }();
+            GGML_UNUSED(announced);
+            return;
+        }
+    }
     if (nrows == 1 && ncols == SWIFT_TOP1_COLS && k == 1) {
         // Read once per process, before any CUDA graph captures this path.
         static const bool enabled = []() {

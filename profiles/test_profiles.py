@@ -87,6 +87,51 @@ class FastLoraTests(unittest.TestCase):
             self.assertEqual(env['CUDA_VISIBLE_DEVICES'], 'main,aux')
 
 
+    def test_external_mtp(self):
+        def plan(*extra):
+            return json.loads(subprocess.check_output([sys.executable, *self.argv, *extra], text=True))
+
+        draft = self.lora.with_name('draft file.gguf')
+        draft.write_bytes(struct.pack('<4sIQQ', b'GGUF', 3, 22, 2) + bytes(1024))
+        ids = self.lora.with_name('ids')
+        ids.write_bytes(struct.pack('<120864i', *range(120864)))
+        stock = plan()
+        tuned = plan('--mtp-gguf', str(draft))
+        optimized = plan('--mtp-gguf', str(draft), '--optimize-mtp')
+        self.assertEqual(tuned['command'], stock['command'])
+        self.assertEqual(optimized['command'], stock['command'])
+        self.assertEqual(tuned['environment_overrides'],
+                         dict(stock['environment_overrides'], THUNDER_SWIFT_MTP_GGUF=str(draft.resolve())))
+        with_builtin = plan('--optimize-mtp')['environment_overrides']
+        self.assertNotIn('THUNDER_SWIFT_MTP_GGUF', with_builtin)
+        for key in launch.SWIFT_OPTIMIZATIONS:
+            self.assertEqual(optimized['environment_overrides']['THUNDER_SWIFT_' + key], '1')
+            self.assertEqual(with_builtin['THUNDER_SWIFT_' + key], '1')
+            self.assertNotIn('THUNDER_SWIFT_' + key, tuned['environment_overrides'])
+
+    def test_mtp_guards(self):
+        def reject(message, argv):
+            result = subprocess.run([sys.executable, *argv], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
+
+        args = ['--mtp-gguf', str(self.lora)]
+        reject('--draft-ids', [*self.argv[:-4], *args])
+        reject('Standard', [*self.argv, *args, '--fast'])
+        reject('Standard', [*self.argv, '--fast', '--optimize-mtp'])
+        reject('120864', [*self.argv, *args])
+        ids = self.lora.with_name('ids')
+        ids.write_bytes(bytes(120864 * 4))
+        reject('increasing', [*self.argv, *args])
+        ids.write_bytes(struct.pack('<120864i', *range(120864)))
+        reject('22 dense', [*self.argv, *args])
+        reject('only one', [*self.argv, *args, *args])
+        self.lora.write_bytes(b'version https://git-lfs.github.com/spec/v1\n')
+        reject('Git LFS', [*self.argv, *args])
+        with patch.dict(os.environ, {'THUNDER_SWIFT_VOLTA_V22': '0'}):
+            reject('THUNDER_SWIFT_VOLTA_V22', [*self.argv, '--optimize-mtp'])
+
+
 class ProfileTests(unittest.TestCase):
     def test_plans_from_normal_entry_point(self):
         with tempfile.TemporaryDirectory() as work:

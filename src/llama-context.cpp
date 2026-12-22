@@ -1565,6 +1565,15 @@ float * llama_context::get_logits_ith(int32_t i) {
     }
 }
 
+// Borrow the server's probe only during synchronous target extraction.
+// No user data, token pointers or callbacks survive that call.
+static thread_local swift17_check swift17_probe = nullptr;
+static thread_local void *        swift17_user  = nullptr;
+
+void swift17_set_probe(swift17_check fn, void * user) {
+    swift17_probe = fn;
+    swift17_user  = user;
+}
 bool llama_context::try_checked_topk(int32_t k) {
     if (model.arch != LLM_ARCH_QWEN4EXP || model.split_mode() != LLAMA_SPLIT_MODE_NONE ||
             cparams.n_seq_max != 1 || cparams.logits_topk_only || model.devices.empty() ||
@@ -4017,6 +4026,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 if (!llama_topk_row_is_unique(topk_logits.data + row*count, count, checked_topk, sums[row])) {
                     logits_full = true;
                     break;
+                }
+            }
+            if (!logits_full && swift17_probe) {
+                // Prefix penalties are ordered by input token. The generic
+                // output_reorder() may permute rows *after* this callback.
+                const auto & order   = balloc->get_out_ids();
+                bool         ordered = order.size() == size_t(n_outputs);
+                for (int32_t i = 0; ordered && i < n_outputs; ++i) {
+                    ordered = order[i] == i;
+                }
+                if (!ordered || !swift17_probe(swift17_user, topk_logits.data, topk_ids.data, count, n_outputs)) {
+                    logits_full = true;  // reuse the original full-logit fallback
                 }
             }
         }

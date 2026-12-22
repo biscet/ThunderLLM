@@ -3885,6 +3885,64 @@ struct common_speculative_impl_draft_mtp_v100 : public common_speculative_impl {
         return true;
     }
 
+    // Sample-and-match can copy a three-token draft from the current prefix.
+    // The last sampled token is not yet in hist. Prefer the longest match,
+    // keeping the nearest match on ties. Do not retain state across rewinds.
+    static int swift15_source(const llama_tokens & hist, llama_token last) {
+        constexpr int min_len = 24, max_len = 64, lookback = 8192;
+        const int n = int(hist.size());
+        if (last < 0 || n < min_len + 3) {
+            return -1;
+        }
+        const int stop = std::max(min_len - 1, n - lookback);
+        int score = min_len - 1, source = -1;
+        for (int end = n - 4; end >= stop && score <= end; --end) {
+            if (hist[end] != last || hist[end - 1] != hist[n - 1]) {
+                continue;
+            }
+            if (std::memcmp(hist.data() + end - score, hist.data() + n - score, size_t(score) * sizeof(llama_token)) ||
+                    hist[end + 1] < 0 || hist[end + 2] < 0 || hist[end + 3] < 0) {
+                continue;
+            }
+            source = end + 1;
+            ++score;
+            while (score < max_len && score <= end && hist[end - score] == hist[n - score]) {
+                ++score;
+            }
+            if (score == max_len) {
+                break;
+            }
+        }
+        return source;
+    }
+
+    bool swift15_offer(common_speculative_draft_params_vec & dparams) {
+        static const bool enabled = [] {
+            const char * flag = std::getenv("THUNDER_SWIFT_LOOKUP15");
+            return flag && std::strcmp(flag, "1") == 0 && llama_swift_v22_enabled();
+        }();
+        if (!enabled || n_seq != 1 || dparams.size() != 1 || n_max != 3 || !reuse_accepted || !topk_device ||
+            !ring_mode || params.probabilistic || params.p_min > 0.f || params.n_min > 3 || chain_heads ||
+            is_mem_shared || n_mtp_layers != 1) {
+            return false;
+        }
+        auto & dp = dparams.front();
+        // A positive-temperature target supplies an empty q buffer even when
+        // the MTP ring is greedy. Never replace a probabilistic draft.
+        if (!dp.drafting || dp.n_max < 3 || !dp.prompt || !dp.result || !dp.result->empty() ||
+            dp.use_rejection || !(dp.temp > 0.f) || !dp.result_q || !dp.result_q->empty() ||
+            dp.pos0 < 0 || size_t(dp.pos0) != dp.prompt->size()) {
+            return false;
+        }
+        const int start = swift15_source(*dp.prompt, dp.id_last);
+        if (start < 0) {
+            return false;
+        }
+        dp.result->assign(dp.prompt->begin() + start, dp.prompt->begin() + start + 3);
+        dp.result_q = nullptr; // Same sample-and-match contract as the greedy ring.
+        return true;
+    }
+
     // Re-propose three tokens already present in this slot's *current*
     // accepted prefix. No history table or state survives the call. A
     // rollback or a prefix-cache restore is reflected in dp.prompt itself.
@@ -3946,7 +4004,7 @@ struct common_speculative_impl_draft_mtp_v100 : public common_speculative_impl {
         // h_sink or KV state. The same four target rows go to process()
         // for MTP KV catch-up; accept() retains/captures the correct hidden
         // row and server_slot::mem.seq_rm still removes rejected KV rows.
-        if (swift_match14(dparams)) {
+        if (swift15_offer(dparams) || swift_match14(dparams)) {
             return;
         }
         auto & ctx_dft = params.ctx_dft;

@@ -1,47 +1,47 @@
-#include "src/llama-model.h"
-#include "src/llama-checked-topk.h"
-#include <numeric>
-#include "server-fast-top1.h"
-#include <cstdlib>
-#include <cstring>
 #include "server-context.h"
-#include <atomic>
-#include <thread>
-#include "base64.hpp"
-#include "server-chat.h"
-#include "server-common.h"
-#include "server-decision.h"
-#include "server-http.h"
-#include "server-task.h"
-#include "server-queue.h"
-#include "server-realtime.h"
-#include "server-schema.h"
-#include "server-slot-sched.h"
-#include "server-stream.h"
 
+#include "base64.hpp"
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
 #include "ggml-backend.h"
 #include "llama.h"
 #include "log.h"
-#include "sampling.h"
-#include "speculative.h"
-#include "speculative.h"
-#include "mtmd.h"
 #include "mtmd-helper.h"
-#include "base64.hpp"
+#include "mtmd.h"
+#include "sampling.h"
+#include "server-chat.h"
+#include "server-common.h"
+#include "server-decision.h"
+#include "server-fast-top1.h"
+#include "server-http.h"
+#include "server-queue.h"
+#include "server-realtime.h"
+#include "server-schema.h"
+#include "server-slot-sched.h"
+#include "server-stream.h"
+#include "server-task.h"
+#include "speculative.h"
+#include "src/llama-checked-topk.h"
+#include "src/llama-model.h"
+#include "src/llama-swift.h"
 
 #include <algorithm>
-#include <cstddef>
+#include <atomic>
 #include <cinttypes>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
-#include <memory>
 #include <filesystem>
-#include <random>
-#include <utility>
 #include <fstream>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <thread>
+#include <utility>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -77,6 +77,109 @@ static common_speculative_output_limits server_output_limits(const common_params
 }
 
 constexpr int CHECKPOINT_KEEP_NEWEST = 8;
+
+// Verify that excluded logits cannot enter top-k after a score modifier.
+struct swift17_round {
+    llama_sampler *      modifier;
+    const llama_tokens * proposed;
+    int                  k;
+    float                upper = 0.f;
+
+    static bool valid(void * cookie, const float * scores, const int32_t * ids, int width, int rows) {
+        auto & round = *static_cast<swift17_round *>(cookie);
+        if (!round.modifier || width != 64 || rows < 2 || rows > 4 || rows != int(round.proposed->size()) + 1 ||
+            round.k < 1 || round.k >= 64) {
+            return false;
+        }
+        // A later row is reachable only if all previous proposed IDs matched.
+        // Clone only the score modifier, leaving the live sampler and RNG alone.
+        std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> probe(llama_sampler_clone(round.modifier),
+                                                                            &llama_sampler_free);
+        if (!probe) {
+            return false;
+        }
+        for (int r = 0; r < rows; r++, scores += 64, ids += 64) {
+            llama_token_data buf[64];
+            for (int j = 0; j < 64; j++) {
+                buf[j] = { ids[j], scores[j], 0.f };
+            }
+            llama_token_data_array a = { buf, 64, -1, false };
+            llama_sampler_apply(probe.get(), &a);
+            if (a.size != 64 || a.data != buf || !std::isnormal(scores[63])) {
+                return false;
+            }
+            for (int j = 0; j < 64; j++) {
+                if (!std::isfinite(buf[j].logit) || buf[j].logit > scores[j] + round.upper) {
+                    return false;
+                }
+            }
+            std::sort(buf, buf + 64, [](const auto & a, const auto & b) { return a.logit > b.logit; });
+            // Nonnegative penalties never raise any raw score. A finite,
+            // unique bias adds at most upper. Strictly beat that bound for
+            // every discarded ID, require no ties through the top-k cutoff.
+            if (!(buf[round.k - 1].logit > scores[63] + round.upper)) {
+                return false;
+            }
+            for (int j = 0; j < round.k; j++) {
+                if (!(buf[j].logit > buf[j + 1].logit)) {
+                    return false;
+                }
+            }
+            if (r + 1 < rows) {
+                llama_sampler_accept(probe.get(), (*round.proposed)[r]);
+            }
+        }
+        return true;
+    }
+
+    struct scope {
+        scope(swift17_round & r) {
+            if (r.modifier) {
+                swift17_set_probe(valid, &r);
+            }
+            active = r.modifier != nullptr;
+        }
+
+        ~scope() {
+            if (active) {
+                swift17_set_probe(nullptr, nullptr);
+            }
+        }
+
+        bool active;
+    };
+};
+
+// Re-sort after applying modifiers. Keep the live sampler and RNG for the final draw.
+static llama_tokens swift_checked_sample(common_sampler *             smpl,
+                                         llama_context *              ctx,
+                                         const std::vector<int32_t> & idxs,
+                                         const llama_tokens &         draft) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1);
+    const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    llama_tokens result;
+    result.reserve(idxs.size());
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        const llama_token * ids    = nullptr;
+        const float *       logits = nullptr;
+        const int32_t       n      = llama_get_logits_topk_ith(ctx, idxs[i], &ids, &logits);
+        GGML_ASSERT(n == 64);
+        llama_token_data row[64];
+        for (int j = 0; j < n; ++j) {
+            row[j] = llama_token_data{ ids[j], logits[j], 0.0f };
+        }
+        llama_token_data_array candidates = { row, size_t(n), -1, false };
+        llama_sampler_apply(common_sampler_get(smpl), &candidates);
+        GGML_ASSERT(candidates.selected >= 0 && size_t(candidates.selected) < candidates.size);
+        const llama_token id = candidates.data[candidates.selected].id;
+        common_sampler_accept(smpl, id, true);
+        result.push_back(id);
+        if (i == draft.size() || id != draft[i] || (i + 1 < draft.size() && llama_vocab_is_eog(vocab, id))) {
+            break;
+        }
+    }
+    return result;
+}
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
@@ -424,6 +527,10 @@ struct server_slot {
 
     bool spec_greedy_topk = false;
     bool spec_checked_topk = false;
+    bool         spec_checked_bans17 = false;
+    bool         spec_budget17       = false;
+    bool         spec_pen17          = false;
+    bool         spec_soft18         = false;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -562,6 +669,10 @@ struct server_slot {
         spec_use_rejection = false;
         spec_greedy_topk = false;
         spec_checked_topk = false;
+        spec_checked_bans17 = false;
+        spec_budget17       = false;
+        spec_pen17          = false;
+        spec_soft18         = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -2476,22 +2587,79 @@ private:
                     k = common_sampler_greedy_topk_k(slot.smpl.get());
                 }
                 const auto & sampling = task.params.sampling;
+                slot.spec_checked_bans17 = false;
+                slot.spec_budget17       = false;
+                slot.spec_pen17          = false;
+                slot.spec_soft18         = false;
+                const bool has_penalty17 =
+                    sampling.penalty_repeat != 1.f || sampling.penalty_freq != 0.f || sampling.penalty_present != 0.f;
+
+                const auto check_width = [&] {
+                    if (has_penalty17) {
+                        static const bool enabled = [] {
+                            const char * f = std::getenv("THUNDER_SWIFT_PEN17");
+                            return llama_swift_v22_enabled() && f && !std::strcmp(f, "1");
+                        }();
+                        slot.spec_pen17 = enabled && slots.size() == 1 && swift17_penalties(slot.smpl.get()) &&
+                                          llama_try_checked_topk(ctx_tgt, sampling.top_k);
+                        return slot.spec_pen17;
+                    }
+                    const int32_t width = common_sampler_sparse_k(slot.smpl.get());
+                    if (width == sampling.top_k) {
+                        return llama_try_checked_topk(ctx_tgt, width);
+                    }
+                    if (width == 0 && slots.size() == 1 && !sampling.logit_bias.empty()) {
+                        static const bool allow_soft = [] {
+                            const char * flag = std::getenv("THUNDER_SWIFT_SOFT18");
+                            return llama_swift_v22_enabled() && flag && !std::strcmp(flag, "1");
+                        }();
+                        float upper = 0.f;
+                        slot.spec_soft18 =
+                            allow_soft &&
+                            swift18_soft(slot.smpl.get(), llama_model_get_vocab(llama_get_model(ctx_tgt)), upper) &&
+                            llama_try_checked_topk(ctx_tgt, sampling.top_k);
+                        if (slot.spec_soft18) {
+                            return true;
+                        }
+                    }
+
+                    static const bool budget_enabled = [] {
+                        const char * flag = std::getenv("THUNDER_SWIFT_BUDGET17");
+                        return llama_swift_v22_enabled() && flag && !std::strcmp(flag, "1");
+                    }();
+                    // Reserve the graph once on launch. Raw rows stay available
+                    // for prefill, uncertain rounds and all non-MTP batches.
+                    if (budget_enabled && slots.size() == 1 && width == 0 && swift_budget17_eligible(slot.smpl.get())) {
+                        slot.spec_budget17 = llama_try_checked_topk(ctx_tgt, sampling.top_k);
+                        return slot.spec_budget17;
+                    }
+                    // common_sampler_sparse_k rejects soft biases, grammar, reasoning
+                    // budgets, prob reports, and any unsupported sampler chain.
+                    // Keep the original penalty and replay guards below as well.
+                    static const bool enabled = [] {
+                        const char * flag = std::getenv("THUNDER_SWIFT_BANS17");
+                        return llama_swift_v22_enabled() && flag && !std::strcmp(flag, "1");
+                    }();
+                    slot.spec_checked_bans17 =
+                        enabled && width > sampling.top_k && width < 64 && llama_try_checked_topk(ctx_tgt, width);
+                    return slot.spec_checked_bans17;
+                };
                 // Replaying a checkpoint or a probabilistic draft can require the complete distribution.
-                slot.spec_checked_topk = k == 0 && spec && spec_mtp_draft && !slot.spec_use_rejection &&
+                slot.spec_checked_topk =
+                    k == 0 && spec && spec_mtp_draft && !slot.spec_use_rejection &&
                     (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
                     !params_base.speculative.draft.probabilistic &&
-                    std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), [](auto type) {
-                        return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
-                    }) &&
+                    std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                                [](auto type) {
+                                    return type == COMMON_SPECULATIVE_TYPE_NONE ||
+                                           type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                                }) &&
                     ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
                     (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                        common_speculative_n_max(spec.get()) <= (int32_t) llama_n_rs_seq(ctx_tgt)) &&
+                     common_speculative_n_max(spec.get()) <= (int32_t) llama_n_rs_seq(ctx_tgt)) &&
                     params_base.n_parallel == 1 && !use_backend_sampling && !need_pre_sample_logits &&
-                    sampling.top_k > 0 && sampling.temp > 0.0f && sampling.penalty_repeat == 1.0f &&
-                    sampling.penalty_freq == 0.0f && sampling.penalty_present == 0.0f &&
-                    common_speculative_get_synth_probs(spec.get()).empty() &&
-                    common_sampler_sparse_k(slot.smpl.get()) == sampling.top_k &&
-                    llama_try_checked_topk(ctx_tgt, sampling.top_k);
+                    sampling.top_k > 0 && sampling.temp > 0.0f &&
+                    common_speculative_get_synth_probs(spec.get()).empty() && check_width();
                 if (!slot.spec_checked_topk) {
                     llama_set_logits_topk(ctx_tgt, k);
                 }
@@ -5433,21 +5601,59 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        if (slots.size() == 1 && slots.front().spec_budget17) {
+            auto & slot            = slots.front();
+            slot.spec_checked_topk = slot.state == SLOT_STATE_GENERATING && slot.task && has_output && off == 0 &&
+                                     !slot.spec_is_replay && !slot.spec_draft.empty() &&
+                                     size_t(batch.view.size()) == slot.spec_draft.size() + 1 &&
+                                     slot.spec_i_batch.size() == slot.spec_draft.size() + 1 &&
+                                     swift_budget17_safe(slot.smpl.get(), slot.spec_draft) &&
+                                     llama_try_checked_topk(ctx_tgt, slot.task->params.sampling.top_k);
+            if (!slot.spec_checked_topk) {
+                llama_set_logits_topk(ctx_tgt, 0);
+            }
+        }
+
+        swift17_round check17{};
+        if (slots.size() == 1 && (slots.front().spec_pen17 || slots.front().spec_soft18)) {
+            auto & slot  = slots.front();
+            bool   valid = slot.state == SLOT_STATE_GENERATING && slot.task && has_output && off == 0 &&
+                           !slot.spec_is_replay && !slot.spec_draft.empty() && slot.spec_draft.size() <= 3 &&
+                           size_t(batch.view.size()) == slot.spec_draft.size() + 1 &&
+                           slot.spec_i_batch.size() == slot.spec_draft.size() + 1;
+            if (valid) {
+                for (int j = 0; j < batch.view.size(); ++j) {
+                    if (slot.spec_i_batch[j] != j || !batch.tokens[j].output || batch.tokens[j].id_slot != slot.id ||
+                        (j && batch.tokens[j].token != slot.spec_draft[j - 1])) {
+                        valid = false;
+                    }
+                }
+            }
+            float  upper = 0.f;
+            auto * p = !valid ? nullptr :
+                       slot.spec_soft18 ?
+                                swift18_soft(slot.smpl.get(), llama_model_get_vocab(llama_get_model(ctx_tgt)), upper) :
+                                swift17_penalties(slot.smpl.get());
+            slot.spec_checked_topk = p && llama_try_checked_topk(ctx_tgt, slot.task->params.sampling.top_k);
+            if (slot.spec_checked_topk) {
+                check17 = { p, &slot.spec_draft, slot.task->params.sampling.top_k, upper };
+            } else {
+                llama_set_logits_topk(ctx_tgt, 0);
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         // with speculative decoding the target is synchronized after the draft injection below,
         // so that the injection is enqueued behind the target on the device instead of after it on the host
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            swift17_round::scope probe17(check17);
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output && !spec) {
                 llama_synchronize(ctx_tgt);
             }
         });
-
-
-
-
 
         if (ret == 0) {
             static bool logged_prefill = false;
@@ -5780,12 +5986,48 @@ private:
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (use_rejection_dflash) {
-                    accepted = common_sampler_reject_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_draft_q_dflash);
+                    accepted = common_sampler_reject_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q_dflash);
                 } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                } else if (slot.spec_checked_topk && slot.spec_soft18 && llama_has_checked_topk(slot.ctx_tgt)) {
+                    static const bool mark = []() {
+                        LOG_WRN("Swift soft18: checked top-k with finite biases active\n");
+                        return true;
+                    }();
+                    (void) mark;
+                    accepted = swift_checked_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                } else if (slot.spec_checked_topk && slot.spec_pen17 && llama_has_checked_topk(slot.ctx_tgt)) {
+                    static const bool advertised = []() {
+                        LOG_WRN("Swift pen17: checked top-k with penalties active\n");
+                        return true;
+                    }();
+                    (void) advertised;
+                    accepted = swift_checked_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                } else if (slot.spec_checked_topk && slot.spec_checked_bans17 && llama_has_checked_topk(slot.ctx_tgt)) {
+                    static const bool notice = [] {
+                        LOG_WRN("Swift bans17: checked top-k with hard token bans active\n");
+                        return true;
+                    }();
+                    (void) notice;
+                    accepted = swift_checked_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (slot.spec_greedy_topk || (slot.spec_checked_topk && llama_has_checked_topk(slot.ctx_tgt))) {
+                    if (slot.spec_budget17) {
+                        if (slot.task->params.sampling.grammar_lazy) {
+                            static const bool lazy = [] {
+                                LOG_WRN(
+                                    "Swift budget17: checked top-k with lazy grammar suppressed by reasoning active\n");
+                                return true;
+                            }();
+                            (void) lazy;
+                        }
+                        static const bool notice = [] {
+                            LOG_WRN("Swift budget17: checked top-k in a passthrough budget round active\n");
+                            return true;
+                        }();
+                        (void) notice;
+                    }
                     // This helper still runs the original sampler chain, including its RNG.
                     accepted = common_sampler_greedy_topk_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else {

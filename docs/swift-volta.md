@@ -2,6 +2,43 @@
 
 The `swift-512k` profile runs a two-shard Swift-Qwen4-35B-A3B GGUF with MTP on a 32 GiB V100. A second GPU hosts the vision projector and, when possible, prompt checkpoints. The per-layer embedding table (PLE) stays in pinned host memory. The tested auxiliary device was an RTX 3060. The profile uses a single slot and binds to loopback.
 
+## Upgrading to v2.3.0
+
+Rebuild the server and its shared libraries from the same tag. Keep the two original model shards and the vision projector. The Standard and Fast commands below still work. Both new options are **launcher** arguments for `profiles/launch.py swift-512k`. An older server can ignore their environment settings.
+
+| Standard mode | Arguments after the model and projector |
+| --- | --- |
+| Built-in draft with prepared IDs | `--draft-ids swift-ids.bin` |
+| Built-in draft with optimized verification | `--draft-ids swift-ids.bin --optimize-mtp` |
+| Separate draft with its own vocabulary | `--mtp-gguf draft.gguf --draft-ids vocab.bin` |
+| Separate draft with optimized verification | `--mtp-gguf draft.gguf --draft-ids vocab.bin --optimize-mtp` |
+
+### External MTP
+
+The supported input is a single GGUF v3 with 22 dense tensors for the Qwen4Exp NextN block and a file of 120,864 strictly increasing little-endian int32 token IDs starting at zero. Use a pair trained for your exact Standard base. The profile checks the header and the ID range. Verify the supplier's checksums before starting. The server checks names, shapes, storage types and offsets against both splits and uses direct I/O. It takes the tokenizer, routed experts, router and indexer from the base. The on-disk files stay unchanged.
+
+Set the variables described under [Build and prepare](#build-and-prepare) and point `DRAFT` and `IDS` at a matching local pair. A separate draft is optional. This release contains no draft weights.
+
+```bash
+python3 profiles/launch.py swift-512k --server build/bin/llama-server \
+  --devices "$MAIN_GPU,$AUX_GPU" --model "$MODEL" --mmproj "$MMPROJ" \
+  --mtp-gguf "$DRAFT" --draft-ids "$IDS" --optimize-mtp
+```
+
+Check the plan for `THUNDER_SWIFT_FAST=0`, `THUNDER_SWIFT_MTP_GGUF` and `THUNDER_SWIFT_DRAFT_IDS`. Start inside the swap-limited scope shown under [Run](#run) with `--execute`. Inspect the startup log for `loaded 22 external Swift MTP tensors` and `Swift MTP draft rows 120864`. Remove `--optimize-mtp` to disable the new runtime paths. To return to the original draft, also remove `--mtp-gguf` and restore the IDs from `swift_prepare.py`. Restart after each change. Keep Fast and correction LoRAs separate.
+
+### How optimized MTP works
+
+| Switch set by the launcher | Work reduced |
+| --- | --- |
+| `THUNDER_SWIFT_LOOKUP15` | On a matching suffix of 24–64 tokens, offer the next three IDs from the current prefix. Search up to 8,192 positions. Target verification still checks each proposal. |
+| `THUNDER_SWIFT_COMPACT16` | Reduce 120,864 draft scores to one index on SM70 and map it to the full vocabulary ID. |
+| `THUNDER_SWIFT_BANS17` | Retain enough candidates to cover hard token bans before top-k sampling. |
+| `THUNDER_SWIFT_BUDGET17` | Simulate reachable reasoning-budget states on a copy. Use reduced rows only while the budget passes scores through. |
+| `THUNDER_SWIFT_PEN17`, `THUNDER_SWIFT_SOFT18` | Apply an eligible penalty or finite bias to a copy of the best 64 scores. Check the cutoff against a bound on discarded scores before sampling. |
+
+The server keeps the original sampling chain and random generator. Uncertain cutoffs, ties and unsupported sampler combinations use full logits. The flags target single-slot Standard with MTP-3. [Paired results and limits](benchmarks/swift-volta-v23.md) cover a tuned draft together with the runtime changes.
+
 ## Upgrading to v2.2.1
 
 The `swift-512k` launcher accepts one local LoRA with `--fast`. If you have the v2.2.0 server and its matching libraries, update `profiles/launch.py` in that checkout. Its JSON profiles are unchanged. Existing commands without `--lora` work as before. On older builds, rebuild the server and libraries together.

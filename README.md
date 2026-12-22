@@ -4,14 +4,14 @@
 
 Run GGUF models locally on Volta and mixed NVIDIA GPUs. ThunderLLM builds on llama.cpp and includes an OpenAI-compatible HTTP server, a CLI and a quantizer.
 
-## What's new in v2.2.1
+## What's new in v2.3.0
 
 | Swift on Volta | How to use it |
 | --- | --- |
-| [Optional Fast LoRA](docs/swift-volta.md#fast-with-one-lora) | Start `profiles/launch.py swift-512k` with `--fast --lora FILE.gguf` to apply one local correction at scale 1.0. Omit `--lora` to run Fast alone. Standard remains the default. |
-| [Launch checks](docs/swift-volta.md#fast-with-one-lora) | Preview the server command before adding `--execute`. The launcher rejects stacked adapters, Git LFS pointers and overrides that disable Fast. |
-| [Upgrade](docs/swift-volta.md#upgrading-to-v221) | The v2.2.0 server already supports LoRA. Update the launcher to use the new option. No CUDA kernel changes. [Release and downloads](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.1) |
-| [Quality and speed](docs/benchmarks/swift-volta-v14.md#answers-and-reasoning) | The v14 measurements used no correction LoRA. Loading one adds work and may change both the answer and generation speed. |
+| [External MTP](docs/swift-volta.md#external-mtp) | Attach a local draft with `--mtp-gguf draft.gguf --draft-ids vocab.bin`. The loader replaces 22 dense tensors in the draft block in memory. Keep both original Standard shards. |
+| [Faster verification](docs/swift-volta.md#upgrading-to-v230) | Add `--optimize-mtp` to a Standard launch with compact draft IDs. The server can reuse repeated text, select a draft token directly on the V100 and transfer fewer scores for eligible sampling settings. |
+| [Paired V100 runs](docs/benchmarks/swift-volta-v23.md) | With a tuned draft and the new runtime paths, decode rose from **215.34 to 223.75 tokens/s** across 48 Russian prompts and from **151.47 to 220.96** on seven requests with penalties. All 250 comparison pairs matched on the observed output and reasoning checks. |
+| [Upgrade](https://github.com/biscet/ThunderLLM/releases/tag/v2.3.0) | Rebuild the server and libraries together. Both MTP options are opt-in. The release includes the runtime and benchmark data. Supply model weights separately. |
 
 ## What the fork adds
 
@@ -23,6 +23,7 @@ The released Qwen4 tokenizer and chat support incorporate later llama.cpp work. 
 
 | Release | Feature | Details |
 | --- | --- | --- |
+| [v2.2.1](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.1) | [Fast with one local LoRA](docs/swift-volta.md#fast-with-one-lora) | Use `--fast --lora FILE.gguf` to apply one correction at scale 1.0. The profile checks the file and rejects stacked adapters. The v14 measurements used no correction. |
 | [v2.2.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.0) | [Volta v14](docs/swift-volta.md#upgrading-to-v220) | With Russian guidance, Standard decoded **247.02 tokens/s** and reproduced all 79 v13 answers. Fast converted 130 F16 projections to Q8_0 and reached **268.58 tokens/s**. |
 |  | [Cold prefill and MTP](docs/benchmarks/swift-volta-v14.md) | Standard read 56,524 tokens in **21.19 s**, Fast in **21.32 s**. MTP can reuse matching suffixes or shortlist vocabulary blocks. The target checks the full vocabulary. |
 |  | [Answer review](docs/benchmarks/swift-volta-v14.md#answers-and-reasoning) | Fast passed 54/54 automated checks and Standard passed 53/54. A separate review of 24 Russian writing pairs favored Standard in six and Fast in one. |

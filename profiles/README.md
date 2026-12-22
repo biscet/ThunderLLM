@@ -4,6 +4,8 @@ Run the commands below from this directory. They print JSON containing the exact
 
 ## Swift-Qwen4 on Volta
 
+For [Standard MTP](../docs/swift-volta.md#external-mtp), use `--mtp-gguf draft.gguf --draft-ids vocab.bin` to load a matching local draft. The independent `--optimize-mtp` option enables prefix lookup, compact top-1 and checked sampling. It also works with the built-in draft and prepared IDs. Both options require the v2.3.0 server and matching libraries.
+
 The default is v14 Standard. Add `--fast` for fitted Q8_0 projections. Answers and reasoning can change. [Comparison](../docs/benchmarks/swift-volta-v14.md)
 
 For a local correction, use [`--fast --lora FILE.gguf`](../docs/swift-volta.md#fast-with-one-lora). The profile accepts one adapter at scale 1.0. Omit `--lora` for the baseline.

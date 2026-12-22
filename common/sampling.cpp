@@ -2,16 +2,16 @@
 
 #include "common.h"
 #include "fit.h"
+#include "ggml.h"
 #include "log.h"
 #include "reasoning-budget.h"
-
-#include "ggml.h"
 
 #include <algorithm>
 #include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -930,7 +930,10 @@ static int32_t common_sampler_sparse_n_penalized(const struct common_sampler * g
     return 0;
 }
 
-bool common_sampler_can_sparse_reject(const struct common_sampler * gsmpl) {
+static bool swift_budget17_chain(const common_sampler * gsmpl,
+                                 bool                   probe_budget,
+                                 bool                   probe_penalty = false,
+                                 bool                   probe_soft    = false) {
     if (!gsmpl) {
         return false;
     }
@@ -951,7 +954,7 @@ bool common_sampler_can_sparse_reject(const struct common_sampler * gsmpl) {
         return false;
     }
 
-    if (gsmpl->grmr || gsmpl->rbudget) {
+    if (!probe_budget && (gsmpl->grmr || gsmpl->rbudget)) {
         return false;
     }
 
@@ -981,7 +984,7 @@ bool common_sampler_can_sparse_reject(const struct common_sampler * gsmpl) {
         if (name[0] == '?') {
             continue;
         }
-        if (common_sampler_name_is(name, "logit-bias") && gsmpl->n_logit_bans >= 0) {
+        if (common_sampler_name_is(name, "logit-bias") && (probe_soft || gsmpl->n_logit_bans >= 0)) {
             continue;
         }
         if (common_sampler_name_is(name, "penalties")) {
@@ -1006,6 +1009,9 @@ bool common_sampler_can_sparse_reject(const struct common_sampler * gsmpl) {
         return false;
     }
 
+    if (probe_penalty) {
+        return true;
+    }
     const int32_t n_penalized = common_sampler_sparse_n_penalized(gsmpl);
     if (n_penalized < 0) {
         return false;
@@ -1016,6 +1022,131 @@ bool common_sampler_can_sparse_reject(const struct common_sampler * gsmpl) {
         return false;
     }
 
+    return true;
+}
+
+bool common_sampler_can_sparse_reject(const common_sampler * gsmpl) {
+    return swift_budget17_chain(gsmpl, false);
+}
+
+llama_sampler * swift18_soft(const common_sampler * smpl, const llama_vocab * vocab, float & upper) {
+    upper = 0.f;
+    if (!smpl || !vocab || smpl->n_logit_bans != -1 || smpl->params.reasoning_control) {
+        return nullptr;
+    }
+    const auto & p = smpl->params;
+    if (p.top_k < 1 || p.top_k >= 64 || p.logit_bias.empty() || p.logit_bias.size() > 32 || p.penalty_repeat != 1.f ||
+        p.penalty_present != 0.f || p.penalty_freq != 0.f || !swift_budget17_chain(smpl, false, true, true)) {
+        return nullptr;
+    }
+    int32_t n = 0;
+    llama_vocab_get_suppress_tokens(vocab, &n);
+    if (n != 0) {
+        return nullptr;
+    }
+    for (size_t j = 0; j < p.logit_bias.size(); ++j) {
+        const auto & x = p.logit_bias[j];
+        if (!(x.bias >= -100.f && x.bias <= 100.f) || x.token < 0 || x.token >= llama_vocab_n_tokens(vocab)) {
+            return nullptr;
+        }
+        // The dense and shuffled forms of logit-bias handle duplicates differently.
+        for (size_t i = 0; i < j; ++i) {
+            if (p.logit_bias[i].token == x.token) {
+                return nullptr;
+            }
+        }
+        upper = std::max(upper, x.bias);
+    }
+    llama_sampler * bias = nullptr;
+    for (int j = 0; j < llama_sampler_chain_n(smpl->chain); ++j) {
+        auto *       part = llama_sampler_chain_get(smpl->chain, j);
+        const char * name = llama_sampler_name(part);
+        if (name[0] == '?' || common_sampler_name_is(name, "penalties")) {
+            continue;
+        }
+        if (common_sampler_name_is(name, "top-k")) {
+            return bias;
+        }
+        if (!common_sampler_name_is(name, "logit-bias") || bias) {
+            return nullptr;
+        }
+        bias = part;
+    }
+    return nullptr;
+}
+
+llama_sampler * swift17_penalties(const common_sampler * smpl) {
+    if (!smpl || smpl->n_logit_bans != 0 || smpl->params.reasoning_control || smpl->params.top_k >= 64 ||
+        smpl->params.penalty_last_n < 1 || smpl->params.penalty_last_n > 512 ||
+        !swift_budget17_chain(smpl, false, true)) {
+        return nullptr;
+    }
+    const auto & p = smpl->params;
+    if (!(p.penalty_repeat >= 1.f && p.penalty_repeat <= 8.f && p.penalty_present >= 0.f && p.penalty_present <= 16.f &&
+          p.penalty_freq >= 0.f && p.penalty_freq <= 16.f)) {
+        return nullptr;
+    }
+    llama_sampler * penalties = nullptr;
+    for (int i = 0; i < llama_sampler_chain_n(smpl->chain); ++i) {
+        auto *       part = llama_sampler_chain_get(smpl->chain, i);
+        const auto * name = llama_sampler_name(part);
+        if (name[0] == '?') {
+            continue;
+        }
+        if (common_sampler_name_is(name, "top-k")) {
+            return penalties;
+        }
+        if (!common_sampler_name_is(name, "penalties") || penalties) {
+            return nullptr;
+        }
+        penalties = part;
+    }
+    return nullptr;
+}
+
+bool swift_budget17_eligible(const common_sampler * smpl) {
+    if (!smpl || !smpl->rbudget || smpl->params.reasoning_control || (smpl->grmr && !smpl->params.grammar_lazy) ||
+        smpl->n_logit_bans != 0 || smpl->params.penalty_repeat != 1.0f || smpl->params.penalty_present != 0.0f ||
+        smpl->params.penalty_freq != 0.0f || smpl->params.top_k >= 64) {
+        return false;
+    }
+    return swift_budget17_chain(smpl, true);
+}
+
+// Verifier row i can only be reached when every earlier proposed token
+// matched exactly. Simulate all reachable prefix states using only a copy
+// of the budget machine, leaving RNG, grammar and live state untouched.
+// A nonmatching token ends this round. The ordinary accept routine still
+// commits it, including any resulting switch to grammar or forced tokens.
+bool swift_budget17_safe(const common_sampler * smpl, const llama_tokens & draft) {
+    if (!swift_budget17_eligible(smpl) || draft.empty() || draft.size() > 3) {
+        return false;
+    }
+    const auto passthrough = [&](const llama_sampler * p) {
+        const auto state = common_reasoning_budget_get_state(p);
+        if (state == REASONING_BUDGET_FORCING || state == REASONING_BUDGET_WAITING_UTF8) {
+            return false;
+        }
+        // A lazy grammar is suppressed only inside the thinking block.
+        return !smpl->grmr || state == REASONING_BUDGET_COUNTING;
+    };
+    if (!passthrough(smpl->rbudget)) {
+        return false;
+    }
+    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> probe(llama_sampler_clone(smpl->rbudget),
+                                                                        &llama_sampler_free);
+    if (!probe) {
+        return false;
+    }
+    for (const llama_token id : draft) {
+        if (id < 0) {
+            return false;
+        }
+        llama_sampler_accept(probe.get(), id);
+        if (!passthrough(probe.get())) {
+            return false;
+        }
+    }
     return true;
 }
 

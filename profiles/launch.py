@@ -68,6 +68,42 @@ def fast_lora_path(args):
     return str(path)
 
 
+SWIFT_OPTIMIZATIONS = ('LOOKUP15', 'COMPACT16', 'BANS17', 'BUDGET17', 'PEN17', 'SOFT18')
+
+
+def swift_mtp_options(args, overrides):
+    if not (args.mtp_gguf or args.optimize_mtp):
+        return
+    if args.fast:
+        raise ValueError('External and optimized MTP require Standard. Remove --fast.')
+    for key in ('THUNDER_SWIFT_VOLTA_V2', 'THUNDER_SWIFT_VOLTA_V21', 'THUNDER_SWIFT_VOLTA_V22'):
+        if os.environ.get(key) == '0' or (key.endswith('V22') and os.environ.get(key, '1') != '1'):
+            raise ValueError(f'{key} disables the required Swift kernels.')
+    if not args.draft_ids:
+        raise ValueError('Pass the matching compact vocabulary with --draft-ids.')
+    if args.draft_ids.stat().st_size != 120864 * 4:
+        raise ValueError('Expected 120864 int32 entries in --draft-ids.')
+    ids = struct.unpack('<120864i', args.draft_ids.read_bytes())
+    if ids[0] != 0 or ids[-1] >= 248320 or any(x >= y for x, y in zip(ids, ids[1:])):
+        raise ValueError('Invalid draft token IDs. Expected increasing IDs from zero within the target vocabulary.')
+    if args.mtp_gguf:
+        if len(args.mtp_gguf) != 1:
+            raise ValueError('Select only one MTP GGUF.')
+        path = args.mtp_gguf[0]
+        with path.open('rb') as stream:
+            header = stream.read(48)
+        if header.startswith(b'version https://git-lfs.github.com/spec/'):
+            raise ValueError('Fetch the actual MTP GGUF instead of a Git LFS pointer.')
+        if len(header) < 24 or header[:4] != b'GGUF':
+            raise ValueError('Expected an MTP GGUF.')
+        version, tensors, fields = struct.unpack_from('<IQQ', header, 4)
+        if version != 3 or tensors != 22 or not fields or path.stat().st_size < 24 + 24 * tensors + 12 * fields:
+            raise ValueError('Expected a complete GGUF v3 with 22 dense Swift MTP tensors.')
+        overrides['THUNDER_SWIFT_MTP_GGUF'] = str(path)
+    if args.optimize_mtp:
+        overrides.update({'THUNDER_SWIFT_' + key: '1' for key in SWIFT_OPTIMIZATIONS})
+
+
 def build_plan(args, profile):
     binary = args.server
     if not os.access(binary, os.X_OK):
@@ -97,6 +133,7 @@ def build_plan(args, profile):
     overrides = dict(profile['environment'], CUDA_VISIBLE_DEVICES=','.join(devices))
     if args.profile == 'swift-512k':
         overrides['THUNDER_SWIFT_FAST'] = '1' if args.fast else '0'
+        swift_mtp_options(args, overrides)
         if args.draft_ids:
             overrides['THUNDER_SWIFT_DRAFT_IDS'] = str(args.draft_ids)
         if args.ru_template:
@@ -214,7 +251,11 @@ def main():
             sub.add_argument('--fast', action='store_true', help='use v14 Fast Q8_0 projections and CUDA fusions')
             sub.add_argument('--lora', type=file_path, action='append', metavar='GGUF',
                              help='load one local Fast correction adapter at scale 1.0 (requires --fast)')
-            sub.add_argument('--draft-ids', type=file_path, help='optional MTP vocabulary from swift_prepare.py')
+            sub.add_argument('--draft-ids', type=file_path, help='compact MTP vocabulary for the selected draft')
+            sub.add_argument('--mtp-gguf', type=file_path, action='append', metavar='GGUF',
+                             help='load a separate Standard MTP block with matching --draft-ids')
+            sub.add_argument('--optimize-mtp', action='store_true',
+                             help='enable prefix lookup, compact top-1 and checked sampling for Standard with --draft-ids')
             sub.add_argument('--ru-template', type=file_path, help='optional Russian guidance template')
         if name == 'qwen131k':
             sub.add_argument('--log', required=True, type=Path)
@@ -241,6 +282,8 @@ def main():
             check_ple_memory(max_swap_bytes=max_swap_bytes)
         env['CUDA_VISIBLE_DEVICES'] = ','.join(selected)
         blocked = {'GGML_CUDA_ENABLE_UNIFIED_MEMORY', 'GGML_CUDA_DEVICES', 'GGML_SCHED_DEBUG', 'NVIDIA_VISIBLE_DEVICES'}
+        blocked.add('THUNDER_SWIFT_MTP_GGUF')
+        blocked.update('THUNDER_SWIFT_' + key for key in SWIFT_OPTIMIZATIONS)
         if args.profile == 'swift-512k':
             free = dict(nvidia_rows(['uuid', 'memory.free']))
             if int(free.get(selected[1], '0')) < 1800:

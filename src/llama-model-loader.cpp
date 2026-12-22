@@ -764,6 +764,54 @@ llama_model_loader::llama_model_loader(
                 LLAMA_LOG_INFO("%s: using %zu registered tensors instead of %d declared tensors\n", __func__, weights_map.size(), declared_tensors);
             }
         }
+        // A separate draft may only replace the dense NextN tensors. Resolve
+        // their file, offset and type together after validating both splits.
+        const char * draft = std::getenv("THUNDER_SWIFT_MTP_GGUF");
+        if (load_mtp && draft && *draft) {
+            std::string name;
+            if (get_arch() != LLM_ARCH_QWEN4EXP || !get_key(LLM_KV_GENERAL_NAME, name, false) ||
+                !llama_swift_model_name(name) || llama_swift_fast_enabled() || !use_direct_io || has_extras ||
+                files.size() != 2 || n_split != 2) {
+                throw std::runtime_error(
+                    "THUNDER_SWIFT_MTP_GGUF requires a two-shard Swift Standard model with direct I/O");
+            }
+            ggml_context *   raw = nullptr;
+            gguf_context_ptr side{ gguf_init_from_file(draft, { true, &raw }) };
+            ggml_context_ptr hold(raw);
+            const int        arch = side ? gguf_find_key(side.get(), "general.architecture") : -1;
+            if (!raw || arch < 0 || gguf_get_kv_type(side.get(), arch) != GGUF_TYPE_STRING ||
+                std::strcmp(gguf_get_val_str(side.get(), arch), "qwen4exp") ||
+                gguf_find_key(side.get(), "split.count") >= 0 || gguf_get_n_tensors(side.get()) != 22) {
+                throw std::runtime_error("expected a single Qwen4Exp draft GGUF with 22 dense tensors");
+            }
+            const auto idx = static_cast<uint16_t>(files.size());
+            files.emplace_back(new llama_file(draft, "rb", use_direct_io));
+            int replaced = 0;
+            for (auto * t = ggml_get_first_tensor(raw); t; t = ggml_get_next_tensor(raw, t)) {
+                const std::string key = ggml_get_name(t);
+                auto              it  = weights_map.find(key);
+                if (key.compare(0, 7, "blk.40.") || key.find(".indexer.") != std::string::npos ||
+                    key == "blk.40.ffn_gate_inp.weight" || key.find("_exps.") != std::string::npos ||
+                    it == weights_map.end() || it->second.idx != 0) {
+                    throw std::runtime_error(format("unexpected Swift MTP tensor '%s'", key.c_str()));
+                }
+                const auto * src        = it->second.tensor;
+                const bool   valid_type = (src->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32) ||
+                                          (src->type == GGML_TYPE_Q5_K && t->type == GGML_TYPE_Q8_0);
+                if (!valid_type || !ggml_are_same_shape(src, t) || !ggml_is_contiguous(t)) {
+                    throw std::runtime_error(format("incompatible Swift MTP tensor '%s'", key.c_str()));
+                }
+                it->second = llama_tensor_weight(files.back().get(), idx, side.get(), t);
+                n_bytes -= ggml_nbytes(src);
+                n_bytes += ggml_nbytes(t);
+                ++replaced;
+            }
+            if (replaced != 22) {
+                throw std::runtime_error("incomplete Swift MTP draft");
+            }
+            contexts.emplace_back(std::move(hold));
+            LLAMA_LOG_INFO("%s: loaded %d external Swift MTP tensors from %s\n", __func__, replaced, draft);
+        }
         if (files.size() > 1) {
             LLAMA_LOG_INFO("%s: additional %zu GGUFs metadata loaded.\n", __func__, files.size() - 1);
         }
