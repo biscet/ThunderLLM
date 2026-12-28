@@ -4,6 +4,12 @@
 
 **English** · [Русский](WHATS_NEW.ru.md) · [Back to README](README.md)
 
+## What's new in v3.0.2
+
+The [README](README.md#how-thunderllm-speeds-up-inference) now explains how the runtime uses quantized matrix multiplication, CUDA graph replay and expert placement. It also covers sparse attention, KV cache reuse across slots, draft verification, GPU candidate selection and scheduling new prompts during generation.
+
+This release updates documentation and version metadata. Inference code and launch settings are unchanged from v3.0.1.
+
 ## What's new in v3.0.1
 
 The `llama-cli` startup screen shows the model, build and available commands. The header shrinks on narrow terminals and switches to plain text when color is off. See the [terminal examples](docs/cli-examples.md) for a chat session, `/read` and layouts at 80 and 48 columns.

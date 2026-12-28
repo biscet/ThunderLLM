@@ -4,6 +4,19 @@
 
 Run GGUF models locally on a V100 or a mix of NVIDIA GPUs. ThunderLLM builds on [llama.cpp b12723](#standard-llamacpp-flags-and-settings) and includes a CLI, an OpenAI-compatible HTTP server and a quantizer.
 
+## How ThunderLLM speeds up inference
+
+The available optimizations depend on the model, GPU and [launch profile](#cuda-profiles).
+
+- **Matrix multiplication.** ThunderLLM rearranges quantized weights in GPU memory and selects CUDA kernels to match the matrix dimensions.
+- **GPU execution.** Fused operations reduce memory traffic. Replaying CUDA graphs cuts the overhead of launching the same steps for each token.
+- **Model placement.** Profiles can split layers across GPUs or dedicate a separate GPU to image processing.
+- **Mixture of experts (MoE).** When GPU memory is tight, ThunderLLM can keep frequently used experts on the GPU and load others while processing the prompt.
+- **Long prompts.** Sparse attention (QSA) selects blocks of context and reuses indices for blocks that have not changed.
+- **Text generation.** Speculative decoding with MTP or DFlash lets the main model verify and accept several proposed tokens in a single pass.
+- **Token selection.** The GPU can send the CPU a short list of top candidates. If scores tie at the cutoff, the server checks the full vocabulary.
+- **Chat and concurrent requests.** The server can reuse a shared prefix from the KV cache across slots. `--prefill-pace` limits how much time new prompts take while another answer is streaming.
+
 [What the fork adds](docs/features.md) · [Tool flags](#model-preparation-benchmarks-and-integrations) · [Mistral 5 Nano Q3 performance chart](docs/mistral-nano.md#measured-q3-context-use)
 
 ## Command line
@@ -114,10 +127,8 @@ For CPU, replace both CUDA options with `-DGGML_CUDA=OFF -DGGML_METAL=OFF`.
 
 ## What's new
 
-**[ThunderLLM v3.0.1](https://github.com/biscet/ThunderLLM/releases/tag/v3.0.1)**
+**[ThunderLLM v3.0.2](https://github.com/biscet/ThunderLLM/releases/tag/v3.0.2)**
 
-- The [CLI startup screen](docs/cli-examples.md) adapts to the terminal width. Use `--color off` for a plain text header.
-- The [launch guide](#cuda-profiles) lists flags for all eight CUDA profiles and links to [62 environment variables](profiles/environment.md).
-- [Feature tables](docs/features.md) and illustrated examples now have their own pages. The [standard llama.cpp options](#standard-llamacpp-flags-and-settings) link to the fork's base version, b12723.
+The [performance overview](#how-thunderllm-speeds-up-inference) explains how ThunderLLM handles GPU workloads, long prompts, token generation and concurrent requests.
 
 [Full release notes and earlier versions](WHATS_NEW.md)
