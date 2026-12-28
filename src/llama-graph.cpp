@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include "llama-graph.h"
+#include "ggml-nemo.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -42,7 +43,7 @@ static ggml_tensor * build_attn_inp_kq_mask(
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
-    if (allow_range && mctx->get_kq_range()) {
+    if (allow_range && mctx->get_input_range()) {
 
 
         ggml_tensor * res = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 4, n_tokens/n_stream, 1, n_stream);
@@ -73,7 +74,7 @@ static bool can_reuse_kq_mask(
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
-    const bool range = allow_range && mctx->get_kq_range();
+    const bool range = allow_range && mctx->get_input_range();
 
     if (range != (kq_mask->type == GGML_TYPE_I32)) {
         return false;
@@ -134,7 +135,9 @@ static bool can_reuse_attn_kv_mask(
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
         bool allow_range, uint32_t n_kv_graph) {
-    if ((allow_range && mctx->get_kq_range()) || (mask.raw && mask.raw->type == GGML_TYPE_I32)) {
+    // can_reuse_kq_mask revalidates the interval. Avoid scanning every
+    // cached position twice per token when reusing an interval graph.
+    if ((mask.raw && mask.raw->type == GGML_TYPE_I32) || (allow_range && mctx->get_input_range())) {
         return mask.rows == nullptr && can_reuse_kq_mask(mask.raw, mctx, ubatch, cparams, allow_range, n_kv_graph);
     }
     return can_reuse_attn_mask(mask, mctx, ubatch, cparams);
@@ -659,7 +662,7 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
-        reps[s] = n_rep;
+        reps[s] = n_rep*n_rep_stride;
 
         // the conv history is [window | pending]: the window after the kept tokens
         for (int64_t c = 0; c < n_conv; ++c) {
@@ -2406,6 +2409,13 @@ llm_graph_qkv llm_graph_context::build_qkv(
 }
 
 
+static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float limit) {
+    if (limit > 0) {
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/limit)), limit);
+    }
+    return ggml_relu(ctx, x);
+}
+
 ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * cur,
          ggml_tensor * up,
@@ -2522,7 +2532,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
                 cur = ggml_sqr(ctx0, cur);
@@ -2697,7 +2707,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -2945,7 +2955,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     // TODO: add support for gated squared relu
                     GGML_ABORT("fatal error: gated squared relu not implemented");
                 } else {
-                    cur = ggml_relu(ctx0, cur);
+                    cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                     cur = ggml_sqr(ctx0, cur);
                     cb(cur, "ffn_moe_relu_sqr", il);
                 } break;
@@ -3167,7 +3177,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn_v100(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -3425,7 +3435,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn_v100(
                 // TODO: add support for gated squared relu
                 GGML_ABORT("fatal error: gated squared relu not implemented");
             } else {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cur = ggml_sqr(ctx0, cur);
                 cb(cur, "ffn_moe_relu_sqr", il);
             } break;
@@ -4141,7 +4151,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
 
         inp->allow_range = allow_range;
         inp->n_kv_graph = mctx_cur->get_n_kv();
-        if (allow_range && mctx_cur->get_kq_range()) {
+        if (allow_range && mctx_cur->get_input_range()) {
             inp->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams, true);
         } else {
             inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
@@ -4211,7 +4221,9 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sinks,
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * mask,
+        ggml_tensor * top_k) const {
     GGML_ASSERT(v_mla == nullptr);
 
     ggml_tensor * k_rot = inp->get_k_rot(il);
@@ -4233,7 +4245,9 @@ ggml_tensor * llm_graph_context::build_attn(
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
-    ggml_build_forward_expand(gf, q_cur);
+    if (!mtp_kv_only) {
+        ggml_build_forward_expand(gf, q_cur);
+    }
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
@@ -4255,10 +4269,6 @@ ggml_tensor * llm_graph_context::build_attn(
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
         }
 
-
-
-
-
         if (mtp_kv_only) {
             return nullptr;
         }
@@ -4267,10 +4277,82 @@ ggml_tensor * llm_graph_context::build_attn(
         v = mctx_cur->get_v(ctx0, il);
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
+    auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
+    ggml_tensor * cur = nullptr;
+    int64_t visible = 0;
+    if (top_k) {
+        visible = top_k->ne[0];
+        // SM70 cannot use the sparse MMA flash kernel. For single-stream MQA,
+        // turn each query into its own stream of just the selected rows.
+        // Keep the original mask for each selected row, even when the indexer
+        // had fewer than top_k visible entries (padding, causality or holes).
+        const char * gather = std::getenv("THUNDER_NEMO_GATHER");
+        const int64_t nt = q->ne[2];
+        const bool range = kq_mask && kq_mask->type == GGML_TYPE_I32 && kq_mask->ne[0] == 4;
+        if (model.arch == LLM_ARCH_NEMOCHONK && gather && std::strcmp(gather, "1") == 0 &&
+                cparams.flash_attn && !kv_rows && !kq_b && !sinks && !v_mla &&
+                k->ne[1] == 1 && v->ne[1] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
+                k->ne[2] == v->ne[2] && k->ne[2] >= 4*visible && v->nb[1] <= v->nb[2] &&
+                (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F16) && v->type == k->type &&
+                kq_mask && (range || kq_mask->ne[0] == k->ne[2]) && kq_mask->ne[1] == nt &&
+                kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1 && top_k->ne[1] == nt &&
+                top_k->ne[2] == 1 && top_k->ne[3] == 1 && ggml_is_contiguous(top_k)) {
+            const char * direct = std::getenv("THUNDER_NEMO_GATHER_F16");
+            auto cuda_cache = [](ggml_tensor * rows) {
+                auto * base = rows->view_src ? rows->view_src : rows;
+                const char * buft = base->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(base->buffer)) : "";
+                return std::strncmp(buft, "CUDA", 4) == 0 && buft[4] >= '0' && buft[4] <= '9';
+            };
+            const bool direct_f16 = direct && std::strcmp(direct, "1") == 0 && k->ne[0] == 256 && v->ne[0] == 256 &&
+                    cuda_cache(k) && cuda_cache(v);
+            ggml_tensor * selected;
+            if (range) {
+                selected = ggml_top_k_mask(ctx0, kq_mask, top_k, nullptr, nullptr, nullptr);
+            } else if (direct_f16 && kq_mask->type == GGML_TYPE_F16 && ggml_is_contiguous(kq_mask) && nt <= 65535) {
+                // Use the same raw mask tensor as the indexer. A separate
+                // CPU-side view per layer would duplicate full PCIe transfers.
+                selected = ggml_nemo_compact_mask(ctx0, kq_mask, top_k);
+            } else {
+                auto * cols = ggml_view_3d(ctx0, kq_mask, 1, kq_mask->ne[0], nt, kq_mask->nb[0], kq_mask->nb[1], 0);
+                auto * values = ggml_get_rows(ctx0, cols, ggml_reshape_2d(ctx0, top_k, visible, nt));
+                selected = ggml_cast(ctx0, values, GGML_TYPE_F16);
+            }
+            kq_mask = ggml_reshape_4d(ctx0, selected, visible, 1, 1, nt);
+            cb(kq_mask, "nemochonk_gather_mask", il);
+            // KV rows are private to each query. Consume one tile before
+            // gathering the next, keeping the large temporary K/V matrices
+            // independent of the prefill microbatch size.
+            const char * chunk = std::getenv("THUNDER_NEMO_INDEX_CHUNK");
+            const bool narrow = nt > 352 && k->ne[2] >= 131072 && chunk && std::strcmp(chunk, "1") == 0;
+            const int64_t tile = direct_f16 ? (narrow ? 48 : 64) : nt;
+            for (int64_t start = 0; start < nt; start += tile) {
+                const int64_t count = std::min(tile, nt - start);
+                auto * ids = ggml_view_1d(ctx0, top_k, visible*count, start*top_k->nb[1]);
+                auto select = [&](ggml_tensor * rows) {
+                    auto * flat = ggml_view_2d(ctx0, rows, rows->ne[0], rows->ne[2], rows->nb[2], 0);
+                    auto * vals = direct_f16 ? ggml_nemo_get_rows_f16(ctx0, flat, ids)
+                                             : ggml_cast(ctx0, ggml_get_rows(ctx0, flat, ids), GGML_TYPE_F16);
+                    return ggml_reshape_4d(ctx0, vals, rows->ne[0], 1, visible, count);
+                };
+                auto * qt = nt == count ? q : ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], count,
+                        q->nb[1], q->nb[2], start*q->nb[2]);
+                auto * mt = nt == count ? kq_mask : ggml_view_4d(ctx0, kq_mask, visible, 1, 1, count,
+                        kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], start*kq_mask->nb[3]);
+                auto * part = build_attn_mha(qt, select(k), select(v), nullptr, mt, nullptr, nullptr, nullptr, 0, kq_scale, il);
+                cur = cur ? ggml_concat(ctx0, cur, part, 1) : part;
+                if (start + count < nt) {
+                    ggml_build_forward_expand(gf, cur);
+                }
+            }
+        } else {
+            kq_mask = build_top_k_mask(kq_mask, top_k, il);
+        }
+    }
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
+    if (!cur) {
+        cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, visible, kq_scale, il);
+    }
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     cb(cur, "kqv_out", il);
 
@@ -4924,6 +5006,31 @@ ggml_tensor * llm_graph_context::build_rs(
     // {state_size, rs_size} -> {state_size, n_rs - i0}
     const int64_t i0 = n_rs - state_copy->ne[0];
 
+    // A single occupied cell with one state plane can only read row zero.
+    // Keep the normal gather on reset/reserve and for pending replay inputs:
+    // the GDN kernel can overwrite those inputs while replaying them.
+    if (model.arch == LLM_ARCH_NEMOCHONK && !cparams.training && cparams.n_seq_max == 1 &&
+            (cparams.n_rs_seq == 0 || cparams.rs_replay) && !get_state_rows &&
+            n_seqs == 1 && n_rs == 1 && rs_size == 1 && rs_head == 0 && rs_zero < 0 && i0 == 0 &&
+            s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_is_matrix(s) &&
+            s->ne[0] == state_size && s->ne[1] == 1 &&
+            (std::strncmp(s->name, "cache_s_l", 9) == 0 || std::strncmp(s->name, "cache_r_l", 9) == 0)) {
+        static const bool inplace = [] {
+            const char * flag = std::getenv("THUNDER_NEMO_INPLACE_RS");
+            if (flag && std::strcmp(flag, "1") == 0) {
+                LLAMA_LOG_INFO("NemoChonk: reading single-slot recurrent states in place\n");
+                return true;
+            }
+            return false;
+        }();
+        if (inplace) {
+            // set_input still supplies s_copy, even when no gather consumes it.
+            ggml_build_forward_expand(gf, state_copy);
+            ggml_build_forward_expand(gf, states);
+            return states;
+        }
+    }
+
     // Single-cell, single-sequence replay during Swift verification. No
     // extra cells exist and the only valid row is 0. Keep the clear above.
     // The convolution reads its window before storing it, and all pending
@@ -5005,6 +5112,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
         inp->n_conv = std::max(n_conv_r, n_conv_p);
         inp->n_pend = cparams.n_rs_seq + 1;
+        inp->n_rep_stride = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
         ggml_set_input(inp->rep_cols);
@@ -5340,6 +5448,35 @@ void llm_graph_context::build_layer_inp_sink() const {
         ggml_format_name(cpy, "layer_inp_sink_cpy_l%d", il);
         ggml_build_forward_expand(gf, cpy);
     }
+}
+
+// The draft feeds the selected token directly to its next step. The target
+// still verifies the full proposal using its own output projection.
+void llm_graph_context::build_draft_ring(ggml_tensor * cur, ggml_tensor * compact_top1) const {
+    const int64_t n_rows = cur->ne[1];
+    GGML_ASSERT(n_rows <= t_draft_ring->ne[0]);
+    ggml_tensor * top1 = compact_top1;
+    if (draft_ring_ptop) {
+        // The probability path needs the winning entry first.
+        ggml_tensor * ids10 = model.arch == LLM_ARCH_NEMOCHONK
+                ? ggml_argsort_top_k(ctx0, cur, 10) : ggml_top_k(ctx0, cur, 10);
+        ggml_tensor * vals  = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, cur, 1, cur->ne[0], n_rows), ids10);
+        ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, vals, 10, n_rows));
+        ggml_tensor * ptop  = ggml_cont(ctx0, ggml_view_2d(ctx0, probs, 1, n_rows, probs->nb[1], 0));
+        cb(ptop, "draft_ptop", -1);
+        res->t_draft_ptop = ptop;
+        ggml_build_forward_expand(gf, ptop);
+        top1 = ggml_cont(ctx0, ggml_view_2d(ctx0, ids10, 1, n_rows, ids10->nb[1], 0));
+    } else if (!top1) {
+        top1 = ggml_top_k(ctx0, cur, 1);
+    }
+    cb(top1, "draft_top1", -1);
+    res->t_draft_top1 = top1;
+    ggml_build_forward_expand(gf, top1);
+    ggml_tensor * ring_rows = ggml_view_1d(ctx0, t_draft_ring, n_rows, 0);
+    ggml_tensor * ring_cpy  = ggml_cpy(ctx0, ggml_reshape_1d(ctx0, top1, n_rows), ring_rows);
+    ggml_set_name(ring_cpy, "draft_ring_cpy");
+    ggml_build_forward_expand(gf, ring_cpy);
 }
 
 void llm_graph_context::build_h_nextn_sink() const {

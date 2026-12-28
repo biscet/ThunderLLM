@@ -8,6 +8,9 @@
 #include "ggml-cuda-expert.cuh"
 #include "convert.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
@@ -886,6 +889,51 @@ static __global__ void __launch_bounds__(mmvf_narrow_block_size) mul_mat_vec_f_r
     }
 }
 
+// Each narrow router row has 1,536 float2 pairs. All eight warps
+// finish their token sums before one block-wide barrier. Use the same
+// 32-lane reduction as mul_mat_vec_f_rows with zeroes in lanes 8..31.
+template<int tokens, int rows>
+static __global__ void nemo_gate_logits(const float2 * x, const float2 * y, float * dst) {
+    constexpr int width = mmvf_narrow_block_size;
+    static_assert(width == 256, "router projection matches eight warps");
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x * rows;
+    float sum[rows][tokens] = {};
+#pragma unroll
+    for (int k = 0; k < 1536; k += width) {
+        float2 in[tokens];
+#pragma unroll
+        for (int j = 0; j < tokens; ++j) {
+            in[j] = y[j*1536 + k + tid];
+        }
+#pragma unroll
+        for (int i = 0; i < rows; ++i) {
+            const float2 w = x[(row + i)*1536 + k + tid];
+#pragma unroll
+            for (int j = 0; j < tokens; ++j) {
+                ggml_cuda_mad(sum[i][j], w.x, in[j].x);
+                ggml_cuda_mad(sum[i][j], w.y, in[j].y);
+            }
+        }
+    }
+    __shared__ float part[rows][tokens][8];
+    const int lane = tid % 32, warp = tid / 32;
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+#pragma unroll
+        for (int j = 0; j < tokens; ++j) {
+            const float v = warp_reduce_sum<32>(sum[i][j]);
+            if (lane == 0) part[i][j][warp] = v;
+        }
+    }
+    __syncthreads();
+    for (int s = warp; s < rows*tokens; s += 8) {
+        const int i = s/tokens, j = s%tokens;
+        const float v = warp_reduce_sum<32>(lane < 8 ? part[i][j][lane] : 0.0f);
+        if (lane == 0) dst[j*512 + row + i] = v;
+    }
+}
+
 template <typename T, int ncols_dst>
 static void mul_mat_vec_f_narrow_launch(ggml_backend_cuda_context & ctx, const T * x, const float * y, float * dst,
                                         int64_t ncols, int64_t nrows, int64_t stride_row, int64_t stride_col_y,
@@ -930,6 +978,30 @@ static bool ggml_cuda_mul_mat_vec_f_narrow(ggml_backend_cuda_context & ctx, cons
     const int64_t stride_col_dst = dst->nb[1] / sizeof(float);
     const float * y = (const float *) src1->data;
     float * d = (float *) dst->data;
+
+    static const bool gate = [] {
+        const char * flag = std::getenv("THUNDER_NEMO_GATE_F32");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (gate && nrows == 512 && ncols == 3072 && (ncols_dst == 2 || ncols_dst == 3) &&
+            src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            uintptr_t(src0->data) % alignof(float2) == 0 && uintptr_t(y) % alignof(float2) == 0 &&
+            stride_row == 3072 && stride_col_y == 3072 && stride_col_dst == 512) {
+        const auto * x2 = (const float2 *) src0->data;
+        const auto * y2 = (const float2 *) y;
+        if (ncols_dst == 2) {
+            nemo_gate_logits<2, 2><<<256, 256, 0, ctx.stream()>>>(x2, y2, d);
+        } else {
+            nemo_gate_logits<3, 1><<<512, 256, 0, ctx.stream()>>>(x2, y2, d);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        static const bool logged = [] {
+            GGML_LOG_INFO("NemoChonk: F32 router projection on SM70\n");
+            return true;
+        }();
+        GGML_UNUSED(logged);
+        return true;
+    }
 
 #define MMVF_NARROW_CASE(N)                                                                                  \
         case N:                                                                                              \

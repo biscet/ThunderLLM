@@ -3,6 +3,7 @@
 #include "top-k.cuh"
 
 #include <cstdlib>
+#include <cstring>
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -142,7 +143,140 @@ static __global__ void top_k_radix_histogram(
     block_histograms[histogram_offset + tid] = histogram[tid];
 }
 
-template<int BLOCK_SIZE, int RADIX_BITS>
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Nano prefill uses 2048 of up to 1M scores per query. A block covers at most
+// 16384 columns, so its counts fit in 16 bits. The upper half accumulates the
+// remaining key suffix modulo 2^16. When the count is one this suffix is exact.
+template<int SHIFT = -1>
+static __global__ void nano_top_k_histogram(
+        const float * __restrict__ src, const top_k_radix_state * __restrict__ states,
+        int * __restrict__ block_histograms, int ncols, int block_cols, int blocks_per_row, int pass) {
+    constexpr bool fast = SHIFT >= 0;
+    const int shift = fast ? SHIFT : pass;
+    const int row = blockIdx.x / blocks_per_row;
+    const int tid = threadIdx.x;
+    const int begin = (blockIdx.x % blocks_per_row)*block_cols;
+    const int end = min(begin + block_cols, ncols);
+    const float * row_src = src + (size_t) row*ncols;
+    int * bins = block_histograms + (size_t) blockIdx.x*256;
+    const top_k_radix_state state = SHIFT == 24 ? top_k_radix_state{} : states[row];
+    __shared__ uint32_t histogram[256];
+    __shared__ uint32_t previous;
+    histogram[tid] = 0;
+    if (tid == 0) {
+        previous = shift == 24 ? 0xffffu : (uint32_t) bins[(state.prefix >> ((shift + 8) & 31)) & 255];
+    }
+    __syncthreads();
+
+    // Reuse the selected bin of the previous pass before replacing the histogram.
+    const uint32_t count = previous & 0xffffu;
+    if (count == 0) {
+        bins[tid] = 0;
+        return;
+    }
+    if (count == 1 && shift <= 8) {
+        const uint32_t suffix = previous >> 16;
+        bins[tid] = ((suffix >> shift) & 255) == (uint32_t) tid ?
+                (int) (1u | (shift == 8 ? (suffix & 255u) << 16 : 0u)) : 0;
+        return;
+    }
+    constexpr int width = fast ? 4 : 1;
+    for (int base = begin; base < end; base += width*256) {
+        const int col0 = base + width*tid;
+        float4 v = {};
+        if (col0 < end) {
+            if constexpr (fast) {
+                v = *(const float4 *) (row_src + col0);
+            } else {
+                v.x = row_src[col0];
+            }
+        }
+        const float values[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+        for (int j = 0; j < width; ++j) {
+            const int col = col0 + j;
+            const uint32_t key = top_k_float_to_ordered(values[j]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+            if (shift == 24) {
+                // Many keys share an exponent. Update each bin once per warp.
+                const uint32_t bin = col < end ? key >> 24 : 256u;
+                const unsigned peers = __match_any_sync(0xffffffffu, bin);
+                if (bin < 256 && (tid & 31) == __ffs(peers) - 1) {
+                    atomicAdd(&histogram[bin], __popc(peers));
+                }
+                continue;
+            }
+#endif
+            if (col < end && (key & state.prefix_mask) == state.prefix) {
+                const uint32_t suffix = shift == 16 ? key & 0xffffu : shift == 8 ? key & 255u : 0u;
+                atomicAdd(&histogram[(key >> shift) & 255], 1u | (suffix << 16));
+            }
+        }
+    }
+    __syncthreads();
+    // The final pass stores plain counts, preserving the existing tie gather.
+    bins[tid] = (int) histogram[tid];
+}
+
+// A single query exposes only one block of radix selection. Spread the
+// input histograms across four groups, then scan bins in descending order.
+// The selected bin and the remaining rank match the serial selection.
+static __global__ void __launch_bounds__(1024) nano_decode_radix_select(
+        const int * __restrict__ histograms, top_k_radix_state * __restrict__ states,
+        int blocks_per_row, int shift) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int group = tid / 256;
+    const int col = 255 - tid % 256;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    __shared__ int partial[4][256];
+    __shared__ int totals[8];
+    __shared__ int rank;
+    if (tid == 0) {
+        rank = states[row].rank;
+    }
+
+    int count = 0;
+#pragma unroll 4
+    for (int b = group; b < blocks_per_row; b += 4) {
+        count += histograms[(row * blocks_per_row + b)*256 + col] & 0xffff;
+    }
+    partial[group][col] = count;
+    __syncthreads();
+    int prefix = 0;
+    if (group == 0) {
+        count += partial[1][col] + partial[2][col] + partial[3][col];
+        prefix = count;
+#pragma unroll
+        for (int step = 1; step < 32; step *= 2) {
+            const int v = __shfl_up_sync(0xffffffffu, prefix, step);
+            if (lane >= step) {
+                prefix += v;
+            }
+        }
+        if (lane == 31) {
+            totals[warp] = prefix;
+        }
+    }
+    __syncthreads();
+    if (group == 0) {
+#pragma unroll
+        for (int b = 0; b < 7; ++b) {
+            if (b < warp) {
+                prefix += totals[b];
+            }
+        }
+        if (prefix - count < rank && rank <= prefix) {
+            states[row].rank = rank - (prefix - count);
+            states[row].prefix |= (uint32_t) col << shift;
+            states[row].prefix_mask |= 255u << shift;
+        }
+    }
+}
+#endif
+
+template<int BLOCK_SIZE, int RADIX_BITS, bool PACKED = false>
 static __global__ void top_k_radix_select(
         const int * __restrict__ block_histograms,
         top_k_radix_state * __restrict__ states,
@@ -157,7 +291,8 @@ static __global__ void top_k_radix_select(
     int count = 0;
     for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
         const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
-        count += block_histograms[offset + tid];
+        const int value = block_histograms[offset + tid];
+        count += PACKED ? (value & 0xffff) : value;
     }
     histogram[tid] = count;
     __syncthreads();
@@ -253,7 +388,10 @@ static __global__ void top_k_radix_gather(
 
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
-        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream,
+        bool nano = false, bool decode = false) {
+    GGML_UNUSED(nano);
+    GGML_UNUSED(decode);
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
@@ -276,6 +414,41 @@ static void top_k_radix_cuda(
 
         const dim3 row_grid(blocks_per_row * iter_nrows);
         for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (nano) {
+                static const bool fast = [] {
+                    const char * flag = std::getenv("THUNDER_NEMO_INDEX_FAST");
+                    return flag && std::strcmp(flag, "1") == 0;
+                }();
+                // block_cols is a multiple of 256. Entire rows must also
+                // begin and end at a float4 boundary, including the tail.
+                const bool vector_bins = decode && fast && ncols % 4 == 0 && (uintptr_t) src % alignof(float4) == 0;
+                if (vector_bins && shift == 24) {
+                    nano_top_k_histogram<24><<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                            src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+                } else if (vector_bins && shift == 16) {
+                    nano_top_k_histogram<16><<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                            src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+                } else if (vector_bins && shift == 8) {
+                    nano_top_k_histogram<8><<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                            src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+                } else if (vector_bins && shift == 0) {
+                    nano_top_k_histogram<0><<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                            src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+                } else {
+                    nano_top_k_histogram<><<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                            src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+                }
+                if (decode) {
+                    nano_decode_radix_select<<<iter_nrows, 1024, 0, stream>>>(
+                            histograms, states, blocks_per_row, shift);
+                } else {
+                    top_k_radix_select<BLOCK_SIZE, RADIX_BITS, true><<<iter_nrows, BLOCK_SIZE, 0, stream>>>(
+                            histograms, states, blocks_per_row, shift);
+                }
+                continue;
+            }
+#endif
             top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
                     src, states, histograms, ncols, block_cols, blocks_per_row, shift);
@@ -688,10 +861,11 @@ static __global__ void __launch_bounds__(1024, 1) swift_sorted64(const float *  
 // can contain a top-64 token. A discarded group has at least 64 distinct
 // witnesses ahead of every one of its keys, including on exact ties.
 // Use the original score and inverted full token ID in all comparisons.
+template <int COLS = SWIFT_TOP1_COLS>
 static __global__ void swift_max12(const float * logits, swift_key * keys) {
     const int      lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const unsigned i = blockIdx.x * 256 + threadIdx.x;
-    swift_key      x = swift_key_of(logits[blockIdx.y * 248320 + i], i);
+    swift_key      x = swift_key_of(logits[blockIdx.y * COLS + i], i);
 #pragma unroll
     for (int t = 16; t; t /= 2) {
         const swift_key other = __shfl_xor_sync(0xffffffffu, x, t);
@@ -714,12 +888,12 @@ static __global__ void swift_max12(const float * logits, swift_key * keys) {
             }
         }
         if (!lane) {
-            keys[blockIdx.y * 970 + blockIdx.x] = x;
+            keys[blockIdx.y * (COLS / 256) + blockIdx.x] = x;
         }
     }
 }
 
-template <int PASS>
+template <int PASS, int COLS = SWIFT_TOP1_COLS>
 static __global__ void __launch_bounds__(1024, 1) swift_sort12(const float *     logits,
                                                                const swift_key * in,
                                                                swift_key *       out,
@@ -730,13 +904,13 @@ static __global__ void __launch_bounds__(1024, 1) swift_sort12(const float *    
     __shared__ swift_key buf[1024];
     swift_key            x = 0;
     if constexpr (PASS == 0) {
-        if (i < 970) {
-            x = in[blockIdx.y * 970 + i];
+        if (i < (COLS / 256)) {
+            x = in[blockIdx.y * (COLS / 256) + i];
         }
     } else if constexpr (PASS == 1) {
         const unsigned winner = ~unsigned(in[blockIdx.y * 64 + off / 256]);
         const unsigned idx    = (winner & ~255u) + (off & 255u);
-        x                     = swift_key_of(logits[blockIdx.y * 248320 + idx], idx);
+        x                     = swift_key_of(logits[blockIdx.y * COLS + idx], idx);
     } else {
         x = in[blockIdx.y * 1024 + i];
     }
@@ -820,6 +994,60 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int device = ggml_cuda_get_device();
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (k == 2048 && ncols >= 8192 && ncols <= 262144 && nrows >= 1 && nrows <= 3 &&
+            src0->op == GGML_OP_LIGHTNING_INDEXER && src0->src[0]->ne[0] == 128 && src0->src[0]->ne[1] == 4 &&
+            (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VOLTA ||
+             ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_AMPERE_GA10X)) {
+        static const bool enabled = [] {
+            const char * value = std::getenv("THUNDER_NEMO_TOPK_DECODE");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        if (enabled) {
+            top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream, true, true);
+            return;
+        }
+    }
+    if (k == 2048 && ncols >= 4096 && ncols <= 1048576 && nrows >= 16 &&
+            src0->op == GGML_OP_LIGHTNING_INDEXER && src0->src[0]->ne[0] == 128 && src0->src[0]->ne[1] == 4 &&
+            (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VOLTA ||
+             ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_AMPERE_GA10X)) {
+        static const bool enabled = [] {
+            const char * value = std::getenv("THUNDER_NEMO_INDEX_TOPK");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        if (enabled) {
+            top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream, true);
+            return;
+        }
+    }
+    // Nano has exactly 1,024 groups of 256 logits. Keep the 64 winning
+    // groups, then rank them with the same score and full token ID keys.
+    constexpr int nano_vocab = 262144;
+    if (ncols == nano_vocab && nrows >= 1 && nrows <= 4 && k >= 1 && k <= 64 &&
+            ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VOLTA) {
+        static const bool enabled = [] {
+            const char * flag = std::getenv("THUNDER_NEMO_LOGITS");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        if (enabled) {
+            if (nrows == 1 && k == 1) {
+                constexpr int blocks = nano_vocab / SWIFT_TOP1_TILE;
+                ggml_cuda_pool_alloc<swift_top1_pair> partial(pool, blocks);
+                swift_top1_reduce<false, nano_vocab><<<blocks, SWIFT_TOP1_THREADS, 0, stream>>>(src0_d, partial.get(), dst_d);
+                swift_top1_reduce<true, nano_vocab><<<1, SWIFT_TOP1_THREADS, 0, stream>>>(src0_d, partial.get(), dst_d);
+            } else {
+                ggml_cuda_pool_alloc<swift_key> keys(pool, nrows * (1024 + 64));
+                swift_key * a = keys.get();
+                swift_key * b = a + nrows * 1024;
+                swift_max12<nano_vocab><<<dim3(1024, nrows), 256, 0, stream>>>(src0_d, a);
+                swift_sort12<0, nano_vocab><<<dim3(1, nrows), 1024, 0, stream>>>(nullptr, a, b, nullptr, int(k));
+                swift_sort12<1, nano_vocab><<<dim3(16, nrows), 1024, 0, stream>>>(src0_d, b, a, nullptr, int(k));
+                swift_sort12<2, nano_vocab><<<dim3(1, nrows), 1024, 0, stream>>>(nullptr, a, nullptr, dst_d, int(k));
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     if (nrows == 1 && ncols == SWIFT_COMPACT_COLS && k == 1 &&
         ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_VOLTA &&
         std::strcmp(src0->name, "swift16_compact_logits") == 0) {
@@ -879,7 +1107,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 return f && !strcmp(f, "1");
             }();
             if (sort12) {
-                swift_max12<<<dim3(970, 4), 256, 0, stream>>>(src0_d, a);
+                swift_max12<><<<dim3(970, 4), 256, 0, stream>>>(src0_d, a);
                 swift_sort12<0><<<dim3(1, 4), 1024, 0, stream>>>(nullptr, a, b, nullptr, int(k));
                 swift_sort12<1><<<dim3(16, 4), 1024, 0, stream>>>(src0_d, b, a, nullptr, int(k));
                 swift_sort12<2><<<dim3(1, 4), 1024, 0, stream>>>(nullptr, a, nullptr, dst_d, int(k));

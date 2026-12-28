@@ -2,9 +2,35 @@
 
 Run the commands below from this directory. They print JSON containing the exact argument vector and environment overrides. Supply local paths to the built CUDA server, models and sidecar files. Use the same main/auxiliary order when selecting devices. A GPU index or full UUID can be used for each selector.
 
+## Mistral 5 Nano 95B A7B Preview at 256K
+
+Set `MODELS` to the directory containing `GGUF`, `SERVER` to your v3 `llama-server` executable, and `RTX` and `V100` to the GPU indices shown by `nvidia-smi`. Select the **RTX 3060 12 GiB first, V100 32 GiB second**. Use a ThunderLLM build for SM86 and SM70. Both profiles have one 262,144-token slot shared by the prompt and answer, Q8_0 KV, Flash Attention, 10 CPU threads and a full attention window for the draft. Keep each GGUF pair together.
+
+| Profile | RTX,V100 split | Batch / microbatch | MTP proposals | Expert blocks on CPU |
+|---|---|---|---|---|
+| `mistral-nano-256k-q3` | `13,28` | 24576 / 384 | 2 | None |
+| `mistral-nano-256k-q4` | `10,31` | 256 / 64 | 3 | `18,19,20,23,25` |
+
+```sh
+Q3="$MODELS/GGUF/IQ3_XXS-VOLTA/Mistral-5-Nano-95B-A7B-Preview-IQ3_XXS-VOLTA-00001-of-00002.gguf"
+Q4="$MODELS/GGUF/Q4-VOLTA/Mistral-5-Nano-95B-A7B-Preview-Q4-VOLTA-00001-of-00002.gguf"
+MTP="$MODELS/GGUF/MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
+
+python3 launch.py mistral-nano-256k-q3 --server "$SERVER" --devices "$RTX,$V100" \
+  --model "$Q3" --draft-model "$MTP" --execute
+python3 launch.py mistral-nano-256k-q4 --server "$SERVER" --devices "$RTX,$V100" \
+  --model "$Q4" --draft-model "$MTP"
+```
+
+For a dry run, remove `--execute` from the first command. With that option the launcher verifies the two target shards and the MTP file by SHA-256, checks the GPUs and starts the Q3 server on loopback. The second prints the Q4 plan. Append `--execute` to launch it. Only Q3 has been tested with a 261,888-token prompt. See [measurements and memory limits](../docs/mistral-nano.md#measured-q3-context-use). Run one server at a time. Omit `--draft-model` for target-only operation. Adjust the proposal count with `--draft-length N`. Q3 runs the draft in microbatches of 64. Startup skips the model warmup so that identical output weights can be verified before in-place CUDA repacking. Warm up with a short request before timing.
+
+Use `--tensor-split 11,30` to change the relative layer weights. The option `--cpu-experts 18,19` replaces the CPU block list and affects only routed up and down expert matrices. Use `--cpu-experts none` to clear the list. Recheck memory headroom after changing placement. See [runtime details](../docs/mistral-nano.md) for the selection and validation procedure.
+
+Для обоих профилей укажите сначала RTX 3060, затем V100. Окно 262 144 токена включает запрос и ответ. Для замера без MTP передайте только первую часть модели в `--model`. Параметр `--draft-model` включает внешний MTP на V100. Список `--cpu-experts` задаёт номера блоков с матрицами экспертов на CPU. Без `--execute` команда только печатает план запуска.
+
 ## Swift-Qwen4 on Volta
 
-For [Standard MTP](../docs/swift-volta.md#external-mtp), use `--mtp-gguf draft.gguf --draft-ids vocab.bin` to load a matching local draft. The independent `--optimize-mtp` option enables prefix lookup, compact top-1 and checked sampling. It also works with the built-in draft and prepared IDs. Both options require the v2.3.0 server and matching libraries.
+For [Standard MTP](../docs/swift-volta.md#external-mtp), use `--mtp-gguf draft.gguf --draft-ids vocab.bin` to load a matching local draft. The independent `--optimize-mtp` option enables prefix lookup, compact top-1 and checked sampling. It also works with the built-in draft and prepared IDs. Both options require ThunderLLM v2.3.0 or later with matching libraries.
 
 The default is v14 Standard. Add `--fast` for fitted Q8_0 projections. Answers and reasoning can change. [Comparison](../docs/benchmarks/swift-volta-v14.md)
 
@@ -108,9 +134,9 @@ The V100 holds one 98304-token slot with F16 KV, a two-token n-gram draft, the E
 
 ## Shared launch options
 
-All profiles bind to loopback. Default ports are 8080 for Qwen4, 1234 for Qwen3.8 and 19653 for GLM. Use `--port` to change the listener and repeated `--library-dir` to prepend native and CUDA runtime library directories when the build requires them.
+All profiles bind to loopback. Default ports are 8080 for Nano, Swift and Qwen4, 1234 for Qwen3.8 and 19653 for GLM. Use `--port` to change the listener and repeated `--library-dir` to prepend native and CUDA runtime library directories when the build requires them.
 
-An operator can add `--execute` after reviewing the plan on an idle CUDA host. Execution checks the pinned Qwen4 shards, Qwen3.8 target or GLM template digests, resolves the selected GPUs, checks compute capabilities and active CUDA clients, and runs the binary in the foreground. An occupied device aborts the launch. The launcher leaves service control to the operator. Supply a CUDA-enabled ThunderLLM build with the kernels and runtime options listed in the profile.
+An operator can add `--execute` after reviewing the plan on an idle CUDA host. Execution checks any digests pinned in the profile, resolves the selected GPUs, checks compute capabilities and active CUDA clients, and runs the binary in the foreground. An occupied device aborts the launch. The launcher leaves service control to the operator. Supply a CUDA-enabled ThunderLLM build with the kernels and runtime options listed in the profile.
 
 ## Provenance and verification
 

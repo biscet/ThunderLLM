@@ -7,6 +7,9 @@
 #include "convert.cuh"
 #include "mma.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // TODO add support for AMD cards via rocWMMA
 #include <mma.h>
@@ -641,11 +644,22 @@ static __global__ void lightning_indexer_kernel_mma(
     }
 }
 
+template <bool RANGE>
+static __device__ __forceinline__ float nano_mask_value(const half * row, int col) {
+    if constexpr (RANGE) {
+        const int32_t * span = (const int32_t *) row;
+        return col >= span[0] && col < span[1] ? 0.0f : -INFINITY;
+    } else {
+        return __half2float(row[col]);
+    }
+}
+
 // TODO there is one ugly assumption used in this kernel - that WARP_SIZE is equal to 32
 // thanks to that one warp operating on float4 processes whole indexer K/Q vectors
 // 32 * 4 = 128 (N_EMBD)
 
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, bool HAS_MASK = true>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K,
+          bool HAS_MASK = true, bool RANGE = false>
 static __global__ void lightning_indexer_kernel_vec(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -707,7 +721,9 @@ static __global__ void lightning_indexer_kernel_vec(
     float score_k[K_VECS_PER_WARP] = { 0.0f };
 
     // load weights and Q only for N_HEAD_INNER heads at once to reduce shared memory usage
-    constexpr int N_HEAD_INNER = N_HEAD / 4;
+    // The four Nano queries fit in 2 KiB. Load them in one pass so that
+    // all warps can consume every head without reusing shared storage.
+    constexpr int N_HEAD_INNER = RANGE ? N_HEAD : N_HEAD / 4;
 
     for (int i_head_0 = 0; i_head_0 < N_HEAD; i_head_0 += N_HEAD_INNER) {
         // phase 2 - load weights and Q to shared memory
@@ -784,7 +800,7 @@ static __global__ void lightning_indexer_kernel_vec(
             float m_val = 0.0f;
             if constexpr (HAS_MASK) {
                 const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
-                m_val = __half2float(m_base[i_kv]);
+                m_val = nano_mask_value<RANGE>(m_base, i_kv);
             }
             dst_base[i_kv] = dst_shared[tid] + m_val;
         }
@@ -795,7 +811,7 @@ static __global__ void lightning_indexer_kernel_vec(
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
 // element is widened once for all heads, so no dot product needs a cross thread reduction
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, bool HAS_MASK = true>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, bool HAS_MASK = true, bool RANGE = false>
 static __global__ void lightning_indexer_kernel_tile(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -946,12 +962,436 @@ static __global__ void lightning_indexer_kernel_tile(
             float m_val = 0.0f;
             if constexpr (HAS_MASK) {
                 const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
-                m_val = __half2float(m_base[i_kv]);
+                m_val = nano_mask_value<RANGE>(m_base, i_kv);
             }
             dst_base[i_kv] = score[j] + m_val;
         }
     }
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Split the query once per prompt tile. Each packed row is shared across
+// all 64-key blocks, including the zero-padded tail of the last tile.
+static __global__ void nano_pack_index_queries(
+        const float * __restrict__ q, half * __restrict__ packed, int n_batch, size_t nbq1, size_t nbq2) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 32;
+    const int token = row / 4;
+    const int offset = 4 * (threadIdx.x % 32);
+    float4 value = make_float4(0, 0, 0, 0);
+    if (token < n_batch) {
+        const char * src = (const char *) q + token * nbq2 + (row % 4) * nbq1;
+        value = ((const float4 *) src)[offset / 4];
+    }
+    const float v[4] = {value.x, value.y, value.z, value.w};
+    const int dst = row * 256 + offset;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        lightning_indexer_split16(v[j], packed[dst+j], packed[dst+128+j]);
+    }
+}
+
+// Stage at most 16K keys at a time (4 MiB) for reuse by multiple
+// query tiles. Round once to the same F16 value used in the WMMA path.
+// Grid X is a multiple of eight blocks so the 64-key tail is zeroed.
+static __global__ void nano_pack_index_keys(
+        const char * __restrict__ k, half * __restrict__ staged, int nk, size_t nbk2) {
+    constexpr dequantize_V_t dequantize = get_dequantize_V<GGML_TYPE_Q8_0, float, 4>();
+    const int row = blockIdx.x * 8 + threadIdx.x / 32;
+    const int off = 4 * (threadIdx.x % 32);
+    float4 key = make_float4(0, 0, 0, 0);
+    if (row < nk) {
+        dequantize(k + row * nbk2, &key, off);
+    }
+    half2 * dst = (half2 *) (staged + row * 128 + off);
+    dst[0] = make_half2(key.x, key.y);
+    dst[1] = make_half2(key.z, key.w);
+}
+
+// 16 queries x 4 heads share 64 keys. The SIMT tile already rounds the
+// dequantized keys to F16. Keep the low bits of each F32 query as a second
+// scaled half, and add each 16-wide tensor-core product in ordinary FP32.
+template <bool RANGE, bool STAGED = false>
+static __global__ void __launch_bounds__(256, 2) nano_index_wmma(
+        const half * __restrict__ packed, const char * __restrict__ k, const float * __restrict__ w,
+        const half * __restrict__ mask, float * __restrict__ dst, int n_batch, int n_kv,
+        size_t nbk2, size_t nbw1, size_t nbm1, size_t nb1, int first) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    constexpr int stride = 72;
+    constexpr int tile = 64;
+    constexpr dequantize_V_t dequantize = get_dequantize_V<GGML_TYPE_Q8_0, float, 4>();
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int query0 = blockIdx.y * 16;
+    const int key0 = first + blockIdx.x * tile;
+    const int qr = (warp / 2) * 16, kr = (warp % 2) * 32;
+    __shared__ __align__(32) unsigned char storage[3 * tile * stride * sizeof(half)];
+    half * keys = (half *) storage;
+    half * hi = keys + tile * stride;
+    half * lo = hi + tile * stride;
+    using accum = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
+    accum main[2], residual[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        wmma::fill_fragment(main[j], 0.0f);
+        wmma::fill_fragment(residual[j], 0.0f);
+    }
+
+#pragma unroll 1
+    for (int d = 0; d < 128; d += tile) {
+        if (d) {
+            __syncthreads();
+        }
+        if constexpr (STAGED) {
+            // Eight lanes cover a row in one 128-byte transaction. All
+            // packed rows and the padded shared rows are uint4-aligned.
+            const int c = 8 * (tid % 8);
+#pragma unroll
+            for (int r = tid / 8; r < tile; r += 32) {
+                const int src = (blockIdx.x * tile + r) * 128 + d + c;
+                const int pos = (query0 * 4 + r) * 256 + d + c;
+                const int off = r * stride + c;
+                *(uint4 *) (keys + off) = *(const uint4 *) ((const half *) k + src);
+                *(uint4 *) (hi + off)   = *(const uint4 *) (packed + pos);
+                *(uint4 *) (lo + off)   = *(const uint4 *) (packed + pos + 128);
+            }
+        } else {
+            const int c = 4 * (tid % 16);
+#pragma unroll
+            for (int r = tid / 16; r < tile; r += 16) {
+                float4 key = make_float4(0, 0, 0, 0);
+                if (key0 + r < n_kv) {
+                    dequantize(k + (key0 + r) * nbk2, &key, d + c);
+                }
+                const int off = r * stride + c;
+                ((half2 *) (keys + off))[0] = make_half2(key.x, key.y);
+                ((half2 *) (keys + off))[1] = make_half2(key.z, key.w);
+
+                const int pos = (query0 * 4 + r) * 256 + d + c;
+                *(uint2 *) (hi + off) = *(const uint2 *) (packed + pos);
+                *(uint2 *) (lo + off) = *(const uint2 *) (packed + pos + 128);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int c0 = 0; c0 < tile; c0 += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> qh, ql;
+            wmma::load_matrix_sync(qh, hi + qr * stride + c0, stride);
+            wmma::load_matrix_sync(ql, lo + qr * stride + c0, stride);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> key;
+                wmma::load_matrix_sync(key, keys + (kr + j * 16) * stride + c0, stride);
+                accum term;
+                wmma::fill_fragment(term, 0.0f);
+                wmma::mma_sync(term, qh, key, term);
+                wmma::mma_sync(residual[j], ql, key, residual[j]);
+#pragma unroll
+                for (int i = 0; i < term.num_elements; ++i) {
+                    main[j].x[i] += term.x[i];
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    float * dots = (float *) storage;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int i = 0; i < main[j].num_elements; ++i) {
+            main[j].x[i] += residual[j].x[i] * (1.0f / 2048.0f);
+        }
+        wmma::store_matrix_sync(dots + qr * tile + kr + j * 16, main[j], tile, wmma::mem_row_major);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int row = tid / tile; row < 16; row += 4) {
+        const int token = query0 + row, col = key0 + tid % tile;
+        if (token < n_batch && col < n_kv) {
+            const float * weights = (const float *) ((const char *) w + token * nbw1);
+            const half * m = (const half *) ((const char *) mask + token * nbm1);
+            float score = 0;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                score += fmaxf(dots[(4 * row + h) * tile + tid % tile], 0.f) * weights[h];
+            }
+            ((float *) ((char *) dst + token * nb1))[col] = score + nano_mask_value<RANGE>(m, col);
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Nano prefill. Each warp scores two queries against 128 keys. A thread owns
+// four keys and all four heads, with the same serial F32 dot products as tile.
+template <bool RANGE>
+static __global__ void __launch_bounds__(256, 2) nano_index_tile(
+        const float * __restrict__ q, const char * __restrict__ k, const float * __restrict__ w,
+        const half * __restrict__ mask, float * __restrict__ dst, int n_batch, int n_kv,
+        size_t nbq1, size_t nbq2, size_t nbk2, size_t nbw1, size_t nbm1, size_t nb1) {
+    constexpr int KEYS = 128, TOKENS = 16, HEADS = 4;
+    constexpr dequantize_V_t dequantize = get_dequantize_V<GGML_TYPE_Q8_0, float, 4>();
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = 32*warp + lane;
+    const int kv0  = blockIdx.x*KEYS;
+    const int q0   = blockIdx.y*TOKENS;
+    // Stage 32 dimensions at a time. An odd pair stride keeps the keys of
+    // consecutive lanes in distinct banks. Each query read is a broadcast.
+    __shared__ float2 keys[KEYS][17];
+    __shared__ float2 queries[TOKENS][HEADS][17];
+    float dots[2][HEADS][4] = {};
+
+#pragma unroll 1
+    for (int d = 0; d < 128; d += 32) {
+        if (d > 0) {
+            __syncthreads();
+        }
+        const int c = tid % 8;
+#pragma unroll
+        for (int r = tid / 8; r < KEYS; r += 32) {
+            float4 v = make_float4(0, 0, 0, 0);
+            if (kv0 + r < n_kv) {
+                dequantize(k + (kv0 + r)*nbk2, &v, d + 4*c);
+            }
+            // Preserve the F16 rounding of lightning_indexer_kernel_tile.
+            keys[r][2*c + 0] = __half22float2(make_half2(v.x, v.y));
+            keys[r][2*c + 1] = __half22float2(make_half2(v.z, v.w));
+        }
+#pragma unroll
+        for (int r = tid / 8; r < TOKENS*HEADS; r += 32) {
+            const int t = r / HEADS, h = r % HEADS;
+            float4 v = make_float4(0, 0, 0, 0);
+            if (q0 + t < n_batch) {
+                const char * row = (const char *) q + (q0 + t)*nbq2 + h*nbq1;
+                v = ((const float4 *) row)[d/4 + c];
+            }
+            queries[t][h][2*c + 0] = make_float2(v.x, v.y);
+            queries[t][h][2*c + 1] = make_float2(v.z, v.w);
+        }
+        __syncthreads();
+
+#pragma unroll 2
+        for (int p = 0; p < 16; ++p) {
+            float2 kv[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                kv[j] = keys[lane + 32*j][p];
+            }
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+#pragma unroll
+                for (int h = 0; h < HEADS; ++h) {
+                    const float2 qv = queries[warp + 8*t][h][p];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        dots[t][h][j] = fmaf(kv[j].x, qv.x, dots[t][h][j]);
+                        dots[t][h][j] = fmaf(kv[j].y, qv.y, dots[t][h][j]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const int token = q0 + warp + 8*t;
+        if (token >= n_batch) {
+            continue;
+        }
+        const float * weights = (const float *) ((const char *) w + token*nbw1);
+        const half * m = (const half *) ((const char *) mask + token*nbm1);
+        float * out = (float *) ((char *) dst + token*nb1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = kv0 + lane + 32*j;
+            if (col < n_kv) {
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < HEADS; ++h) {
+                    score += fmaxf(dots[t][h][j], 0.0f)*weights[h];
+                }
+                out[col] = score + nano_mask_value<RANGE>(m, col);
+            }
+        }
+    }
+}
+
+// Nano decode: eight lanes per key, with the original 32-lane reduction
+// order. Each lane computes the four partial sums that previously lived at
+// lanes l, l+8, l+16 and l+24. The verification rows share K.
+template<int NT, bool PAIR = false>
+static __global__ void __launch_bounds__(256, 3) nano_index_decode(
+        const float * __restrict__ q, const char * __restrict__ k, const float * __restrict__ w,
+        const half * __restrict__ mask, float * __restrict__ dst, int n_kv,
+        size_t nbq1, size_t nbq2, size_t nbk2, size_t nbw1, size_t nbm1, size_t nb1) {
+    constexpr dequantize_V_t dequantize = get_dequantize_V<GGML_TYPE_Q8_0, float, 4>();
+    const int tid = threadIdx.x;
+    const int lane = tid % 8;
+    constexpr int NK = PAIR ? 2 : 1;
+    const int first = blockIdx.x * (NK * 32);
+    const int row0 = tid / 8;
+    __shared__ float4 queries[NT * 4][32];
+    __shared__ float weights[NT * 4];
+    for (int i = tid; i < NT * 4 * 32; i += 256) {
+        const int row = i / 32;
+        const char * src = (const char *) q + (row / 4) * nbq2 + (row % 4) * nbq1;
+        queries[row][tid % 32] = ((const float4 *) src)[tid % 32];
+    }
+    if (tid < NT * 4) {
+        weights[tid] = ((const float *) ((const char *) w + (tid / 4) * nbw1))[tid % 4];
+    }
+
+    // Q8_0 keys occupy 17 aligned uint2 loads. Stage 64 consecutive
+    // keys with a pitch of 40 words to separate the four groups of eight
+    // lanes into distinct shared banks. Zero-pad only the last tile.
+    static_assert(QK8_0 == 32 && 4*sizeof(block_q8_0) == 17*sizeof(uint2), "unexpected Q8_0 layout");
+    __shared__ uint2 stage[PAIR ? 64 : 1][20];
+    if constexpr (PAIR) {
+        const uint2 * src = (const uint2 *) k + (size_t) first * 17;
+#pragma unroll
+        for (int i = tid; i < 64 * 17; i += 256) {
+            stage[i / 17][i % 17] = first + i / 17 < n_kv ? src[i] : make_uint2(0, 0);
+        }
+        __syncthreads();
+    }
+
+    float4 keys[NK][4];
+#pragma unroll
+    for (int j = 0; j < NK; ++j) {
+        const int row = row0 + 32*j;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            if constexpr (PAIR) {
+                dequantize(stage[row], &keys[j][b], 32*b + 4*lane);
+            } else {
+                keys[j][b] = make_float4(0, 0, 0, 0);
+                if (first + row < n_kv) {
+                    dequantize(k + (first + row) * nbk2, &keys[j][b], 32*b + 4*lane);
+                }
+            }
+        }
+    }
+    if constexpr (!PAIR) {
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float score[NK] = {};
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float dot[NK][4] = {};
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const float4 v = queries[4*t + h][8*b + lane];
+#pragma unroll
+                for (int j = 0; j < NK; ++j) {
+                    ggml_cuda_mad(dot[j][b], v.x, keys[j][b].x);
+                    ggml_cuda_mad(dot[j][b], v.y, keys[j][b].y);
+                    ggml_cuda_mad(dot[j][b], v.z, keys[j][b].z);
+                    ggml_cuda_mad(dot[j][b], v.w, keys[j][b].w);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NK; ++j) {
+                const float both = __fadd_rn(__fadd_rn(dot[j][0], dot[j][2]), __fadd_rn(dot[j][1], dot[j][3]));
+                const float sum = warp_reduce_sum<8>(both);
+                score[j] += (sum > 0.0f ? sum : 0.0f) * weights[4*t + h];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NK; ++j) {
+            const int key = first + row0 + 32*j;
+            if (lane == 0 && key < n_kv) {
+                const half * m = (const half *) ((const char *) mask + t*nbm1);
+                ((float *) ((char *) dst + t*nb1))[key] = score[j] + nano_mask_value<true>(m, key);
+            }
+        }
+    }
+}
+
+// Adjacent Q8_0 keys fit 17 aligned uint4 loads. One group of eight
+// lanes shares each pair and its query fragments. Full tiles only.
+template<int NT, int THREADS>
+static __global__ void __launch_bounds__(THREADS, 768 / THREADS) nano_index_pairs(
+        const float * __restrict__ q, const uint4 * __restrict__ k, const float * __restrict__ w,
+        const half * __restrict__ mask, float * __restrict__ dst,
+        size_t nbq1, size_t nbq2, size_t nbw1, size_t nbm1, size_t nb1) {
+    static_assert(QK8_0 == 32 && 8*sizeof(block_q8_0) == 17*sizeof(uint4), "unexpected Q8_0 pair size");
+    constexpr int groups = THREADS/8;
+    constexpr dequantize_V_t dequantize = get_dequantize_V<GGML_TYPE_Q8_0, float, 4>();
+    const int tid = threadIdx.x;
+    const int lane = tid % 8;
+    const int group = tid / 8;
+    const int first = blockIdx.x * groups;
+    __shared__ float4 queries[NT * 4][32];
+    __shared__ float weights[NT * 4];
+    // 72 words per pair offset neighboring groups by eight shared banks.
+    __shared__ uint4 stage[groups][18];
+#pragma unroll
+    for (int i = tid; i < groups * 17; i += THREADS) {
+        stage[i / 17][i % 17] = k[(size_t) first*17 + i];
+    }
+#pragma unroll
+    for (int i = tid; i < NT * 4 * 32; i += THREADS) {
+        const int row = i / 32;
+        const char * src = (const char *) q + (row / 4) * nbq2 + (row % 4) * nbq1;
+        queries[row][i % 32] = ((const float4 *) src)[i % 32];
+    }
+    if (tid < NT * 4) {
+        weights[tid] = ((const float *) ((const char *) w + (tid / 4) * nbw1))[tid % 4];
+    }
+    __syncthreads();
+
+    float4 keys[2][4];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            dequantize(stage[group], &keys[j][b], 128*j + 32*b + 4*lane);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float dot[2][4] = {};
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const float4 v = queries[4*t + h][8*b + lane];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    ggml_cuda_mad(dot[j][b], v.x, keys[j][b].x);
+                    ggml_cuda_mad(dot[j][b], v.y, keys[j][b].y);
+                    ggml_cuda_mad(dot[j][b], v.z, keys[j][b].z);
+                    ggml_cuda_mad(dot[j][b], v.w, keys[j][b].w);
+                }
+            }
+            float p[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                p[j] = __fadd_rn(__fadd_rn(dot[j][0], dot[j][2]), __fadd_rn(dot[j][1], dot[j][3]));
+            }
+            // In the XOR-4 step send the odd key up and the even key
+            // down. Continue the same XOR-2 and XOR-1 tree independently.
+            const float sent = lane < 4 ? p[1] : p[0];
+            const float kept = lane < 4 ? p[0] : p[1];
+            const float peer = ggml_cuda_shfl_xor(sent, 4, 8);
+            const float sum = warp_reduce_sum<4>(__fadd_rn(kept, peer));
+            score += (sum > 0.0f ? sum : 0.0f) * weights[4*t + h];
+        }
+        if (lane % 4 == 0) {
+            const int key = 2*(first + group) + lane/4;
+            const half * m = (const half *) ((const char *) mask + t*nbm1);
+            float * out = (float *) ((char *) dst + t*nb1);
+            out[key] = score + nano_mask_value<true>(m, key);
+        }
+    }
+}
+#endif
 
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
@@ -977,7 +1417,10 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(  w->type == GGML_TYPE_F32);
-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    const bool range = m->type == GGML_TYPE_I32 && m->ne[0] == 4;
+    GGML_ASSERT(range || m->type == GGML_TYPE_F16);
+    GGML_ASSERT(!range || (q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] > 0 &&
+                           q->ne[3] == 1 && k->type == GGML_TYPE_Q8_0));
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -1011,7 +1454,9 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const float *   q_d = (const float *)   q->data;
     const char  *   k_d = (const char  *)   k->data;
     const float *   w_d = (const float *)   w->data;
-    const half  *   m_d = (const half  *)   m->data;
+    const int mask_start = dst->op_params[0];
+    GGML_ASSERT(mask_start >= 0 && mask_start + neq2 <= nem1);
+    const half  *   m_d = (const half *) ((const char *) m->data + mask_start*nbm1);
     float       * dst_d = (      float *) dst->data;
 
     const int device = ggml_cuda_get_device();
@@ -1090,6 +1535,60 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        static const int nano_tile = [] {
+            const char * value = std::getenv("THUNDER_NEMO_INDEX_TILE");
+            return value && value[0] >= '1' && value[0] <= '3' && !value[1] ? value[0] - '0' : 0;
+        }();
+        if (nano_tile && n_stream == 1 && n_batch >= 16 && n_kv >= 4096 && k->type == GGML_TYPE_Q8_0 &&
+                (cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_AMPERE_GA10X)) {
+            if (nano_tile >= 2) {
+                const dim3 grid((n_kv + 63)/64, (n_batch + 15)/16);
+                constexpr int chunk = 16384;
+                const bool stage = nano_tile == 3 && n_batch >= 64;
+                const size_t query_size = (size_t) grid.y * 64 * 256;
+                ggml_cuda_pool_alloc<half> packed(ctx.pool(), query_size + (stage ? 128 * chunk : 0));
+                nano_pack_index_queries<<<grid.y * 8, 256, 0, ctx.stream()>>>(
+                        q_d, packed.get(), n_batch, nbq1, nbq2);
+                if (stage) {
+                    half * keys = packed.get() + query_size;
+                    for (int first = 0; first < n_kv; first += chunk) {
+                        const int count = n_kv - first < chunk ? n_kv - first : chunk;
+                        const dim3 blocks((count + 63)/64, grid.y);
+                        nano_pack_index_keys<<<blocks.x * 8, 256, 0, ctx.stream()>>>(
+                                k_d + first * nbk2, keys, count, nbk2);
+                        if (range) {
+                            nano_index_wmma<true, true><<<blocks, 256, 0, ctx.stream()>>>(
+                                    packed.get(), (const char *) keys, w_d, m_d, dst_d, n_batch, n_kv,
+                                    nbk2, nbw1, nbm1, nb1, first);
+                        } else {
+                            nano_index_wmma<false, true><<<blocks, 256, 0, ctx.stream()>>>(
+                                    packed.get(), (const char *) keys, w_d, m_d, dst_d, n_batch, n_kv,
+                                    nbk2, nbw1, nbm1, nb1, first);
+                        }
+                    }
+                } else if (range) {
+                    nano_index_wmma<true><<<grid, 256, 0, ctx.stream()>>>(
+                            packed.get(), k_d, w_d, m_d, dst_d, n_batch, n_kv, nbk2, nbw1, nbm1, nb1, 0);
+                } else {
+                    nano_index_wmma<false><<<grid, 256, 0, ctx.stream()>>>(
+                            packed.get(), k_d, w_d, m_d, dst_d, n_batch, n_kv, nbk2, nbw1, nbm1, nb1, 0);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+            const dim3 grid((n_kv + 127)/128, (n_batch + 15)/16);
+            if (range) {
+                nano_index_tile<true><<<grid, dim3(32, 8), 0, ctx.stream()>>>(
+                        q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nbq1, nbq2, nbk2, nbw1, nbm1, nb1);
+            } else {
+                nano_index_tile<false><<<grid, dim3(32, 8), 0, ctx.stream()>>>(
+                        q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nbq1, nbq2, nbk2, nbw1, nbm1, nb1);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+#endif
         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int K_VECS_PER_BLOCK = 64;
@@ -1099,6 +1598,14 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         int num_batch_blocks = (n_batch + LIGHTNING_INDEXER_TILE_TOKENS - 1) / LIGHTNING_INDEXER_TILE_TOKENS;
         dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
 
+        if (range) {
+            lightning_indexer_kernel_tile<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, GGML_TYPE_Q8_0, true, true>
+                <<<grid, block, 0, ctx.stream()>>>(
+                    q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3,
+                    nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_Q4_0)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_Q4_1)
@@ -1118,6 +1625,81 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
         dim3 grid(num_kv_blocks, n_batch, n_stream);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (range && n_batch >= 1 && n_batch <= 3 && n_stream == 1 &&
+                n_kv >= 8192 && ggml_cuda_is_aligned(q, 16) &&
+                (cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_AMPERE_GA10X)) {
+            static const bool enabled = [] {
+                const char * value = std::getenv("THUNDER_NEMO_INDEX_DECODE");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            static const bool pair = [] {
+                const char * value = std::getenv("THUNDER_NEMO_INDEX_PAIR");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            if (enabled && pair && k->type == GGML_TYPE_Q8_0 && nek0 == 128 && nek1 == 1 && nek3 == 1 &&
+                    nbk2 == 4*sizeof(block_q8_0) && ggml_cuda_is_aligned(k, alignof(uint2))) {
+                static const bool stride = [] {
+                    const char * value = std::getenv("THUNDER_NEMO_INDEX_STRIDE");
+                    return value && std::strcmp(value, "1") == 0;
+                }();
+                // Individual keys are 136 bytes. Only the pair must be uint4-aligned.
+                if (stride && n_kv % 64 == 0 && (uintptr_t) k_d % alignof(uint4) == 0) {
+                    const uint4 * pairs = (const uint4 *) k_d;
+                    if (n_batch == 1) {
+                        nano_index_pairs<1, 128><<<n_kv/32, 128, 0, ctx.stream()>>>(
+                                q_d, pairs, w_d, m_d, dst_d, nbq1, nbq2, nbw1, nbm1, nb1);
+                    } else if (n_batch == 2) {
+                        nano_index_pairs<2, 128><<<n_kv/32, 128, 0, ctx.stream()>>>(
+                                q_d, pairs, w_d, m_d, dst_d, nbq1, nbq2, nbw1, nbm1, nb1);
+                    } else {
+                        nano_index_pairs<3, 256><<<n_kv/64, 256, 0, ctx.stream()>>>(
+                                q_d, pairs, w_d, m_d, dst_d, nbq1, nbq2, nbw1, nbm1, nb1);
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                    static const bool logged = [] {
+                        GGML_LOG_INFO("NemoChonk: paired Q8 index scoring with lane exchange\n");
+                        return true;
+                    }();
+                    GGML_UNUSED(logged);
+                    return;
+                }
+                const int blocks = (n_kv - 1)/64 + 1;
+                if (n_batch == 1) {
+                    nano_index_decode<1, true><<<blocks, 256, 0, ctx.stream()>>>(
+                            q_d, k_d, w_d, m_d, dst_d, n_kv, nbq1, nbq2, nbk2, nbw1, nbm1, nb1);
+                } else if (n_batch == 2) {
+                    nano_index_decode<2, true><<<blocks, 256, 0, ctx.stream()>>>(
+                            q_d, k_d, w_d, m_d, dst_d, n_kv, nbq1, nbq2, nbk2, nbw1, nbm1, nb1);
+                } else {
+                    nano_index_decode<3, true><<<blocks, 256, 0, ctx.stream()>>>(
+                            q_d, k_d, w_d, m_d, dst_d, n_kv, nbq1, nbq2, nbk2, nbw1, nbm1, nb1);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+            if (enabled && n_batch > 1) {
+                const int blocks = (n_kv + 31)/32;
+                if (n_batch == 2) {
+                    nano_index_decode<2><<<blocks, 256, 0, ctx.stream()>>>(
+                            q_d, k_d, w_d, m_d, dst_d, n_kv, nbq1, nbq2, nbk2, nbw1, nbm1, nb1);
+                } else {
+                    nano_index_decode<3><<<blocks, 256, 0, ctx.stream()>>>(
+                            q_d, k_d, w_d, m_d, dst_d, n_kv, nbq1, nbq2, nbk2, nbw1, nbm1, nb1);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
+#endif
+        if (range) {
+            lightning_indexer_kernel_vec<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, GGML_TYPE_Q8_0, true, true>
+                <<<grid, block, 0, ctx.stream()>>>(
+                    q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3,
+                    nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_F16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_0)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_1)
@@ -1343,6 +1925,10 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
     }
 
     if (neq1 != 64 && neq1 != 32 && neq1 != 4) {
+        return false;
+    }
+    if (m->type != GGML_TYPE_F16 && !(m->type == GGML_TYPE_I32 && nem0 == 4 &&
+            neq1 == 4 && neq2 > 0 && neq3 == 1 && k->type == GGML_TYPE_Q8_0)) {
         return false;
     }
 

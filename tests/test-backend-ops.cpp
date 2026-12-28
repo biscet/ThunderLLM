@@ -16,6 +16,7 @@
 
 
 #include "ggml.h"
+#include "ggml-nemo.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -5781,6 +5782,57 @@ static bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
 
     return false;
 }
+
+struct test_nemo_mask : public test_get_rows {
+    explicit test_nemo_mask(int tokens) : test_get_rows(GGML_TYPE_F16, 1, 8192, 2048, tokens) {}
+    std::string op_desc(ggml_tensor *) override { return "NEMO_MASK"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, m, be1);
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r, be1);
+        return ggml_nemo_compact_mask(ctx, mask, ids);
+    }
+};
+
+struct test_nemo_kv : public test_get_rows {
+    explicit test_nemo_kv(ggml_type type) : test_get_rows(type, 256, 4096, 2048) {}
+    std::string op_desc(ggml_tensor *) override { return "NEMO_KV"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * table = ggml_new_tensor_2d(ctx, type, n, m);
+        auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, r);
+        return ggml_nemo_get_rows_f16(ctx, table, ids);
+    }
+};
+
+// NemoChonk residual write followed by the next three-stream read.
+struct test_mix3 : public test_case {
+    const ggml_type mix_type;
+    const int64_t width;
+    ggml_tensor * sum = nullptr;
+    ggml_tensor * out = nullptr;
+
+    test_mix3(ggml_type mix_type, int64_t width) : mix_type(mix_type), width(width) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MIX3"; }
+    std::string vars() override { return VARS_TO_STR2(mix_type, width); }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { sum, out }; }
+
+    // The CPU BF16 dot product rounds the stream input to BF16. CUDA keeps it in F32.
+    double max_nmse_err() override { return 1e-5; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mix     = ggml_new_tensor_2d(ctx, mix_type, 3, 3);
+        ggml_tensor * streams = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  3, width);
+        ggml_tensor * write   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  1, 3);
+        ggml_tensor * update  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  1, width);
+        ggml_tensor * read    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  3, 1);
+        sum = ggml_add(ctx, ggml_mul_mat(ctx, mix, streams), ggml_mul_mat(ctx, write, update));
+        out = ggml_mul_mat(ctx, read, sum);
+        return out;
+    }
+};
 
 // GGML_OP_MUL_MAT
 struct test_mul_mat : public test_case {
@@ -12581,6 +12633,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 512, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 509, 2051, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 509, 2051, {1, 1}, {1, 1}));
+    // Nano decode, four-token verification, 64-token prefill and a partial CUDA block.
+    for (int tokens : { 1, 2, 128, 256 }) {
+        test_cases.emplace_back(new test_nemo_mask(tokens));
+    }
+    test_cases.emplace_back(new test_nemo_kv(GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_nemo_kv(GGML_TYPE_F16));
+    for (int width : { 3072, 3072*4, 3072*64, 3073 }) {
+        test_cases.emplace_back(new test_mix3(GGML_TYPE_BF16, width));
+        test_cases.emplace_back(new test_mix3(GGML_TYPE_F16, width));
+    }
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 256, {1, 1}, {1, 1}));
     // FP8 views with an odd byte offset must use the cuBLAS fallback instead of MMVF.

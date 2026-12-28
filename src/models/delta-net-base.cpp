@@ -3,6 +3,8 @@
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib>
+
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net(
@@ -167,7 +169,6 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const auto kv_head = mctx_cur->get_head();
 
-    const int64_t n_pend       = cparams.n_rs_seq + 1;
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
@@ -178,6 +179,12 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     const int64_t g0  = g->ne[0];
 
     const size_t row_size = ggml_row_size(ssm_states_all->type, hparams.n_embd_s());
+
+    // The rollback interval counts tokens, but a token can contain multiple GDN steps.
+    const int64_t n_steps = inp->n_rep_stride;
+    const int64_t n_gdn   = v->ne[2];
+    const int64_t n_pend  = (cparams.n_rs_seq + 1)*n_steps;
+    GGML_ASSERT(n_gdn == n_seq_tokens*n_steps);
 
     // the pending inputs of the cells: k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend] (the gates,
     // then the betas). The views of the ubatch cells keep the strides of these 4D views, so that -sm tensor can split
@@ -204,7 +211,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
     const auto store_inputs = [&]() {
-        const int64_t n_st = std::min(n_seq_tokens, n_pend);
+        const int64_t n_st = std::min(n_gdn, n_pend);
 
         const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
             ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
@@ -221,17 +228,30 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+    // Only this graph pads the value to 128 and consumes every third read.
+    // Mark it explicitly: ordinary GDN tensors can have the same dimensions.
+    if (model.arch == LLM_ARCH_NEMOCHONK && !cparams.training && cparams.n_seq_max == 1 &&
+            n_seqs == 1 && n_steps == 3 && n_seq_tokens <= 3 && n_gdn <= n_pend &&
+            H_k == 24 && H_v == 24 && S_k == 128 && S_v == 128 && hparams.ssm_d_inner == 64*H_v && g0 == 1) {
+        static const int mode = [] {
+            const char * p = std::getenv("THUNDER_NEMO_GDN");
+            return p && (p[0] == '1' || p[0] == '2') && !p[1] ? p[0] - '0' : 0;
+        }();
+        if (mode) {
+            ggml_set_name(result, mode == 2 ? "nemo_gdn_short" : "nemo_gdn_replay");
+        }
+    }
 
-    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
+    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_gdn, n_seqs,
             ggml_row_size(result->type, S_v),
             ggml_row_size(result->type, S_v*H_v),
-            ggml_row_size(result->type, S_v*H_v*n_seq_tokens), 0);
+            ggml_row_size(result->type, S_v*H_v*n_gdn), 0);
     cb(output, "attn_output", il);
 
     // keep: the state after the replay, else the final state
     ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
             ggml_row_size(result->type, hparams.n_embd_s()),
-            ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
+            ggml_row_size(result->type, S_v*H_v*n_gdn*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
     store_inputs();

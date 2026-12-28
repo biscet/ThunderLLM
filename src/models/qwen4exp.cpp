@@ -912,33 +912,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     }
 
     if (draft_ring) {
-        const int64_t n_rows = cur->ne[1];
-        GGML_ASSERT(n_rows <= t_draft_ring->ne[0]);
-
-        ggml_tensor * top1 = compact_top1;
-        if (draft_ring_ptop) {
-
-
-            ggml_tensor * ids10 = ggml_top_k(ctx0, cur, 10);
-            ggml_tensor * vals  = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, cur, 1, cur->ne[0], n_rows), ids10);
-            ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, vals, 10, n_rows));
-            ggml_tensor * ptop  = ggml_cont(ctx0, ggml_view_2d(ctx0, probs, 1, n_rows, probs->nb[1], 0));
-            cb(ptop, "draft_ptop", -1);
-            res->t_draft_ptop = ptop;
-            ggml_build_forward_expand(gf, ptop);
-
-            top1 = ggml_cont(ctx0, ggml_view_2d(ctx0, ids10, 1, n_rows, ids10->nb[1], 0));
-        } else if (!top1) {
-            top1 = ggml_top_k(ctx0, cur, 1);
-        }
-        cb(top1, "draft_top1", -1);
-        res->t_draft_top1 = top1;
-        ggml_build_forward_expand(gf, top1);
-
-        ggml_tensor * ring_rows = ggml_view_1d(ctx0, t_draft_ring, n_rows, 0);
-        ggml_tensor * ring_cpy  = ggml_cpy(ctx0, ggml_reshape_1d(ctx0, top1, n_rows), ring_rows);
-        ggml_set_name(ring_cpy, "draft_ring_cpy");
-        ggml_build_forward_expand(gf, ring_cpy);
+        build_draft_ring(cur, compact_top1);
     }
 }
 

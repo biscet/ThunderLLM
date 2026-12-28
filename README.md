@@ -4,18 +4,20 @@
 
 Run GGUF models locally on Volta and mixed NVIDIA GPUs. ThunderLLM builds on llama.cpp and includes an OpenAI-compatible HTTP server, a CLI and a quantizer.
 
-## What's new in v2.3.0
+## What's new in v3.0.0
 
-| Swift on Volta | How to use it |
+Run [Mistral 5 Nano 95B A7B Preview](docs/mistral-nano.md) on an RTX 3060 (12 GiB) and a V100 (32 GiB). The Q3 profile decoded **104.24 tokens/s** across six short responses. A fresh 261,888-token prompt took **238.4 s** to process.
+
+| Feature | How to use it |
 | --- | --- |
-| [External MTP](docs/swift-volta.md#external-mtp) | Attach a local draft with `--mtp-gguf draft.gguf --draft-ids vocab.bin`. The loader replaces 22 dense tensors in the draft block in memory. Keep both original Standard shards. |
-| [Faster verification](docs/swift-volta.md#upgrading-to-v230) | Add `--optimize-mtp` to a Standard launch with compact draft IDs. The server can reuse repeated text, select a draft token directly on the V100 and transfer fewer scores for eligible sampling settings. |
-| [Paired V100 runs](docs/benchmarks/swift-volta-v23.md) | With a tuned draft and the new runtime paths, decode rose from **215.34 to 223.75 tokens/s** across 48 Russian prompts and from **151.47 to 220.96** on seven requests with penalties. All 250 comparison pairs matched on the observed output and reasoning checks. |
-| [Upgrade](https://github.com/biscet/ThunderLLM/releases/tag/v2.3.0) | Rebuild the server and libraries together. Both MTP options are opt-in. The release includes the runtime and benchmark data. Supply model weights separately. |
+| [Two 256K text profiles](profiles/README.md#mistral-5-nano-95b-a7b-preview-at-256k) | Q3 keeps all routed experts on the GPUs. Q4 places the expert matrices of five blocks on the CPU. The 262,144-token slot includes the answer. Only Q3 was tested near capacity. |
+| [External MTP](docs/mistral-nano.md#runtime-details) | Pass a matching MXFP4 draft with `--draft-model`. Q3 proposes up to two tokens per step and Q4 up to three. The target verifies every proposal. Omit the option for target-only decoding. |
+| [CUDA and measurements](docs/mistral-nano.md#measured-q3-context-use) | Q3 combines recurrent updates and grouped projections and fetches selected KV rows. At 261,888 tokens it read **1,098.7 tokens/s** and generated **98.6 tokens/s**. Both builds retrieved the code, but the reasoning differed. |
+| [Upgrading from v2](docs/mistral-nano.md#upgrading-from-v2) | Rebuild the server, shared libraries and linked applications together for ABI 3. Supply the GGUFs separately. Existing Swift launch commands still work. |
 
 ## What the fork adds
 
-ThunderLLM builds on llama.cpp revision `abca6920`. It combines the NVIDIA V100 backend from llama.cpp-v100 and EAGLE4 from cafe-llama.cpp with changes for Qwen, GLM, mixed-GPU serving and LibreChat. [Upstream base](https://github.com/ggml-org/llama.cpp/commit/abca6920035ed77c1d80eaf23d066e9d3a7c5b23) · [Source history and credits](docs/thunderllm-runtime.md) · [All changes since the fork point](https://github.com/biscet/ThunderLLM/compare/abca6920035ed77c1d80eaf23d066e9d3a7c5b23...runtime)
+ThunderLLM builds on llama.cpp revision `abca6920`. It combines the NVIDIA V100 backend from llama.cpp-v100 and EAGLE4 from cafe-llama.cpp with changes for Mistral, Qwen, GLM, mixed-GPU serving and LibreChat. [Upstream base](https://github.com/ggml-org/llama.cpp/commit/abca6920035ed77c1d80eaf23d066e9d3a7c5b23) · [Source history and credits](docs/thunderllm-runtime.md) · [All changes since the fork point](https://github.com/biscet/ThunderLLM/compare/abca6920035ed77c1d80eaf23d066e9d3a7c5b23...runtime)
 
 The released Qwen4 tokenizer and chat support incorporate later llama.cpp work. The source inventory identifies the origin of the CUDA kernels and their licenses. To list every changed path locally, run `git diff --find-renames --name-status abca6920 HEAD`. [Qwen4 source review](profiles/qwen4-source-review.json) · [Component credits and licenses](licenses/README.md)
 
@@ -23,6 +25,9 @@ The released Qwen4 tokenizer and chat support incorporate later llama.cpp work. 
 
 | Release | Feature | Details |
 | --- | --- | --- |
+| [v2.3.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.3.0) | [External MTP](docs/swift-volta.md#external-mtp) | Attach a local draft with `--mtp-gguf draft.gguf --draft-ids vocab.bin`. The loader replaces 22 dense tensors in the draft block in memory. Keep both original Standard shards. |
+|  | [Faster verification](docs/swift-volta.md#upgrading-to-v230) | Add `--optimize-mtp` to a Standard launch with compact draft IDs. The server can reuse repeated text, select a draft token directly on the V100 and transfer fewer scores for eligible sampling settings. |
+|  | [Paired V100 runs](docs/benchmarks/swift-volta-v23.md) | With a tuned draft and the new runtime paths, decode rose from **215.34 to 223.75 tokens/s** across 48 Russian prompts and from **151.47 to 220.96** on seven requests with penalties. All 250 comparison pairs matched on the observed output and reasoning checks. |
 | [v2.2.1](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.1) | [Fast with one local LoRA](docs/swift-volta.md#fast-with-one-lora) | Use `--fast --lora FILE.gguf` to apply one correction at scale 1.0. The profile checks the file and rejects stacked adapters. The v14 measurements used no correction. |
 | [v2.2.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.0) | [Volta v14](docs/swift-volta.md#upgrading-to-v220) | With Russian guidance, Standard decoded **247.02 tokens/s** and reproduced all 79 v13 answers. Fast converted 130 F16 projections to Q8_0 and reached **268.58 tokens/s**. |
 |  | [Cold prefill and MTP](docs/benchmarks/swift-volta-v14.md) | Standard read 56,524 tokens in **21.19 s**, Fast in **21.32 s**. MTP can reuse matching suffixes or shortlist vocabulary blocks. The target checks the full vocabulary. |
@@ -44,6 +49,7 @@ The released Qwen4 tokenizer and chat support incorporate later llama.cpp work. 
 
 | Feature | Behavior |
 | --- | --- |
+| Mistral 5 Nano 95B A7B Preview | The [NemoChonk runtime](docs/mistral-nano.md) pairs a sparse attention indexer with recurrent layers. Use RTX 3060 first and V100 second for [Q3](profiles/mistral-nano-256k-q3.json) or [Q4](profiles/mistral-nano-256k-q4.json). Both use Q8_0 KV and an optional draft on the V100. |
 | Qwen4 35B A3B on one 32 GiB V100 | The `qwen4-256k` profile runs both UD-Q4_K_M shards with 262,144 input tokens and room for 512 output tokens. Experts, token embeddings and both Q8_0 KV caches stay on the GPU. CUDA pins the 10.73 GiB per-layer n-gram embedding table (PLE) in host RAM. The draft uses the MTP block in the model. [Profile and hardware measurements](profiles/README.md#qwen4-35b-a3b-ud-q4_k_m-on-a-32-gib-v100) |
 | Qwen4 512K with vision | `qwen4-512k-vision` configures one slot for 524,288 input tokens plus 512 output tokens. The V100 runs the model and MTP. The RTX 3060 runs the vision projector. The launcher accepts a cgroup swap limit of up to 8 GiB. The 512K generation tests used both a restored prefix and an independent fill from an empty slot. [Profile](profiles/qwen4-512k-vision.json) · [Measurements through 512K](research/validation/qwen4-decode.md) |
 | Qwen4 256K with DFlash2 | The `qwen4-256k-dflash2` text profile places the target, draft and KV caches on a 32 GiB V100 and the PLE table on a 12 GiB RTX 3060. Supply both UD-Q4_K_M shards and a separate Q8_0 DFlash2 draft. The draft proposes three tokens per step by default. Switching to `--draft-length 2` can change the continuation. [Launch command](profiles/README.md#qwen4-256k-with-dflash2-and-gpu-resident-ple) · [MTP comparison](research/validation/volta-dflash2.md) |
@@ -129,7 +135,7 @@ The released Qwen4 tokenizer and chat support incorporate later llama.cpp work. 
 
 | Feature | Behavior |
 | --- | --- |
-| Checked launch commands | `profiles/launch.py` prints the command and environment for each of the five profiles. On execution it checks pinned artifact hashes, GPU identity, compute capability and active clients. The Qwen4 MTP profiles also check free VRAM, available host RAM and cgroup swap limits. The Qwen4 DFlash2 profile checks free VRAM on both GPUs. [Launcher](profiles/launch.py) |
+| Checked launch commands | `profiles/launch.py` prints the command and environment for all eight profiles. On execution it checks pinned artifact hashes, GPU identity, compute capability and active clients. The Qwen4 MTP profiles also check free VRAM, available host RAM and cgroup swap limits. The Qwen4 DFlash2 profile checks free VRAM on both GPUs. [Launcher](profiles/launch.py) |
 | V100 containers on x86_64 and POWER9 | The donor container recipe builds SM70 with NCCL and includes FFmpeg and numactl. On IBM AC922, a script generates a Podman CDI specification for individual GPUs or all GPUs with their driver libraries. `LLAMA_NUMA_MEMBIND` selects which NUMA nodes supply host memory. [Container recipe](.devops/v100-cuda.Dockerfile) · [AC922 device setup](.devops/v100-ac922-cdi.sh) · [Deployment guide](docs/v100/ai-deploy.en.md) |
 | Memory diagnostics by stage | Trace logs show free memory on each GPU and the change since the preceding sample at model load, buffer reservation, warmup, first prefill and first decode. The fit code can also report resident host pools. A separate probe measures GPU reads from pinned host memory across NUMA nodes and allocation methods. [Runtime counters](common/fit.cpp) · [Pinned-memory benchmark](tests/bench-pinned-read.cu) |
 | Building for a V100 alongside newer GPUs | When the CUDA architecture list includes SM70, CMake compiles the dedicated D256 attention and chunked GDN sources as SM70 objects and links them into the CUDA backend. The remaining sources can also target the other architectures in the same build. [CUDA build rules](ggml/src/ggml-cuda/CMakeLists.txt) |

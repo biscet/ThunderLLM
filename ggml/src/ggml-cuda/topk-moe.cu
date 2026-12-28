@@ -449,6 +449,79 @@ __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+// Give each channel an independent sigmoid, then select in one warp
+// per row. All logits are read before any potentially aliasing outputs.
+template<int unroll_rank>
+static __global__ void nemo_router(const float * logits, float * weights, int32_t * ids,
+        const float * bias, int rows, float clamp_val, float scale_val) {
+    __shared__ float probs[3][512], scores[3][512];
+    const int row = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int col = 32*row + lane;
+    ggml_cuda_pdl_sync();
+    const float b = bias[col];
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        if (r < rows) {
+            const float p = 1.f / (1.f + expf(-logits[512*r + col]));
+            const float wt = __isnanf(p) ? -FLT_MAX : p;
+            probs[r][col] = wt;
+            scores[r][col] = __isnanf(wt + b) ? -FLT_MAX : wt + b;
+        }
+    }
+    __syncthreads();
+    if (row >= rows) {
+        return;
+    }
+    float local[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        local[i] = scores[row][32*i + lane];
+    }
+    float selected = 0.0f, sum = 0.0f;
+    ggml_cuda_pdl_lc();
+#pragma unroll unroll_rank
+    for (int rank = 0; rank < 10; ++rank) {
+        float val;
+        int id;
+        topk_moe_lane_argmax<16>(local, val, id);
+        const float best = warp_reduce_max<32>(val);
+        const unsigned mask = (unsigned) ggml_cuda_ballot(val == best);
+        if ((mask & (mask - 1)) == 0) {
+            id = ggml_cuda_shfl(id, __ffs(mask)-1, 32);
+        } else {
+            // The original argmax breaks ties by lower expert ID.
+            id = val == best ? id : 512;
+#pragma unroll
+            for (int j = 16; j > 0; j >>= 1) {
+                id = min(id, ggml_cuda_shfl_xor(id, j, 32));
+            }
+        }
+        const float value = probs[row][id];
+        if (lane == rank) {
+            ids[row*512 + rank] = id;
+            selected = value;
+        }
+        // The original lane owns the sum, irrespective of selection rank.
+        if (lane == (id & 31)) {
+            sum += value;
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (id == 32*i + lane) {
+                local[i] = -INFINITY;
+            }
+        }
+    }
+    sum = warp_reduce_sum<32>(sum);
+    const float inv = 1.f / max(sum, clamp_val);
+    if (lane < 10) {
+        weights[row*10 + lane] = (selected * inv) * scale_val;
+    }
+}
+#endif
+
 // The single CTA reads every row before writing any output. The ggml
 // allocator is allowed to reuse logits storage for IDs or probabilities.
 // Retain the original softmax, including the per-lane order of addition.
@@ -626,6 +699,44 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     dim3         block_dims(warp_size, rows_per_block, 1);
     cudaStream_t stream = ctx.stream();
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    if constexpr (has_bias) {
+        static const bool nano = [] {
+            const char * flag = std::getenv("THUNDER_NEMO_ROUTER");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (nano && (cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_AMPERE_GA10X) && warp_size == 32 &&
+                n_expert == 512 && n_expert_used == 10 && n_rows >= 1 && n_rows <= 3 && !quant.n_blocks &&
+                config.use_sigmoid && config.with_norm && !config.delayed_softmax &&
+                !config.use_sqrt_softplus && !config.n_groups) {
+            const ggml_cuda_kernel_launch_params params(dim3(1), dim3(32, 16), 0, stream);
+            // The single-warp selection shares the instruction cache
+            // with the preceding projections in a full decode graph.
+            static const bool compact = [] {
+                const char * flag = std::getenv("THUNDER_NEMO_ROUTER_LOOP");
+                return flag && std::strcmp(flag, "1") == 0;
+            }();
+            if (compact && cc == GGML_CUDA_CC_VOLTA) {
+                ggml_cuda_kernel_launch(nemo_router<1>, params, logits, weights, ids, bias, n_rows, clamp_val, scale_val);
+                static const bool notice = [] {
+                    GGML_LOG_INFO("NemoChonk: compact router loop on SM70\n");
+                    return true;
+                }();
+                GGML_UNUSED(notice);
+            } else {
+                ggml_cuda_kernel_launch(nemo_router<10>, params, logits, weights, ids, bias, n_rows, clamp_val, scale_val);
+            }
+            static const bool logged = [] {
+                GGML_LOG_INFO("NemoChonk: parallel 512-expert sigmoid router\n");
+                return true;
+            }();
+            GGML_UNUSED(logged);
+            return;
+        }
+    }
+#endif
 
     switch (n_expert) {
         case 1:

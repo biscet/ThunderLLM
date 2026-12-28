@@ -926,6 +926,10 @@ struct server_slot {
 
             state = SLOT_STATE_IDLE;
 
+            if (common_speculative_abort_nemo_mtp_prefix(spec)) {
+                prompt_clear(); // target, draft and carry may have advanced by different amounts
+            }
+
             if (dflash_tail.skipped) {
                 prompt_clear(); // incomplete prompt has target rows without corresponding draft SWA
             }
@@ -4640,7 +4644,13 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                const bool keep_prefix = !use_ckpt_dft && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                        slot.id == 0 && slots.size() == 1 && !slot.spec_is_replay &&
+                        (draft.size() == 1 || (draft.size() == 2 && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && llama_n_rs_seq(ctx_tgt) >= 2)) &&
+                        slot.prompt.tokens.pos_next() == ckpt.pos_max + 1 &&
+                        common_speculative_keep_nemo_mtp_prefix(spec.get(), ckpt.pos_max + 1, slot.sampled, draft.front());
+                if (!keep_prefix && !llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }
@@ -5712,6 +5722,23 @@ private:
             // retry with half the batch size to try to find a free slot in the KV cache
             if (!try_clear_idle_slots()) {
                 n_batch /= 2;
+            }
+
+            if (n_batch < batch.size() && batch.size() <= 3 && common_speculative_retry_nemo_mtp_prefix(spec.get())) {
+                auto & slot = slots.front();
+                const int rows = batch.size();
+                if (ret != 1 || off != 0 || n_batch < 1 || rows < 2 || slot.spec_draft.size() != size_t(rows - 1) ||
+                        slot.spec_i_batch.size() != size_t(rows) || slot.prompt.n_tokens() != slot.spec_ckpt.n_tokens + rows) {
+                    throw std::runtime_error("invalid Nano MTP retry");
+                }
+                // Verification needs all logits in one batch. Retry only the sampled token.
+                batch.truncate(1);
+                slot.prompt.tokens.keep_first(slot.spec_ckpt.n_tokens + 1);
+                slot.spec_draft.clear();
+                slot.spec_draft_q.clear();
+                slot.spec_draft_q_dflash.clear();
+                slot.spec_i_batch.clear();
+                slot.i_batch = 0;
             }
 
             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);

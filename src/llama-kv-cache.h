@@ -275,7 +275,7 @@ public:
 
 
 
-    bool get_kq_range_ok(const slot_info & sinfo, const llama_ubatch & ubatch) const;
+    bool get_kq_range_ok(const slot_info & sinfo, const llama_ubatch & ubatch, bool nemo = false) const;
 
 
     bool get_kq_range_reserve() const;
@@ -469,6 +469,9 @@ public:
     bool get_kq_range() const {
         return kq_range;
     }
+
+    // A compact Nano mask does not imply a full-capacity K/V view.
+    bool get_input_range() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

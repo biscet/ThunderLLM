@@ -2113,8 +2113,28 @@ bool llama_kv_cache::get_kq_range_reserve() const {
     return n_seq_max == 1 ? n_stream == 1 : n_stream == n_seq_max;
 }
 
-bool llama_kv_cache::get_kq_range_ok(const slot_info & sinfo, const llama_ubatch & ubatch) const {
-    if (!kq_range_enabled) {
+bool llama_kv_cache::get_kq_range_ok(const slot_info & sinfo, const llama_ubatch & ubatch, bool nemo) const {
+    if (nemo) {
+        // The Nano indexer and selected-row gather consume a single causal
+        // interval per query. Never send these masks to other backends.
+        if (model.arch != LLM_ARCH_NEMOCHONK || n_seq_max != 1 || n_stream != 1 || sinfo.n_stream() != 1 ||
+                is_indexer || v_trans || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi ||
+                ubatch.is_pos_2d() || ubatch.decision_group || !ubatch.pos || layers.empty()) {
+            return false;
+        }
+        for (const auto & layer : layers) {
+            if (!layer.k || !layer.v || layer.k->type != GGML_TYPE_Q8_0 || layer.v->type != layer.k->type ||
+                    hparams.n_head_kv(layer.il) != 1) {
+                return false;
+            }
+            for (const auto * t : { layer.k, layer.v }) {
+                const char * name = t->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer)) : "";
+                if (std::strncmp(name, "CUDA", 4) != 0 || name[4] < '0' || name[4] > '9') {
+                    return false;
+                }
+            }
+        }
+    } else if (!kq_range_enabled) {
         return false;
     }
 
@@ -2184,13 +2204,22 @@ bool llama_kv_cache::get_kq_range_ok(const slot_info & sinfo, const llama_ubatch
 
         const llama_pos * pos = cells.pos_data();
 
+        if (nemo) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                const auto idx = sinfo.idxs[0][i];
+                if (ubatch.seq_id[i][0] != s || idx >= n_used || pos[idx] != ubatch.pos[i]) {
+                    return false;
+                }
+            }
+        }
+
         int32_t not_increasing = 0;
         for (uint32_t j = 1; j < n_used; ++j) {
             not_increasing |= pos[j] <= pos[j - 1];
         }
 
-        if (!not_increasing) {
-            return true;
+        if (nemo || !not_increasing) {
+            return !not_increasing;
         }
 
         for (uint32_t j = 1; j < n_used; ++j) {
@@ -3440,6 +3469,12 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+bool llama_kv_cache_context::get_input_range() const {
+    // The full reservation has no ubatches. Reserve the ordinary dense graph
+    // so that a later cache edit can always fall back to arbitrary masks.
+    return kq_range || (i_cur < ubatches.size() && kv->get_kq_range_ok(sinfos[i_cur], ubatches[i_cur], true));
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

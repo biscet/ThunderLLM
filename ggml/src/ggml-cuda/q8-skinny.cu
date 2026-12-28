@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <cstring>
 // Q8_0 skinny GEMM for sm_70 (Volta).
 //
@@ -150,18 +151,22 @@ __global__ void q8_skinny_to_f16_kernel(half * __restrict__ output, const uint8_
 
 // ---- 1Cat fp8_qpn8_sm70.cu:207-432 (main kernel, adapted) ----
 
-template <int SplitK, int NAcc, bool PrefetchCodes, bool M1Only = false, int RowTiles = 1>
+template <int SplitK, int NAcc, bool PrefetchCodes, bool M1Only = false, int RowTiles = 1, int FixedM = 0>
 __global__ void q8_skinny_kernel(
     const uint8_t * __restrict__ codes, const half * __restrict__ scales,
     const half * __restrict__ input, float * __restrict__ output,
-    int n, int k, int m) {
+    int n, int k, int m_input) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
     static_assert(RowTiles == 1 || RowTiles == 2,
                   "Q8 skinny supports one or two 8-row tiles");
     static_assert(!M1Only || RowTiles == 1,
                   "Q8 skinny M=1 specialization uses one row tile");
-    __shared__ float partials[SplitK][M1Only ? 32 : RowTiles * 256];
+    static_assert(FixedM == 0 || ((FixedM == 2 || FixedM == 3) && !M1Only && RowTiles == 1),
+                  "Q8 fixed rows require a single row tile");
+    constexpr int kOutputElements = M1Only ? 32 : (FixedM ? FixedM * 32 : RowTiles * 256);
+    __shared__ float partials[SplitK][kOutputElements];
 
+    const int m = FixedM ? FixedM : m_input;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int tile = blockIdx.x;
@@ -254,8 +259,11 @@ __global__ void q8_skinny_kernel(
         }
     }
 
-    if constexpr (M1Only) {
-        if ((lane & 17) == 0) {
+    // Row 0 and row 1 use the same four accumulator entries in even
+    // and odd lanes of the lower half warp. Keep the split-K order.
+    if constexpr (M1Only || FixedM == 2) {
+        if ((lane & (M1Only ? 17 : 16)) == 0) {
+            const int output_row = M1Only ? 0 : (lane & 1);
 #pragma unroll
             for (int pair = 0; pair < 2; ++pair) {
 #pragma unroll
@@ -263,7 +271,7 @@ __global__ void q8_skinny_kernel(
                     const int i = pair * 4 + offset;
                     const int output_col =
                         offset | (((lane >> 1) & 1) << 1) | (pair << 2);
-                    partials[warp][quadpair * 8 + output_col] = accum[0][0][i];
+                    partials[warp][output_row * 32 + quadpair * 8 + output_col] = accum[0][0][i];
                 }
             }
         }
@@ -276,15 +284,17 @@ __global__ void q8_skinny_kernel(
                     row_tile * 8 + (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
                 const int output_col =
                     (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-                partials[warp][output_row * 32 + quadpair * 8 + output_col] =
-                    accum[row_tile][0][i];
+                // For M=3 use the normal MMA mapping, storing just rows 0..2.
+                if (FixedM == 0 || output_row < FixedM) {
+                    partials[warp][output_row * 32 + quadpair * 8 + output_col] =
+                        accum[row_tile][0][i];
+                }
             }
         }
     }
     __syncthreads();
 
     // fixed reduction order over the split-K warps keeps the result reproducible
-    constexpr int kOutputElements = M1Only ? 32 : RowTiles * 256;
     for (int element = threadIdx.x; element < kOutputElements;
          element += blockDim.x) {
         float value = 0.0f;
@@ -304,7 +314,7 @@ __global__ void q8_skinny_kernel(
     }
 #else
     NO_DEVICE_CODE;
-    GGML_UNUSED_VARS(codes, scales, input, output, n, k, m);
+    GGML_UNUSED_VARS(codes, scales, input, output, n, k, m_input);
 #endif
 }
 
@@ -529,14 +539,17 @@ struct q8_skinny_multi_params {
 
 // Same execution as q8_skinny_kernel, but each CTA picks its segment from blockIdx.x and
 // writes to that segment's dst with its own row length. The dot CTAs have no split-K.
-template <int SplitK, int NAcc, bool M1Only = false, int RowTiles = 1>
+template <int SplitK, int NAcc, bool M1Only = false, int RowTiles = 1, int FixedM = 0>
 __global__ void q8_skinny_multi_kernel(const q8_skinny_multi_params p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
     static_assert(RowTiles == 1 || RowTiles == 2,
                   "Q8 skinny multi supports one or two 8-row tiles");
     static_assert(!M1Only || RowTiles == 1,
                   "Q8 skinny multi M=1 specialization uses one row tile");
-    __shared__ float partials[SplitK][M1Only ? 32 : RowTiles * 256];
+    static_assert(FixedM == 0 || ((FixedM == 2 || FixedM == 3) && !M1Only && RowTiles == 1),
+                  "Q8 fixed rows require a single row tile");
+    constexpr int kOutputElements = M1Only ? 32 : (FixedM ? FixedM * 32 : RowTiles * 256);
+    __shared__ float partials[SplitK][kOutputElements];
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -571,7 +584,7 @@ __global__ void q8_skinny_multi_kernel(const q8_skinny_multi_params p) {
             }
         }
 
-        // the partials buffer holds at least 16 values per warp (SplitK * 256 >= warps * 16)
+        // the partials buffer holds at least 16 values per warp (kOutputElements >= 16)
         float * red = &partials[0][0];
         const int n_warps = blockDim.x >> 5;
 #pragma unroll
@@ -604,7 +617,7 @@ __global__ void q8_skinny_multi_kernel(const q8_skinny_multi_params p) {
     }
     const int n = p.seg[seg].n;
     const int k = p.k;
-    const int m = p.m;
+    const int m = FixedM ? FixedM : p.m;
     const int tile = (int) blockIdx.x - p.seg[seg].first_tile;
     const uint8_t * codes = p.seg[seg].codes;
     const half * scales = p.seg[seg].scales;
@@ -685,8 +698,11 @@ __global__ void q8_skinny_multi_kernel(const q8_skinny_multi_params p) {
         }
     }
 
-    if constexpr (M1Only) {
-        if ((lane & 17) == 0) {
+    // Row 0 and row 1 use the same four accumulator entries in even
+    // and odd lanes of the lower half warp. Keep the split-K order.
+    if constexpr (M1Only || FixedM == 2) {
+        if ((lane & (M1Only ? 17 : 16)) == 0) {
+            const int output_row = M1Only ? 0 : (lane & 1);
 #pragma unroll
             for (int pair = 0; pair < 2; ++pair) {
 #pragma unroll
@@ -694,7 +710,7 @@ __global__ void q8_skinny_multi_kernel(const q8_skinny_multi_params p) {
                     const int i = pair * 4 + offset;
                     const int output_col =
                         offset | (((lane >> 1) & 1) << 1) | (pair << 2);
-                    partials[warp][quadpair * 8 + output_col] = accum[0][0][i];
+                    partials[warp][output_row * 32 + quadpair * 8 + output_col] = accum[0][0][i];
                 }
             }
         }
@@ -707,15 +723,17 @@ __global__ void q8_skinny_multi_kernel(const q8_skinny_multi_params p) {
                     row_tile * 8 + (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
                 const int output_col =
                     (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-                partials[warp][output_row * 32 + quadpair * 8 + output_col] =
-                    accum[row_tile][0][i];
+                // For M=3 use the normal MMA mapping, storing just rows 0..2.
+                if (FixedM == 0 || output_row < FixedM) {
+                    partials[warp][output_row * 32 + quadpair * 8 + output_col] =
+                        accum[row_tile][0][i];
+                }
             }
         }
     }
     __syncthreads();
 
     // fixed reduction order over the split-K warps keeps the result reproducible
-    constexpr int kOutputElements = M1Only ? 32 : RowTiles * 256;
     for (int element = threadIdx.x; element < kOutputElements;
          element += blockDim.x) {
         float value = 0.0f;
@@ -1995,6 +2013,156 @@ static bool swift_head12_launch(const uint8_t * codes,
     return true;
 }
 
+#if !defined(GGML_USE_HGGC)
+// Same QPN8 packing, 16 logical K splits, HMMA order and FP32 additions
+// as q8_skinny_kernel. Only the M live rows are stored. Duplicate a valid
+// input into unused MMA rows so all lanes issue regular vector loads.
+template<int K, int M>
+static __device__ __forceinline__ void nemo_skinny_tile(
+        const uint8_t * __restrict__ codes, const half * __restrict__ scales,
+        const half * __restrict__ input, float * __restrict__ out, int n, int tile) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+    static_assert((K == 3072 || K == 4096) && (M == 1 || M == 3), "unsupported Nano Q8 shape");
+    constexpr int NAcc = K == 4096 ? 2 : 1;
+    constexpr int groups = K / 256;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row = M == 1 ? 0 : min(lane & 3, 2);
+    const auto * w = reinterpret_cast<const uint4 *>(codes) + tile*(K*2) + warp*(groups*32) + lane;
+    const auto * x = reinterpret_cast<const uint4 *>(input) + row*(K/8) + warp*(groups*2);
+    const auto * s = scales + tile*32 + lane;
+    float acc[NAcc][8] = {};
+    half2 d;
+#pragma unroll 4
+    for (int j = 0; j < groups; ++j) {
+        if (!(j & 1)) {
+            const half * p = s + ((warp*groups + j) >> 1)*n;
+            const half h = __ldg(p);
+            d = __halves2half2(h, h);
+        }
+        const uint4 a = __ldg(x + 2*j), b = __ldg(x + 2*j + 1);
+        const uint4 q = __ldcs(w + 32*j);
+        half2 deq[8];
+        s8x8_to_half2x4(make_uint2(q.x, q.y), deq);
+        s8x8_to_half2x4(make_uint2(q.z, q.w), deq + 4);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            deq[i] = __hmul2(deq[i], d);
+        }
+        const auto * v = reinterpret_cast<const unsigned *>(deq);
+        Q8_SKINNY_MMA_8N8K4(acc[0],        a.x, a.y, v[0], v[1]);
+        Q8_SKINNY_MMA_8N8K4(acc[1 % NAcc], a.z, a.w, v[2], v[3]);
+        Q8_SKINNY_MMA_8N8K4(acc[0],        b.x, b.y, v[4], v[5]);
+        Q8_SKINNY_MMA_8N8K4(acc[1 % NAcc], b.z, b.w, v[6], v[7]);
+    }
+    if constexpr (NAcc == 2) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[0][i] += acc[1][i];
+        }
+    }
+
+    __shared__ __align__(16) float part[16][M*32];
+    if (lane < 16) {
+        const int col = (lane >> 2)*8 + (lane & 2);
+#pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            const int r = (i & 2) + (lane & 1);
+            if (r < M) {
+                const int idx = r*32 + col + (i & 4);
+                *reinterpret_cast<float2 *>(&part[warp][idx]) = make_float2(acc[0][i], acc[0][i+1]);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < M*32) {
+        float sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            sum += part[j][tid];
+        }
+        out[warp*n + tile*32 + lane] = sum;
+    }
+#else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(codes, scales, input, out, n, tile);
+#endif
+}
+
+template<int K, int M>
+static __global__ void __launch_bounds__(512, 2) nemo_skinny_fixed(
+        const uint8_t * __restrict__ codes, const half * __restrict__ scales,
+        const half * __restrict__ input, float * __restrict__ out, int n) {
+    nemo_skinny_tile<K, M>(codes, scales, input, out, n, blockIdx.x);
+}
+
+// Four consecutive GDP projections share one activation. Each segment
+// keeps its own packed scale stride and three independent output rows.
+static __global__ void __launch_bounds__(512, 2) nemo_multi(
+        const q8_skinny_multi_params p) {
+    const int t = blockIdx.x;
+    const auto seg = t < 96 ? p.seg[0] : t < 384 ? p.seg[1] : t < 528 ? p.seg[2] : p.seg[3];
+    nemo_skinny_tile<3072, 3>(seg.codes, seg.scales, p.input, seg.dst, seg.n, t - seg.first_tile);
+}
+
+static bool nemo_multi_match(const q8_skinny_multi_params & p) {
+    static const bool enabled = [] {
+        const char * flag = std::getenv("THUNDER_NEMO_Q8_MULTI");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (!enabled || p.k != 3072 || p.m != 3 || p.n_seg != 4 || p.n_dot != 0 ||
+            p.n_main_tiles != 576 || p.n_dot_rows != 0 || !p.input || (uintptr_t(p.input) & 15) ||
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_VOLTA) {
+        return false;
+    }
+    constexpr int width[] = {3072, 9216, 4608, 1536};
+    int tile = 0;
+    for (int i = 0; i < 4; ++i) {
+        const auto & s = p.seg[i];
+        if (s.n != width[i] || s.first_tile != tile || !s.codes || !s.dst || (uintptr_t(s.codes) & 15) ||
+                s.scales != reinterpret_cast<const half *>(s.codes + s.n*p.k)) {
+            return false;
+        }
+        tile += s.n / 32;
+    }
+    return true;
+}
+
+template<int K, int N>
+static void nemo_skinny_launch(const uint8_t * codes, const half * scales, const half * input,
+                               float * output, int m, cudaStream_t stream) {
+    if (m == 1) {
+        nemo_skinny_fixed<K, 1><<<N / 32, 512, 0, stream>>>(codes, scales, input, output, N);
+    } else {
+        nemo_skinny_fixed<K, 3><<<N / 32, 512, 0, stream>>>(codes, scales, input, output, N);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    static const bool notice = [] {
+        GGML_LOG_INFO("NemoChonk: SM70 fixed Q8 K=%d N=%d\n", K, N);
+        return true;
+    }();
+    GGML_UNUSED(notice);
+}
+#endif
+
+// Keep the existing 16-warp schedule, chain count and accumulation order.
+static bool q8_skinny_nemo_verify(int m, int k, const q8_skinny_config & config) {
+    if ((m != 2 && m != 3) || config.split_k != 16 || config.prefetch || (config.n_acc != 1 && config.n_acc != 2)) {
+        return false;
+    }
+    static const bool enabled = [] {
+        const char * flag = std::getenv("THUNDER_NEMO_Q8");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (!enabled || m == 2) {
+        return enabled;
+    }
+    static const bool mtp2 = [] {
+        const char * flag = std::getenv("THUNDER_NEMO_MTP2");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    return mtp2 && (k == 3072 || k == 4096);
+}
+
 static void q8_skinny_mul_mat_launch(const uint8_t * codes,
                                      const half *    scales,
                                      const half *    input,
@@ -2077,7 +2245,39 @@ static void q8_skinny_mul_mat_launch(const uint8_t * codes,
         }
     }
     const q8_skinny_config config = q8_skinny_config_for(n, k);
-    if (config.prefetch) {
+#if !defined(GGML_USE_HGGC)
+    static const bool nano_fixed = [] {
+        const char * flag = std::getenv("THUNDER_NEMO_Q8_FIXED");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (nano_fixed && (m == 1 || m == 3) && config.split_k == 16 && !config.prefetch &&
+            ((k == 3072 && (n == 4096 || n == 262144) && config.n_acc == 1) ||
+             (k == 4096 && n == 3072 && config.n_acc == 2)) &&
+            ((uintptr_t(codes) | uintptr_t(input)) & 15) == 0 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_VOLTA) {
+        if (n == 262144) {
+            nemo_skinny_launch<3072, 262144>(codes, scales, input, output, m, stream);
+        } else if (n == 4096) {
+            nemo_skinny_launch<3072, 4096>(codes, scales, input, output, m, stream);
+        } else {
+            nemo_skinny_launch<4096, 3072>(codes, scales, input, output, m, stream);
+        }
+        return;
+    }
+#endif
+    if (q8_skinny_nemo_verify(m, k, config)) {
+        if (m == 3) {
+            if (config.n_acc == 2) {
+                q8_skinny_kernel<16, 2, false, false, 1, 3><<<n / 32, 512, 0, stream>>>(codes, scales, input, output, n, k, m);
+            } else {
+                q8_skinny_kernel<16, 1, false, false, 1, 3><<<n / 32, 512, 0, stream>>>(codes, scales, input, output, n, k, m);
+            }
+        } else if (config.n_acc == 2) {
+            q8_skinny_kernel<16, 2, false, false, 1, 2><<<n / 32, 512, 0, stream>>>(codes, scales, input, output, n, k, m);
+        } else {
+            q8_skinny_kernel<16, 1, false, false, 1, 2><<<n / 32, 512, 0, stream>>>(codes, scales, input, output, n, k, m);
+        }
+    } else if (config.prefetch) {
         // only (K=5120, N=4352) selects prefetching, always at split 16 with one chain
         GGML_ASSERT(config.split_k == 16 && config.n_acc == 1);
         if (m == 1) {
@@ -2317,7 +2517,32 @@ static void q8_skinny_multi_launch(const q8_skinny_multi_params & p, cudaStream_
 static void q8_skinny_multi_mul_mat_launch(const q8_skinny_multi_params & p, cudaStream_t stream) {
     const q8_skinny_config config = q8_skinny_multi_config_for(p.k);
     GGML_ASSERT(!config.prefetch);
-    if (config.n_acc == 2) {
+#if !defined(GGML_USE_HGGC)
+    if (config.split_k == 16 && config.n_acc == 1 && !config.prefetch && nemo_multi_match(p)) {
+        nemo_multi<<<576, 512, 0, stream>>>(p);
+        CUDA_CHECK(cudaGetLastError());
+        static const bool notice = [] {
+            GGML_LOG_INFO("NemoChonk: SM70 fixed Q8 GDP projections\n");
+            return true;
+        }();
+        GGML_UNUSED(notice);
+        return;
+    }
+#endif
+    if (q8_skinny_nemo_verify(p.m, p.k, config)) {
+        const int n_tiles = p.n_main_tiles + p.n_dot_rows;
+        if (p.m == 3) {
+            if (config.n_acc == 2) {
+                q8_skinny_multi_kernel<16, 2, false, 1, 3><<<n_tiles, 512, 0, stream>>>(p);
+            } else {
+                q8_skinny_multi_kernel<16, 1, false, 1, 3><<<n_tiles, 512, 0, stream>>>(p);
+            }
+        } else if (config.n_acc == 2) {
+            q8_skinny_multi_kernel<16, 2, false, 1, 2><<<n_tiles, 512, 0, stream>>>(p);
+        } else {
+            q8_skinny_multi_kernel<16, 1, false, 1, 2><<<n_tiles, 512, 0, stream>>>(p);
+        }
+    } else if (config.n_acc == 2) {
         if (p.m == 1) { Q8_SKINNY_MULTI_LAUNCH(2, true, 1); } else if (p.m <= 8) { Q8_SKINNY_MULTI_LAUNCH(2, false, 1); }
         else { Q8_SKINNY_MULTI_LAUNCH(2, false, 2); }
     } else {
@@ -2892,6 +3117,14 @@ void ggml_cuda_q8_skinny_repack_inplace(ggml_backend_cuda_context & ctx, ggml_te
 }
 
 void ggml_cuda_q8_skinny_prepass(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
+    // Keep the original GGUF layout for comparisons with ordinary Q8 MMVQ.
+    static const bool disabled = [] {
+        const char * flag = std::getenv("GGML_CUDA_DISABLE_Q8_SKINNY");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (disabled) {
+        return;
+    }
     // Skipping the scan is safe: a weight that is missed stays on the regular path and only
     // loses the acceleration, the result is still correct. A new model gets a new context.
     if (ctx.q8_skinny_idle_scans >= 1024) {

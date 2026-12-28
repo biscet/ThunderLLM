@@ -1018,6 +1018,149 @@ static __global__ void mul_mat_vec_q(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+// Each nibble selects one byte of the grid word or its packed negative.
+static __device__ __forceinline__ uint32_t iq3_sign_selector(uint32_t s) {
+    uint32_t sel = 0x32103210u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sel |= (s & (1u << i)) << (3*i + 2);
+    }
+    return sel;
+}
+
+template <ggml_type type, bool wide>
+static __device__ __forceinline__ float iq3_moe_dot(
+        const void * vx, int bx, int sub, const int * y, const uint32_t * grid, const uint32_t * signs) {
+    constexpr bool xxs = type == GGML_TYPE_IQ3_XXS;
+    using block_t = std::conditional_t<xxs, block_iq3_xxs, block_iq3_s>;
+    const block_t & x = ((const block_t *) vx)[bx];
+    uint32_t idx[2];
+    if constexpr (wide) {
+        // An IQ3_XXS block is 98 bytes. The indices start on a halfword
+        // boundary, between a scale and 32 bytes of signs and scales.
+        // All three aligned words therefore stay inside this block.
+        static_assert(xxs && sizeof(block_t) == 98, "unexpected IQ3 layout");
+        const uintptr_t start = uintptr_t(x.qs + 8*sub);
+        const auto * p = (const uint32_t *) (start & ~uintptr_t(3));
+        const int shift = (start & 2)*8;
+        idx[0] = __funnelshift_r(p[0], p[1], shift);
+        idx[1] = __funnelshift_r(p[1], p[2], shift);
+    } else {
+        idx[0] = get_int_b2(x.qs, 2*sub);
+        idx[1] = get_int_b2(x.qs, 2*sub + 1);
+    }
+    uint32_t aux, high = 0;
+    if constexpr (xxs) {
+        aux = get_int_b2(x.qs, QK_K/16 + sub);
+    } else {
+        aux  = get_int_b2(x.signs, sub);
+        high = x.qh[sub];
+    }
+
+    int sum = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t sel = signs[(aux >> ((xxs ? 7 : 8)*j)) & (xxs ? 127u : 255u)];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int pos = 2*j + h;
+            const int id  = ((idx[pos/4] >> (8*(pos%4))) & 255) | ((high << (8-pos)) & 256);
+            const uint32_t q = grid[id];
+            // Every grid byte is positive, so each byte borrows once on negation.
+            const int signed_q = __byte_perm(q, 0x01010100u - q, sel >> (16*h));
+            sum = ggml_cuda_dp4a(signed_q, y[pos + 1], sum);
+        }
+    }
+    if constexpr (xxs) {
+        sum = (int(aux >> 28)*sum + sum/2)/2;
+    } else {
+        sum *= 1 + 2*((x.scales[sub/2] >> ((sub & 1)*4)) & 15);
+    }
+    const float d = __half2float(x.d) * __half2float(__ushort_as_half((unsigned short) y[0]));
+    return d * sum;
+}
+
+// One CTA shares a contiguous Q8_1 row and both decode tables across four warps.
+// In the short projection, four groups of eight lanes can each compute a
+// full row without leaving a quarter of the warp idle.
+template <ggml_type type, int k, int rows, bool quad = false, bool wide = false, bool direct = false>
+static __global__ void __launch_bounds__(128) mul_mat_vec_iq3_moe(
+        const void * __restrict__ vx, const block_q8_1 * __restrict__ vy, const int32_t * __restrict__ ids,
+        float * __restrict__ dst, int sy, int cy, int sd, int cd, int ids_stride, int sx,
+        const ggml_cuda_expert_lut lut, const char * const * expert_ptrs) {
+    constexpr bool xxs = type == GGML_TYPE_IQ3_XXS;
+    constexpr int ngrid = xxs ? 256 : 512;
+    constexpr int nsign = xxs ? 128 : 256;
+    constexpr int words = (k/QK8_1)*(sizeof(block_q8_1)/sizeof(int));
+    __shared__ uint32_t grid[ngrid], signs[nsign];
+    __shared__ int staging[direct ? 1 : words];
+
+    const int tid = 32*threadIdx.y + threadIdx.x;
+    const int ch  = blockIdx.y;
+    const int tok = blockIdx.z;
+    static_assert(!quad || k == 768, "eight lanes need exactly three IQ3 blocks");
+    constexpr int width = quad ? 8 : 32;
+    const int lane = threadIdx.x % width;
+    const int row = ((4*blockIdx.x + threadIdx.y)*(32/width) + threadIdx.x/width)*rows;
+    ggml_cuda_pdl_sync();
+    const int id = ggml_cuda_expert_local(lut, ids[ch + tok*ids_stride]);
+    const int * src = (const int *) (vy + ch*sy + tok*cy);
+    const int * y = direct ? src : staging;
+    if constexpr (!direct) {
+#pragma unroll
+        for (int i = tid; i < words; i += 128) {
+            staging[i] = src[i];
+        }
+    }
+#pragma unroll
+    for (int i = tid; i < ngrid; i += 128) {
+        grid[i] = xxs ? iq3xxs_grid[i] : iq3s_grid[i];
+    }
+#pragma unroll
+    for (int i = tid; i < nsign; i += 128) {
+        signs[i] = iq3_sign_selector(xxs ? (i | ((__popc(i) & 1) << 7)) : i);
+    }
+    __syncthreads();
+
+    float tmp[rows] = {};
+    if (id >= 0) {
+        const void * weights = expert_ptrs ? (const void *) expert_ptrs[id] : vx;
+        const int base = expert_ptrs ? 0 : id*sx;
+        if constexpr (quad) {
+            // The old 32-lane tree starts with offsets 16 and 8. Lanes
+            // 24..31 supplied zero. Reproduce (q0 + q16) + q8 explicitly.
+#pragma unroll
+            for (int i = 0; i < rows; ++i) {
+                const int bx = base + (row + i)*3;
+                const float a = iq3_moe_dot<type, wide>(weights, bx,     lane, y + 9*lane,      grid, signs);
+                const float b = iq3_moe_dot<type, wide>(weights, bx + 1, lane, y + 9*(lane+8),  grid, signs);
+                const float c = iq3_moe_dot<type, wide>(weights, bx + 2, lane, y + 9*(lane+16), grid, signs);
+                tmp[i] = __fadd_rn(__fadd_rn(a, c), b);
+            }
+        } else {
+#pragma unroll 1
+            for (int q = threadIdx.x; q < k/QK8_1; q += 32) {
+#pragma unroll
+                for (int i = 0; i < rows; ++i) {
+                    const int bx = base + (row + i)*(k/QK_K) + q/8;
+                    tmp[i] += iq3_moe_dot<type, wide>(weights, bx, q%8, y + 9*q, grid, signs);
+                }
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+        const float val = warp_reduce_sum<width>(tmp[i]);
+        if (lane == 0) {
+            const int off = tok*cd + ch*sd + row + i;
+            dst[off] = val;
+        }
+    }
+}
+#endif
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
@@ -3011,6 +3154,73 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
 
 
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    if constexpr (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S) {
+        static const int mode = [] {
+            const char * s = getenv("GGML_CUDA_NANO_IQ3");
+            return s && s[0] >= '1' && s[0] <= '6' && !s[1] ? s[0] - '0' : 0;
+        }();
+        // Each token owns an independent grid plane, including its route IDs.
+        static const bool mtp2 = [] {
+            const char * flag = std::getenv("THUNDER_NEMO_MTP2");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        const bool up = ncols_x == 768 && nrows_x == 4096;
+        const bool down = ncols_x == 4096 && nrows_x == 768;
+        if (mode && (cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_AMPERE_GA10X) && has_ids &&
+                (up || down) && !swiglu && (ncols_dst == 2 || (mtp2 && ncols_dst == 3)) &&
+                nsamples_dst == 1 && nsamples_x == 1 &&
+                lut.n == 512 && nchannels_dst == 10 && (nchannels_y == 1 || nchannels_y == nchannels_dst) &&
+                stride_row_x == ncols_x/QK_K && !fusion.gate && !fusion.x_bias && !fusion.gate_bias &&
+                !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up && !fusion.expert_ptrs_gate) {
+            // For K=768 a warp can reuse its Q8 input and lookup tables
+            // across eight rows. The longer down projection needs more CTAs.
+            const int rows = mode >= 5 && up ? 8 :
+                    (mode == 2 || (mode == 3 && up) || (mode == 4 && down)) ? 1 : 2;
+            const dim3 grid(nrows_x/(4*rows), nchannels_dst, ncols_dst);
+            const ggml_cuda_kernel_launch_params params(grid, dim3(32, 4), 0, stream);
+            const auto launch = [&](auto kernel) {
+                ggml_cuda_kernel_launch(kernel, params, vx, (const block_q8_1 *) vy, ids, dst,
+                    nchannels_y == 1 ? 0 : stride_channel_y, stride_col_y, stride_channel_dst, stride_col_dst, ids_stride,
+                    stride_channel_x, lut, fusion.expert_ptrs);
+            };
+            if constexpr (type == GGML_TYPE_IQ3_XXS) {
+                static const bool wide = [] {
+                    const char * flag = std::getenv("THUNDER_NEMO_IQ3_LOAD");
+                    return flag && std::strcmp(flag, "1") == 0;
+                }();
+                if (wide && mode == 6 && (up || cc == GGML_CUDA_CC_VOLTA)) {
+                    // On SM86 the 768-element activation fits comfortably
+                    // in cache. Keep shared staging on SM70 and for K=4096.
+                    if (!up) {
+                        launch(mul_mat_vec_iq3_moe<type, 4096, 2, false, true>);
+                    } else if (cc == GGML_CUDA_CC_VOLTA) {
+                        launch(mul_mat_vec_iq3_moe<type, 768, 2, true, true>);
+                    } else {
+                        launch(mul_mat_vec_iq3_moe<type, 768, 2, true, true, true>);
+                    }
+                    static const bool logged = [] {
+                        GGML_LOG_INFO("NemoChonk: aligned IQ3_XXS index loads\n");
+                        return true;
+                    }();
+                    GGML_UNUSED(logged);
+                    return;
+                }
+            }
+            if (up) {
+                if      (mode == 6) launch(mul_mat_vec_iq3_moe<type, 768, 2, true>);
+                else if (rows == 8) launch(mul_mat_vec_iq3_moe<type, 768, 8>);
+                else if (rows == 1) launch(mul_mat_vec_iq3_moe<type, 768, 1>);
+                else                launch(mul_mat_vec_iq3_moe<type, 768, 2>);
+            } else {
+                if (rows == 1) launch(mul_mat_vec_iq3_moe<type, 4096, 1>);
+                else           launch(mul_mat_vec_iq3_moe<type, 4096, 2>);
+            }
+            return;
+        }
+    }
+#endif
 
     if (has_ids && (ncols_dst > 1 || swiglu)) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel

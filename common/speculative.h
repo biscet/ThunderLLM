@@ -111,6 +111,15 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
+// Keep only the sampled token in a one- or two-token Nano draft when its KV row is current.
+// On success the caller must verify and accept before the next draft.
+bool common_speculative_keep_nemo_mtp_prefix(common_speculative * spec, llama_pos pos,
+        llama_token last, llama_token proposal);
+
+// Retry the sampled token alone before verification, or discard an unfinished round on slot release.
+bool common_speculative_retry_nemo_mtp_prefix(common_speculative * spec);
+bool common_speculative_abort_nemo_mtp_prefix(common_speculative * spec);
+
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 

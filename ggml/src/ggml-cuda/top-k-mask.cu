@@ -1,5 +1,6 @@
 #include "top-k-mask.cuh"
 #include "convert.cuh"
+#include <type_traits>
 
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
 
@@ -127,7 +128,47 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             vec);
 }
 
+// One lane per selected position. Each query retains its own original
+// causal mask, including padding when fewer than k positions are valid.
+template <typename T>
+static __global__ void nano_compact_mask(const T * mask, const int32_t * ids, half * out,
+                                         int64_t n_kv, int64_t k) {
+    const int64_t col = blockIdx.x*blockDim.x + threadIdx.x;
+    const int64_t row = blockIdx.y;
+    if (col < k) {
+        const int64_t i = row*k + col;
+        const int32_t idx = ids[i];
+        if constexpr (std::is_same<T, int32_t>::value) {
+            const int32_t * span = mask + 4*row;
+            out[i] = __float2half(idx >= span[0] && idx < span[1] ? 0.0f : -INFINITY);
+        } else {
+            out[i] = idx >= 0 && idx < n_kv ? mask[row*n_kv + idx] : __float2half(-INFINITY);
+        }
+    }
+}
+
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const auto * mask = dst->src[0];
+    const bool range = mask->type == GGML_TYPE_I32 && mask->ne[0] == 4;
+    if (range || dst->ne[0] != mask->ne[0]) {
+        const auto * ids = dst->src[1];
+        GGML_ASSERT(!dst->src[2] && !dst->src[3] && !dst->src[4]);
+        GGML_ASSERT(dst->type == GGML_TYPE_F16 && (range || mask->type == dst->type) && ids->type == GGML_TYPE_I32);
+        GGML_ASSERT(ggml_is_matrix(mask) && ggml_is_matrix(dst) && ggml_are_same_shape(dst, ids));
+        GGML_ASSERT(mask->ne[1] == ids->ne[1] && ids->ne[1] <= 65535);
+        GGML_ASSERT(ggml_is_contiguous(mask) && ggml_is_contiguous(ids) && ggml_is_contiguous(dst));
+        constexpr int block = 256;
+        const dim3 grid((ids->ne[0] + block - 1)/block, ids->ne[1]);
+        if (range) {
+            nano_compact_mask<<<grid, block, 0, ctx.stream()>>>((const int32_t *) mask->data, (const int32_t *) ids->data,
+                                                               (half *) dst->data, mask->ne[0], ids->ne[0]);
+        } else {
+            nano_compact_mask<<<grid, block, 0, ctx.stream()>>>((const half *) mask->data, (const int32_t *) ids->data,
+                                                               (half *) dst->data, mask->ne[0], ids->ne[0]);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     switch (dst->type) {
         case GGML_TYPE_F16:
             top_k_mask_cuda<half>(ctx, dst);

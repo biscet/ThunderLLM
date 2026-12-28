@@ -294,7 +294,7 @@ llama_context::llama_context(
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
     cparams.rs_replay = cparams.n_rs_seq > 0 && (
             model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
-            model.arch == LLM_ARCH_CLOVER_MOE ||
+            model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_NEMOCHONK ||
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3);
@@ -474,6 +474,14 @@ llama_context::llama_context(
     n_dec_max = cparams.n_seq_max <= 1 ? LLAMA_DEC_SLOT_MAX_TOKENS :
             std::min<uint32_t>(LLAMA_DEC_SLOT_MAX_TOKENS_MULTI, std::max<uint32_t>(LLAMA_DEC_SLOT_MAX_TOKENS, 8*cparams.n_seq_max));
     n_dec_max = std::min(n_dec_max, cparams.n_ubatch);
+    if (model.arch == LLM_ARCH_NEMOCHONK && cparams.n_seq_max == 1) {
+        // The draft proposes a single token each step. The target verifies
+        // up to n_rs_seq proposals and one sampled token. Avoid reserving a
+        // 16-query attention workspace at 256K for both decode schedulers.
+        // Larger all-output batches use the normal scheduler in gf_res_slot().
+        const uint32_t verify = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 1u : std::min(n_dec_max, cparams.n_rs_seq) + 1u;
+        n_dec_max = std::min(n_dec_max, verify);
+    }
 
     // Initialize backend samplers here so they are part of the sampling graph
     // before the reserve passes run later in this function. This avoids a later
@@ -505,7 +513,8 @@ llama_context::llama_context(
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            // NemoChonk supplies its own sparse attention mask.
+            cparams.auto_fkvr = cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK;
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -1069,7 +1078,10 @@ void llama_context::sched_reserve() {
 
 
 
-    if (!dflash_draft) {
+    const char * single = std::getenv("THUNDER_NEMO_SINGLE_SCHED");
+    const bool single_target = single && std::strcmp(single, "1") == 0 &&
+            model.arch == LLM_ARCH_NEMOCHONK && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+    if (!dflash_draft && !single_target) {
         sched_dec.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
         ggml_backend_sched_set_copy_callback(sched_dec.get(), sched_copy_experts, this);
         ggml_backend_sched_set_async_inputs(sched_dec.get(), true);
@@ -4166,7 +4178,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
 
 
-            const bool nextn_on_device = t_h_sink != nullptr;
+            const bool nextn_device_rows = write_h_nextn && model.arch == LLM_ARCH_NEMOCHONK;
+            const bool nextn_on_device = t_h_sink != nullptr || nextn_device_rows;
 
             if (cparams.embeddings_nextn && !nextn_on_device &&
                     !(embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE)) {
@@ -4176,7 +4189,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         embd_nextn.data != nullptr, t_h_nextn != nullptr, n_rows, (int) cparams.pooling_type);
             }
 
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+            if (!nextn_device_rows && embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched_res, t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
@@ -4334,11 +4347,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
     }
     if (write_h_nextn) {
+        // A pipeline worker can still have the last microbatch in its host
+        // queue. Record readiness only after its SET_ROWS is on the stream.
+        if (use_pipeline) {
+            wait_submitted(h_nextn_backend);
+        }
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
     }
     if (state_src) {
         if (state_backend) {
+            if (use_pipeline) {
+                wait_submitted(state_backend);
+            }
             ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
             state_src->ev_h_nextn_read_recorded = true;
         } else {
@@ -4446,7 +4467,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     bool has_logits     = !cparams.embeddings || graph_has_logits;
     bool has_embd       = cparams.embeddings;
 
-    bool has_embd_nextn = cparams.embeddings_nextn && t_h_sink == nullptr;
+    const bool device_rows = model.arch == LLM_ARCH_NEMOCHONK && cparams.embeddings_nextn_dev && h_nextn_dev;
+    bool has_embd_nextn = cparams.embeddings_nextn && t_h_sink == nullptr && !device_rows;
 
     // TODO: hacky enc-dec support
     if (model.arch == LLM_ARCH_T5) {
@@ -4987,8 +5009,11 @@ llm_graph_params llama_context::graph_params(
 
 
 
+    // Both MTP implementations prefill the Nano draft with masked outputs.
+    // Its only persistent state is KV plus the attention indexer's keys.
     const bool mtp_kv_only = n_outputs == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-            gtype == LLM_GRAPH_TYPE_DECODER_MTP && model.arch == LLM_ARCH_QWEN4EXP;
+            gtype == LLM_GRAPH_TYPE_DECODER_MTP && (model.arch == LLM_ARCH_QWEN4EXP ||
+            (model.arch == LLM_ARCH_NEMOCHONK && cparams.embeddings_nextn_masked && !cparams.embeddings));
 
     return {
         /*.model       =*/ &model,

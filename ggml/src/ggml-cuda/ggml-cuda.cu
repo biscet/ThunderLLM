@@ -44,6 +44,7 @@
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mm-small-k.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmq-v100.cuh"
 #include "ggml-cuda/mmq.cuh"
@@ -6934,6 +6935,14 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
+    // NemoChonk mixes three residual streams using 1x3, 3x1 and 3x3 matrices.
+    // Keep unrelated small GEMMs on their existing paths.
+    if (((ne00 == 3 && (ne01 == 1 || ne01 == 3)) || (ne00 == 1 && ne01 == 3)) &&
+            ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
+        ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
+        return;
+    }
+
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
@@ -8236,6 +8245,15 @@ static bool ggml_cuda_graph_prefill_sized(const ggml_cgraph * cgraph) {
             if (ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
                 continue;
             }
+            // NemoChonk flattens hidden width and token count into columns
+            // for the residual read, mix and write. Only the normal model
+            // projections and expert matmuls reflect the true batch size.
+            const ggml_tensor * src0 = node->src[0];
+            if (((src0->ne[0] == 3 && (src0->ne[1] == 1 || src0->ne[1] == 3)) ||
+                 (src0->ne[0] == 1 && src0->ne[1] == 3)) &&
+                    ggml_cuda_should_use_mm_small_k(src0, src1, node)) {
+                continue;
+            }
             if (src1->ne[2] == 1 && src1->ne[3] == 1 && src1->ne[1] > GGML_CUDA_GRAPH_MAX_TOKENS) {
                 return true;
             }
@@ -8759,13 +8777,16 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
     return true;
 }
 
+static bool ggml_cuda_cpy_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b);
+
 // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
 // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
 static int ggml_cuda_try_gdn_cache_fusion(
         const ggml_cgraph * cgraph, int node_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy) {
     const ggml_tensor * gdn = cgraph->nodes[node_idx];
     // the kernel skips the snapshot tail, so the gdn output must not be a graph output
-    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || gdn->src[6] ||
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
+        (gdn->src[6] && strcmp(gdn->name, "nemo_gdn_replay") && strcmp(gdn->name, "nemo_gdn_short")) ||
         (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
@@ -8820,6 +8841,62 @@ static int ggml_cuda_try_gdn_cache_fusion(
 
     fused_state_cpy.data        = (float *) dst->data; // rollback group 0 (newest)
     fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
+    if (gdn->src[6]) {
+        // Nano: follow the state store with the four full pending K, V, gate and beta stores.
+        // Pending reads must have their own gathered buffers: CTAs replay at different speeds.
+        if (S_v != 128 || H != 24 || n_seqs != 1 || K != 1 || gdn->src[3]->ne[0] != 1 ||
+                n_tokens > ggml_get_op_params_i32(gdn, 1) || !(cpy->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                (src->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_cuda_cpy_ranges_overlap(dst, gdn)) {
+            return 0;
+        }
+        for (int p = 0; p < 10; ++p) {
+            // Each lane reads and writes its own state shard. Only exact aliasing with s0 is safe.
+            if (!(p == 5 && dst->data == gdn->src[p]->data) && ggml_cuda_cpy_ranges_overlap(dst, gdn->src[p])) {
+                return 0;
+            }
+        }
+        const ggml_tensor * stores[5] = { dst };
+        int j = node_idx + skip + 1;
+        for (int i = 0; i < 4; ++i) {
+            while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                ++j;
+            }
+            if (j == cgraph->n_nodes) {
+                return 0;
+            }
+            const ggml_tensor * n = cgraph->nodes[j++];
+            const ggml_tensor * in = gdn->src[1 + i];
+            const ggml_tensor * x = n->src[0];
+            const ggml_tensor * d = n->src[1];
+            if (n->op != GGML_OP_CPY || !(n->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                    (n->flags & GGML_TENSOR_FLAG_OUTPUT) || x->data != in->data ||
+                    !ggml_are_same_shape(x, in) || !ggml_are_same_stride(x, in) ||
+                    d->type != GGML_TYPE_F32 || !d->data || !ggml_are_same_shape(d, in) ||
+                    !ggml_is_contiguous(d) || ggml_cuda_cpy_ranges_overlap(d, gdn)) {
+                return 0;
+            }
+            for (int p = 0; p < 10; ++p) {
+                if (ggml_cuda_cpy_ranges_overlap(d, gdn->src[p])) {
+                    return 0;
+                }
+            }
+            for (int p = 0; p <= i; ++p) {
+                if (ggml_cuda_cpy_ranges_overlap(d, stores[p])) {
+                    return 0;
+                }
+            }
+            stores[i + 1] = d;
+            fused_state_cpy.in_dst[i] = (float *) d->data;
+            fused_state_cpy.in_nb2[i] = d->nb[2] / sizeof(float);
+            fused_state_cpy.in_nb3[i] = d->nb[3] / sizeof(float);
+        }
+        skip = j - node_idx - 1;
+        static const bool notice = [] {
+            GGML_LOG_INFO("NemoChonk: fused GDN replay with five cache stores\n");
+            return true;
+        }();
+        GGML_UNUSED(notice);
+    }
     return skip;
 }
 
@@ -10985,6 +11062,9 @@ static int ggml_cuda_moe_ffn_after_topk(const ggml_backend_cuda_context * cuda_c
 struct swift_hc9_state {};
 #endif
 
+#include "nemo-decode.cuh"
+#include "nemo-conv.cuh"
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx,
                               ggml_cgraph *               cgraph,
                               int                         i,
@@ -10993,6 +11073,29 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx,
 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
+    }
+
+    if (cgraph->nodes[i]->op == GGML_OP_SCALE && cuda_ctx->stream_context().concurrent_events.empty()) {
+        if (const int skip = ggml_cuda_try_nemo_activation(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
+
+    if (const int skip = ggml_cuda_try_nemo_norm(*cuda_ctx, cgraph, i)) {
+        return skip;
+    }
+
+    if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->ne[0] == 3 &&
+            i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
+            cgraph->nodes[i + 2]->op == GGML_OP_ADD) {
+        static const bool enabled = std::getenv("THUNDER_DISABLE_MIX3") == nullptr;
+        const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD };
+        const int out = i + 2;
+        if (enabled && ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out, 1) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out, 1) &&
+                ggml_cuda_try_mix3(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[out])) {
+            return 2;
+        }
     }
 
 #ifdef GGML_SWIFT_CUDA
@@ -11036,6 +11139,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx,
         return 4;
     }
 
+    if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && ggml_cuda_try_nemo_gates(*cuda_ctx, cgraph, i)) {
+        return 2;
+    }
+    if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && ggml_cuda_try_nemo_group_q8(*cuda_ctx, cgraph, i)) {
+        return 3;
+    }
     if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET) {
         const int n = swift_replay8_try(cuda_ctx, cgraph, i);
         if (n > 0) {
@@ -11043,6 +11152,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx,
         }
     }
 #endif
+    if (cgraph->nodes[i]->op == GGML_OP_GET_ROWS && cuda_ctx->stream_context().concurrent_events.empty()) {
+        if (ggml_cuda_try_nemo_conv(*cuda_ctx, cgraph, i)) {
+            return 12;
+        }
+        if (const int skip = ggml_cuda_try_nemo_rows(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
+    if ((cgraph->nodes[i]->op == GGML_OP_PAD || cgraph->nodes[i]->op == GGML_OP_CONCAT) &&
+            cuda_ctx->stream_context().concurrent_events.empty()) {
+        const int skip = ggml_cuda_try_nemo_pack(*cuda_ctx, cgraph, i);
+        if (skip) {
+            return skip;
+        }
+    }
     const int n_conv_rollback = ggml_cuda_try_ssm_conv_rollback_fusion(cuda_ctx, cgraph, i);
     if (n_conv_rollback > 0) {
         return n_conv_rollback;
@@ -11183,7 +11307,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx,
     }
 
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
-    if (node->op == GGML_OP_GATED_DELTA_NET) {
+    if (node->op == GGML_OP_GATED_DELTA_NET &&
+            (!node->src[6] || cuda_ctx->stream_context().concurrent_events.empty())) {
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
         const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
@@ -12171,6 +12296,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx,
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
+        if (const int skip = ggml_cuda_try_nemo_qk(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
         ggml_cuda_op_rms_norm_scale_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
@@ -13236,9 +13364,12 @@ int ggml_backend_cuda_get_device_count() {
     return ggml_cuda_info().device_count;
 }
 
-static std::string ggml_cuda_device_description(int device) {
+static std::string ggml_cuda_device_description(int device, bool * integrated = nullptr) {
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(device)));
+    if (integrated) {
+        *integrated = prop.integrated != 0;
+    }
 
     const ggml_cuda_device_info & info = ggml_cuda_info();
     std::string description = prop.name;
@@ -13306,6 +13437,9 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
 
 struct ggml_backend_cuda_device_context {
     int device;
+    // Cache the hardware property during registration. The pipeline queries the
+    // device type on each split, and re-querying the driver can stall both GPUs.
+    bool integrated;
     std::string name;
     std::string description;
     std::string pci_bus_id;
@@ -13426,12 +13560,8 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/17368
 #if defined(__linux__) && !defined(GGML_USE_HIP)
-    // Check if this is a UMA (Unified Memory Architecture) system
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
-
     // Check if UMA is explicitly enabled via environment variable
-    bool is_uma = prop.integrated > 0 || ggml_cuda_unified_memory_enabled();
+    bool is_uma = ctx->integrated || ggml_cuda_unified_memory_enabled();
 
     if (is_uma) {
         // For UMA systems (like DGX Spark), use system memory info
@@ -13455,10 +13585,7 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
 static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
 
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
-
-    return prop.integrated
+    return ctx->integrated
         ? GGML_BACKEND_DEVICE_TYPE_IGPU
         : GGML_BACKEND_DEVICE_TYPE_GPU;
 }
@@ -14553,7 +14680,7 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
                 ggml_backend_cuda_device_context * dev_ctx = new ggml_backend_cuda_device_context;
                 dev_ctx->device = i;
                 dev_ctx->name = GGML_CUDA_NAME + std::to_string(i);
-                dev_ctx->description = ggml_cuda_device_description(i);
+                dev_ctx->description = ggml_cuda_device_description(i, &dev_ctx->integrated);
 
                 char pci_bus_id[32] = {};
                 CUDA_CHECK(cudaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), physical_id));

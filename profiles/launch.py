@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +12,9 @@ import struct
 import subprocess
 
 HERE = Path(__file__).resolve().parent
-PROFILES = ('qwen131k', 'glm98k', 'qwen4-256k', 'qwen4-512k-vision', 'qwen4-256k-dflash2', 'swift-512k')
+NANO_PROFILES = ('mistral-nano-256k-q3', 'mistral-nano-256k-q4')
+PROFILES = ('qwen131k', 'glm98k', 'qwen4-256k', 'qwen4-512k-vision', 'qwen4-256k-dflash2', 'swift-512k',
+            *NANO_PROFILES)
 
 
 def load_profile(name):
@@ -33,14 +36,61 @@ def split_model_path(value):
     return path
 
 
-def model_part2(model):
+def model_part2(model, label='PLE'):
     first = '-00001-of-00002.gguf'
     if not model.name.endswith(first) or len(model.name) <= len(first):
         raise ValueError('Supply the first GGUF file ending in -00001-of-00002.gguf.')
     sibling = model.with_name(model.name[:-len(first)] + '-00002-of-00002.gguf')
     if not sibling.is_file():
-        raise ValueError(f'Missing PLE shard: {sibling}')
+        raise ValueError(f'Missing {label} shard: {sibling}')
     return sibling
+
+
+# Only these target blocks have routed up/down matrices in the pinned Nano GGUFs.
+NANO_MOE = {3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20,
+            22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37}
+
+
+def nano_cpu_experts(value):
+    if value == 'none':
+        return []
+    parts = value.split(',')
+    if not all(p.isascii() and p.isdecimal() for p in parts):
+        raise argparse.ArgumentTypeError('Expected comma-separated Nano MoE block numbers, or none.')
+    blocks = list(map(int, parts))
+    if len(set(blocks)) != len(blocks) or not set(blocks) <= NANO_MOE:
+        raise argparse.ArgumentTypeError('Expected distinct Nano MoE block numbers, or none.')
+    return blocks
+
+
+def nano_split(value):
+    parts = value.split(',')
+    if len(parts) != 2 or not all(p.isascii() and p.replace('.', '', 1).isdecimal()
+                                  and 0 < float(p) < math.inf for p in parts):
+        raise argparse.ArgumentTypeError('Expected two positive split weights, e.g. 13,28.')
+    return value
+
+
+def nano_arguments(args, profile):
+    extra = []
+    if args.cpu_experts:
+        blocks = '|'.join(map(str, args.cpu_experts))
+        extra.extend(['--override-tensor', f'^blk[.]({blocks})[.]ffn_(up|down)_exps[.]weight$=CPU', '--no-op-offload'])
+    if args.draft:
+        depth = profile['draft_length'] if args.draft_length is None else args.draft_length
+        arguments = profile['arguments']
+        ubatch = int(arguments[arguments.index('--ubatch-size') + 1])
+        if not 0 < depth < ubatch:
+            raise ValueError('MTP depth must be positive and leave room for verification in one microbatch.')
+        extra.extend(['--spec-type', 'draft-mtp', '--spec-draft-model', str(args.draft),
+                      '--spec-draft-device', 'CUDA1', '--spec-draft-ngl', 'all',
+                      '--spec-draft-n-max', str(depth), '--spec-draft-window', '0',
+                      '--spec-draft-type-k', 'q8_0', '--spec-draft-type-v', 'q8_0'])
+        if profile.get('draft_ubatch'):
+            extra.extend(['--spec-draft-n-ubatch', str(profile['draft_ubatch'])])
+    elif args.draft_length is not None:
+        raise ValueError('Pass --draft-model to set the MTP draft length.')
+    return extra
 
 
 def fast_lora_path(args):
@@ -116,7 +166,9 @@ def build_plan(args, profile):
         raise ValueError(f'This profile requires {expected} distinct CUDA device selectors.')
     values = {key: str(getattr(args, key)) for key in profile['artifacts']}
     if (profile.get('split_model') or 'model_part2' in profile['sha256']):
-        model_part2(args.model)
+        model_part2(args.model, 'GGUF' if args.profile in NANO_PROFILES else 'PLE')
+    if args.profile in NANO_PROFILES:
+        values['tensor_split'] = args.tensor_split
     if hasattr(args, 'draft_length'):
         values['draft_length'] = str(args.draft_length)
     values['port'] = str(args.port if args.port is not None else profile['port'])
@@ -131,6 +183,8 @@ def build_plan(args, profile):
         values['log'] = str(logfile)
     command = [str(binary)] + [item.format_map(values) for item in profile['arguments']]
     overrides = dict(profile['environment'], CUDA_VISIBLE_DEVICES=','.join(devices))
+    if args.profile in NANO_PROFILES:
+        command.extend(nano_arguments(args, profile))
     if args.profile == 'swift-512k':
         overrides['THUNDER_SWIFT_FAST'] = '1' if args.fast else '0'
         swift_mtp_options(args, overrides)
@@ -244,6 +298,15 @@ def main():
         for artifact in profile['artifacts']:
             split = artifact == 'model' and (profile.get('split_model') or 'model_part2' in profile['sha256'])
             sub.add_argument('--' + artifact, required=True, type=split_model_path if split else file_path)
+        if name in NANO_PROFILES:
+            sub.add_argument('--draft-model', '--draft', dest='draft', type=file_path, metavar='GGUF',
+                             help='enable MTP with a separate Nano draft on CUDA1 (V100)')
+            sub.add_argument('--draft-length', '--spec-draft-n-max', type=int,
+                             help=f"maximum MTP proposals per step (default {profile['draft_length']})")
+            sub.add_argument('--tensor-split', type=nano_split, default=profile['tensor_split'],
+                             help='relative layer weights for RTX 3060,V100')
+            sub.add_argument('--cpu-experts', type=nano_cpu_experts, default=profile['cpu_experts'],
+                             help='replace the CPU placement with comma-separated MoE block numbers or none')
         if name == 'qwen4-256k-dflash2':
             sub.add_argument('--draft-length', type=int, choices=(2, 3), default=3,
                              help='maximum DFlash2 proposals per step (default 3)')
@@ -275,7 +338,10 @@ def main():
             raise ValueError('NVIDIA inventory is required for execution.')
         if args.profile in ('qwen4-256k', 'qwen4-512k-vision', 'swift-512k'):
             check_ple_memory(max_swap_bytes=max_swap_bytes)
-        verify_artifacts(args, profile['sha256'])
+        expected = dict(profile['sha256'])
+        if args.profile in NANO_PROFILES and args.draft:
+            expected['draft'] = profile['draft_sha256']
+        verify_artifacts(args, expected)
         selected = idle_devices(env['CUDA_VISIBLE_DEVICES'].split(','), profile['compute_capabilities'])
         if args.profile in ('qwen4-256k', 'qwen4-512k-vision', 'swift-512k'):
             check_volta_memory(selected[0])
@@ -284,6 +350,11 @@ def main():
         blocked = {'GGML_CUDA_ENABLE_UNIFIED_MEMORY', 'GGML_CUDA_DEVICES', 'GGML_SCHED_DEBUG', 'NVIDIA_VISIBLE_DEVICES'}
         blocked.add('THUNDER_SWIFT_MTP_GGUF')
         blocked.update('THUNDER_SWIFT_' + key for key in SWIFT_OPTIMIZATIONS)
+        if args.profile in NANO_PROFILES:
+            blocked.update({'GGML_CUDA_DISABLE_GRAPHS', 'GGML_CUDA_DISABLE_Q8_SKINNY', 'LLAMA_GRAPH_REUSE_DISABLE',
+                            'GGML_CUDA_VOLTA_GRAPH_REPLAY', 'THUNDER_MTP_REUSE_ACCEPTED', 'THUNDER_DISABLE_MIX3',
+                            'THUNDER_DISABLE_NEMO_TILES', 'GGML_CUDA_NANO_IQ3'})
+            blocked.update(key for key in os.environ if key.startswith('THUNDER_NEMO_'))
         if args.profile == 'swift-512k':
             free = dict(nvidia_rows(['uuid', 'memory.free']))
             if int(free.get(selected[1], '0')) < 1800:

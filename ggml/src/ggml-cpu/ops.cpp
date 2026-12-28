@@ -5423,6 +5423,14 @@ static void ggml_compute_forward_get_rows_q(
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
+        if (dst->type == GGML_TYPE_F16) {
+            GGML_ASSERT(type == GGML_TYPE_Q8_0 && nc == 256);
+            float row[256];
+            dequantize_row_q((const char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03, row, nc);
+            ggml_fp32_to_fp16_row(row, (ggml_fp16_t *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3), nc);
+            continue;
+        }
+
         dequantize_row_q(
                 (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
                      (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3), nc);
@@ -5463,6 +5471,13 @@ static void ggml_compute_forward_get_rows_f16(
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
+
+        if (dst->type == GGML_TYPE_F16) {
+            GGML_ASSERT(nc == 256);
+            memcpy((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3,
+                   (const char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03, nc*sizeof(ggml_fp16_t));
+            continue;
+        }
 
         ggml_cpu_fp16_to_fp32(
             (const ggml_fp16_t*) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
@@ -11894,7 +11909,8 @@ void ggml_compute_forward_top_k_mask(
     const ggml_tensor * blocks = dst->src[3];
     const ggml_tensor * extra  = dst->src[4];
 
-    GGML_ASSERT(dst->type == mask->type);
+    const bool range = mask->type == GGML_TYPE_I32 && mask->ne[0] == 4;
+    GGML_ASSERT(range || dst->type == mask->type);
     GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
 
     const int64_t n_kv    = mask->ne[0];
@@ -11910,6 +11926,26 @@ void ggml_compute_forward_top_k_mask(
 
     const int ith = params->ith;
     const int nth = params->nth;
+
+    if (range || dst->ne[0] != n_kv) {
+        GGML_ASSERT(!score && !blocks && !extra && dst->type == GGML_TYPE_F16);
+        GGML_ASSERT(ggml_are_same_shape(dst, top_k) && ggml_is_matrix(mask) && ne1 == mask->ne[1]);
+        GGML_ASSERT(ggml_is_contiguous(dst) && ggml_is_contiguous(mask) && ggml_is_contiguous(top_k));
+        for (int64_t ir = ith; ir < n_rows; ir += nth) {
+            for (int64_t j = 0; j < n_top; ++j) {
+                const int32_t col = ((const int32_t *) top_k->data)[ir*n_top + j];
+                if (range) {
+                    const int32_t * span = (const int32_t *) mask->data + 4*ir;
+                    ((ggml_fp16_t *) dst->data)[ir*n_top + j] =
+                        GGML_CPU_FP32_TO_FP16(col >= span[0] && col < span[1] ? 0.0f : -INFINITY);
+                } else {
+                    GGML_ASSERT(col >= 0 && col < n_kv);
+                    ((ggml_fp16_t *) dst->data)[ir*n_top + j] = ((const ggml_fp16_t *) mask->data)[ir*n_kv + col];
+                }
+            }
+        }
+        return;
+    }
 
     for (int64_t ir = ith; ir < n_rows; ir += nth) {
         const int64_t i1 = ir % ne1;
@@ -12687,7 +12723,8 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    const bool range = m->type == GGML_TYPE_I32 && m->ne[0] == 4;
+    GGML_ASSERT(range || m->type == GGML_TYPE_F16);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -12714,6 +12751,8 @@ void ggml_compute_forward_lightning_indexer(
 
     ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
     GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
+    const int mask_start = dst->op_params[0];
+    GGML_ASSERT(mask_start >= 0 && mask_start + neq2 <= nem1);
 
     const int nr  = n_kv;
     const int ith = params->ith;
@@ -12732,7 +12771,7 @@ void ggml_compute_forward_lightning_indexer(
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *) m->data + (mask_start + t)*nbm1 + (s%nem3)*nbm3);
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
             for (int ik = ir0; ik < ir1; ++ik) {
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
@@ -12751,7 +12790,9 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                const int32_t * span = (const int32_t *) m_row;
+                dst_row[ik] = score + (range ? (ik >= span[0] && ik < span[1] ? 0.0f : -INFINITY)
+                                             : GGML_CPU_FP16_TO_FP32(m_row[ik]));
             }
         }
     }

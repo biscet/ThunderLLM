@@ -516,6 +516,48 @@ void get_rows_cuda(
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// One warp gathers 256 components from an arbitrary Nano KV row. The
+// eight Q8_0 blocks fit exactly in 17 aligned loads, even on the last row.
+static __global__ void nano_gather_kv(
+        const block_q8_0 * __restrict__ table, const int32_t * __restrict__ ids,
+        half * __restrict__ dst, int nrows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    static_assert(QK8_0 == 32 && 8*sizeof(block_q8_0) == 17*sizeof(uint4), "unexpected Q8_0 layout");
+    __shared__ uint4 stage[4][17];
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row = blockIdx.x * 4 + warp;
+    ggml_cuda_pdl_sync();
+    const int id = ids[row];
+    if (id < 0 || id >= nrows) {
+        assert(false && "Nano KV gather outside table");
+        return;
+    }
+    if (lane < 17) {
+        stage[warp][lane] = ((const uint4 *) table)[(size_t) id*17 + lane];
+    }
+    __syncwarp();
+
+    // A biased byte placed in the low bits of 0x6400 represents 1152 + q.
+    // The integer is exact in half. Its product with a finite FP16 scale
+    // fits in 18 significant bits, so rounding to half matches the FP32 path.
+    const block_q8_0 & block = ((const block_q8_0 *) stage[warp])[lane/4];
+    const half2 scale = __half2half2(block.d);
+    const half2 bias = __float2half2_rn(1152.f);
+    alignas(16) half2 data[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint16_t q;
+        ggml_cuda_memcpy_1<2>(&q, block.qs + (lane%4)*8 + 2*i);
+        const uint32_t bits = __byte_perm(q ^ 0x8080u, 0x64646464u, 0x4140);
+        data[i] = __hmul2(__hsub2(*reinterpret_cast<const half2 *>(&bits), bias), scale);
+    }
+    ggml_cuda_memcpy_1<16>(dst + row*256 + lane*8, data);
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
 // One warp fetches four IQ4_NL blocks from mapped host memory. Only the
 // first 18 lanes transfer a word, including for the last row of the table.
 static __global__ void swift_ple5_gather(const uint32_t * __restrict__ table,
@@ -572,6 +614,32 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (src0->type == GGML_TYPE_Q8_0 && dst->type == GGML_TYPE_F16 &&
+            ne00 == 256 && ne01 >= 8192 && ne01 <= 262144 && ne02 == 1 && ne03 == 1 &&
+            (ne10 == 2048 || ne10 == 4096 || ne10 == 6144) && ne11 == 1 && ne12 == 1 &&
+            ne0 == 256 && ne1 == ne10 && ne2 == 1 && ne3 == 1 &&
+            nb01 == 8*sizeof(block_q8_0) && nb1 == 256*sizeof(half) &&
+            (uintptr_t) src0->data % alignof(uint4) == 0 && (uintptr_t) src1->data % alignof(int32_t) == 0 &&
+            (uintptr_t) dst->data % alignof(uint4) == 0 &&
+            (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA ||
+             ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X)) {
+        static const bool enabled = [] {
+            const char * flag = std::getenv("THUNDER_NEMO_INDEX_GATHER");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        if (enabled) {
+            nano_gather_kv<<<ne10/4, 128, 0, stream>>>((const block_q8_0 *) src0->data,
+                    (const int32_t *) src1->data, (half *) dst->data, int(ne01));
+            CUDA_CHECK(cudaGetLastError());
+            static const bool logged = [] {
+                GGML_LOG_INFO("NemoChonk: Q8_0 KV gather mode 1\n");
+                return true;
+            }();
+            GGML_UNUSED(logged);
+            return;
+        }
+    }
+
     if (src0->type == GGML_TYPE_IQ4_NL && swift_ple5_enabled() && src1->type == GGML_TYPE_I32 &&
         dst->type == GGML_TYPE_F32 && src0->ne[0] == 128 && src0->ne[1] > 0 && src0->ne[1] <= INT32_MAX &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[0] == 64 && src1->ne[1] == 1 && src1->ne[2] == 1 &&

@@ -132,6 +132,113 @@ class FastLoraTests(unittest.TestCase):
             reject('THUNDER_SWIFT_VOLTA_V22', [*self.argv, '--optimize-mtp'])
 
 
+class NanoProfileTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        folder = Path(work.name)
+        model = folder / 'nano-00001-of-00002.gguf'
+        self.other = folder / 'nano-00002-of-00002.gguf'
+        self.draft = folder / 'nano draft.gguf'
+        for path in (model, self.other, self.draft):
+            path.touch()
+        self.argv = [str(launch.HERE / 'launch.py'), 'mistral-nano-256k-q4', '--server', sys.executable,
+                     '--devices', '7,3', '--model', str(model)]
+
+    def test_external_mtp_and_placement(self):
+        def plan(*extra):
+            argv = [sys.executable, *self.argv, '--draft-model', str(self.draft), *extra]
+            return json.loads(subprocess.check_output(argv, text=True))['command']
+
+        cmd = plan()
+        for key, expected in {
+            '--spec-type': 'draft-mtp', '--spec-draft-model': str(self.draft.resolve()),
+            '--spec-draft-device': 'CUDA1', '--spec-draft-ngl': 'all', '--spec-draft-n-max': '3',
+            '--spec-draft-type-k': 'q8_0', '--spec-draft-type-v': 'q8_0', '--spec-draft-window': '0',
+        }.items():
+            self.assertEqual(cmd[cmd.index(key) + 1], expected)
+        tuned = plan('--draft-length', '2', '--tensor-split', '10.5,30.5', '--cpu-experts', '5,7')
+        self.assertEqual(tuned[tuned.index('--spec-draft-n-max') + 1], '2')
+        self.assertEqual(tuned[tuned.index('--tensor-split') + 1], '10.5,30.5')
+        self.assertEqual(tuned[tuned.index('--override-tensor') + 1], '^blk[.](5|7)[.]ffn_(up|down)_exps[.]weight$=CPU')
+        self.assertNotIn('--override-tensor', plan('--cpu-experts', 'none'))
+
+    def test_invalid_options_and_missing_shard(self):
+        for extra, message in [
+            (['--draft-length', '1'], 'Pass --draft-model'),
+            (['--draft-model', str(self.draft), '--draft-length', '0'], 'MTP depth'),
+            (['--draft-model', str(self.draft), '--draft-length', '64'], 'MTP depth'),
+            (['--tensor-split', '0,31'], 'split weights'),
+            (['--tensor-split', '10,NaN'], 'split weights'),
+            (['--cpu-experts', '7,7'], 'distinct'),
+            (['--cpu-experts', '0'], 'MoE block'),
+            (['--cpu-experts', '7,foo'], 'MoE block'),
+        ]:
+            with self.subTest(extra=extra):
+                result = subprocess.run([sys.executable, *self.argv, *extra], text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        self.other.unlink()
+        result = subprocess.run([sys.executable, *self.argv], text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Missing GGUF shard', result.stderr)
+
+    def test_execution_checks_only_selected_artifacts(self):
+        for name in launch.NANO_PROFILES:
+            spec = launch.load_profile(name)
+            for draft in (False, True):
+                argv = [self.argv[0], name, *self.argv[2:], '--execute']
+                expected = dict(spec['sha256'])
+                if draft:
+                    argv.extend(['--draft-model', str(self.draft)])
+                    expected['draft'] = spec['draft_sha256']
+                with self.subTest(name=name, draft=draft), patch.object(sys, 'argv', argv), \
+                        patch.dict(launch.os.environ, {'GGML_CUDA_NANO_IQ3': '4', 'THUNDER_NEMO_MTP_HOST': '1'}), \
+                        patch('launch.shutil.which', return_value='nvidia-smi'), \
+                        patch('launch.idle_devices', return_value=['rtx', 'v100']) as idle, \
+                        patch('launch.verify_artifacts') as verify, patch('launch.os.execve') as execute:
+                    launch.main()
+                    verify.assert_called_once()
+                    self.assertEqual(verify.call_args.args[1], expected)
+                    idle.assert_called_once_with(['7', '3'], ['8.6', '7.0'])
+                    _, cmd, env = execute.call_args.args
+                    self.assertEqual(env['CUDA_VISIBLE_DEVICES'], 'rtx,v100')
+                    self.assertEqual('--spec-draft-model' in cmd, draft)
+                    self.assertIn('--no-warmup', cmd)
+                    self.assertEqual('--no-op-offload' in cmd, name.endswith('-q4'))
+                    self.assertNotIn('THUNDER_NEMO_MTP_HOST', env)
+                    for opt in ['THUNDER_NEMO_MTP_SHARE', 'THUNDER_NEMO_STREAM_LOAD', 'THUNDER_NEMO_GATHER']:
+                        self.assertEqual(env[opt], '1')
+                    self.assertEqual(env['THUNDER_NEMO_SINGLE_SCHED'], '0' if name.endswith('-q3') else '1')
+                    decode_opts = ['THUNDER_NEMO_NORM', 'THUNDER_NEMO_PAD', 'THUNDER_NEMO_ACT',
+                                   'THUNDER_NEMO_MTP_TOP1', 'THUNDER_NEMO_MTP2', 'THUNDER_NEMO_MTP_PREFIX2',
+                                   'THUNDER_NEMO_INDEX_DECODE', 'THUNDER_NEMO_TOPK_DECODE',
+                                   'THUNDER_NEMO_CONV', 'THUNDER_NEMO_GROUP_Q8', 'THUNDER_NEMO_ROUTER',
+                                   'THUNDER_NEMO_REDUCE', 'THUNDER_NEMO_INDEX_FAST', 'THUNDER_NEMO_GATE_F32',
+                                   'THUNDER_NEMO_GATES', 'THUNDER_NEMO_QKNORM', 'THUNDER_NEMO_INDEX_STRIDE',
+                                   'THUNDER_NEMO_Q8_FIXED', 'THUNDER_NEMO_IQ3_LOAD',
+                                   'THUNDER_NEMO_QK_PACK', 'THUNDER_NEMO_ROUTER_LOOP', 'THUNDER_NEMO_INDEX_GATHER',
+                                   'THUNDER_NEMO_Q8_MULTI', 'THUNDER_NEMO_MV_GROUP',
+                                   'THUNDER_NEMO_ROWS', 'THUNDER_NEMO_ACT_Q8', 'THUNDER_NEMO_INDEX_PAIR']
+                    if name.endswith('-q3'):
+                        self.assertEqual(env['THUNDER_NEMO_GDN'], '2')
+                        self.assertEqual(env['THUNDER_NEMO_INDEX_TILE'], '3')
+                        self.assertEqual(env['GGML_CUDA_NANO_IQ3'], '6')
+                        for opt in decode_opts + ['THUNDER_NEMO_MMQ_COMPACT', 'THUNDER_NEMO_GATHER_F16',
+                                    'THUNDER_NEMO_GROUP', 'THUNDER_NEMO_Q8', 'THUNDER_NEMO_INDEX_CHUNK',
+                                    'THUNDER_NEMO_MTP_PREFIX', 'THUNDER_NEMO_LOGITS',
+                                    'THUNDER_NEMO_INDEX_TOPK', 'THUNDER_NEMO_RANGE',
+                                    'THUNDER_NEMO_INPLACE_RS', 'GGML_CUDA_VOLTA_GRAPH_REPLAY']:
+                            self.assertEqual(env[opt], '1')
+                        if draft:
+                            self.assertEqual(cmd[cmd.index('--spec-draft-n-max') + 1], '2')
+                            self.assertEqual(cmd[cmd.index('--spec-draft-n-ubatch') + 1], '64')
+                    else:
+                        for opt in decode_opts + ['GGML_CUDA_NANO_IQ3', 'THUNDER_NEMO_GROUP', 'THUNDER_NEMO_Q8',
+                                    'THUNDER_NEMO_INDEX_CHUNK']:
+                            self.assertNotIn(opt, env)
+
+
 class ProfileTests(unittest.TestCase):
     def test_plans_from_normal_entry_point(self):
         with tempfile.TemporaryDirectory() as work:
@@ -146,7 +253,7 @@ class ProfileTests(unittest.TestCase):
                         '--port', '23456', '--library-dir', str(folder)]
                 for key in spec['artifacts']:
                     artifact = folder / ('sample ' + key)
-                    if (name.startswith('qwen4-') or name == 'swift-512k') and key == 'model':
+                    if (spec.get('split_model') or 'model_part2' in spec['sha256']) and key == 'model':
                         artifact = folder / 'sample model-00001-of-00002.gguf'
                         (folder / 'sample model-00002-of-00002.gguf').write_bytes(b'ple')
                     artifact.write_bytes(b'fixture')
@@ -159,7 +266,7 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index('--host') + 1], '127.0.0.1')
                 self.assertEqual(cmd[cmd.index('--port') + 1], '23456')
                 self.assertTrue(all('{' not in item and '}' not in item for item in cmd))
-                if not name.startswith('qwen4-') and name != 'swift-512k':
+                if name in ('qwen131k', 'glm98k'):
                     self.assertIn('--no-host', cmd)
                 self.assertFalse((folder / 'native.log').exists())
                 env = result['environment_overrides']
@@ -193,6 +300,25 @@ class ProfileTests(unittest.TestCase):
                     self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '7,3')
                     self.assertEqual(spec['compute_capabilities'], ['7.0', '8.6'])
                     self.assertEqual(set(spec['sha256']), {'model','model_part2','draft'})
+                elif name in launch.NANO_PROFILES:
+                    q4 = name.endswith('-q4')
+                    for key, expected in {
+                        '--device': 'CUDA0,CUDA1', '--split-mode': 'layer', '--fit': 'off',
+                        '--tensor-split': '10,31' if q4 else '13,28', '--gpu-layers': 'all',
+                        '--parallel': '1', '--ctx-size': '262144', '--batch-size': '256' if q4 else '24576',
+                        '--ubatch-size': '64' if q4 else '384', '--threads': '10', '--threads-batch': '10',
+                        '--cache-type-k': 'q8_0', '--cache-type-v': 'q8_0', '--flash-attn': 'on',
+                    }.items():
+                        self.assertEqual(cmd[cmd.index(key) + 1], expected)
+                    self.assertIn('--no-repack', cmd)
+                    self.assertFalse(any(item.startswith('--spec-') for item in cmd))
+                    self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '7,3')
+                    self.assertEqual(set(spec['sha256']), {'model', 'model_part2'})
+                    if q4:
+                        self.assertEqual(cmd[cmd.index('--override-tensor') + 1],
+                                         '^blk[.](18|19|20|23|25)[.]ffn_(up|down)_exps[.]weight$=CPU')
+                    else:
+                        self.assertNotIn('--override-tensor', cmd)
                 elif name == 'swift-512k':
                     self.assertEqual(env['THUNDER_SWIFT_VOLTA'], '1')
                     self.assertEqual(env['THUNDER_QWEN4_RESIDENT'], '1')
@@ -364,7 +490,12 @@ class ProfileTests(unittest.TestCase):
         switches = set(re.findall(r'(?<![\w-])--?[A-Za-z][\w-]*(?![\w-])', output))
         self.assertIn('--lora', switches)
         for name in launch.PROFILES:
-            required = {a for a in launch.load_profile(name)['arguments'] if re.match(r'^--?[a-zA-Z]', a)}
+            spec = launch.load_profile(name)
+            args = spec['arguments']
+            if name in launch.NANO_PROFILES:
+                options = SimpleNamespace(cpu_experts=spec['cpu_experts'], draft='draft.gguf', draft_length=None)
+                args = args + launch.nano_arguments(options, spec)
+            required = {a for a in args if re.match(r'^--?[a-zA-Z]', a)}
             self.assertEqual(required - switches, set(), name)
 
 

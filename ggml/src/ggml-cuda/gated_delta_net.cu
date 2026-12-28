@@ -5,6 +5,7 @@
 #include "ggml-cuda/common.cuh"
 
 #include <cstdint>
+#include <cstring>
 
 constexpr int gdn_cols_per_warp = 4;
 
@@ -550,6 +551,111 @@ static __global__ void __launch_bounds__(Threads, Stage12 ? 5 : 2) swift_gdn11(s
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// One Nano token consists of three Householder updates. Only the last
+// query is nonzero, and columns 64..127 of V are always zero padding.
+// Each state column evolves independently, so the unused half of an
+// in-place state stays zero. Keep the original eight-lane FP32 dot order.
+struct nemo_gdn_args {
+    const float * q, * k, * v, * g, * beta;
+    float * state, * attn;
+    float scale;
+    gdn_replay_args rep;
+};
+
+template <int Steps>
+static __global__ void __launch_bounds__(128, 2) nemo_gdn_short(nemo_gdn_args a) {
+    constexpr int width = 128, heads = 24, stride = heads*width;
+    constexpr int prev = 12, cols = 16;
+    const int tid = threadIdx.x, head = blockIdx.x, lane = tid % 8;
+    const int first = blockIdx.y*cols, col = first + tid/8;
+    const int base = head*width;
+    const int si = (base + col)*width + lane;
+    __shared__ float keys[prev + Steps][width], queries[Steps/3][width];
+    __shared__ float values[prev + Steps][cols], decay[prev + Steps], beta[prev + Steps];
+
+    ggml_cuda_pdl_sync();
+    const int nr = a.rep.n_rep[0];
+    float s[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        s[r] = a.state[si + 8*r];
+    }
+
+    // Load K and Q with consecutive lanes. The first CTA of each head
+    // stores the entire pending input, including the padded part of V.
+    for (int i = 0; i < nr; ++i) {
+        keys[i][tid] = a.rep.pk[i*stride + base + tid];
+    }
+#pragma unroll
+    for (int i = 0; i < Steps; ++i) {
+        const int offset = i*stride + base + tid;
+        const float k = a.k[offset];
+        keys[prev + i][tid] = k;
+        if (i%3 == 2) {
+            queries[i/3][tid] = a.q[offset];
+        }
+        if (blockIdx.y == 0) {
+            a.rep.st[0][offset] = k;
+            a.rep.st[1][offset] = a.v[offset];
+            if (tid == 0) {
+                a.rep.st[2][i*heads + head] = a.g[i*heads + head];
+                a.rep.st[3][i*heads + head] = a.beta[i*heads + head];
+            }
+            if (i%3 != 2 || tid >= 64) {
+                a.attn[offset] = 0.f;
+            }
+        }
+    }
+    for (int t = tid/cols; t < nr + Steps; t += 128/cols) {
+        const bool old = t < nr;
+        const int i = old ? t : t - nr;
+        const int j = tid%cols;
+        values[t][j] = (old ? a.rep.pv : a.v)[i*stride + base + first + j];
+        if (j == 0) {
+            const int p = i*heads + head;
+            decay[t] = expf(old ? a.rep.pgb[p] : a.g[p]);
+            beta[t] = old ? a.rep.pgb[p + a.rep.n_pend*heads] : a.beta[p];
+        }
+    }
+    __syncthreads();
+
+    for (int t = 0; t < nr + Steps; ++t) {
+        const int i = t - nr;
+        const float g = decay[t];
+        float k[16], dot = 0.f;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            k[r] = keys[i < 0 ? t : prev + i][lane + 8*r];
+            dot += s[r]*k[r];
+        }
+        const float delta = (values[t][tid/8] - g*warp_reduce_sum<8>(dot))*beta[t];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            s[r] = g*s[r] + k[r]*delta;
+        }
+        // With no replay and keep=true the committed state is unchanged.
+        if (t + 1 == (a.rep.keep ? nr : nr + Steps)) {
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                a.state[si + 8*r] = s[r];
+            }
+        }
+        if (i >= 0 && i%3 == 2) {
+            float value = 0.f;
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                value += s[r]*queries[i/3][lane + 8*r];
+            }
+            const float attn = warp_reduce_sum<8>(value);
+            if (lane == 0) {
+                a.attn[i*stride + base + col] = attn*a.scale;
+            }
+        }
+    }
+}
+#endif
+
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
     ggml_tensor * src_q     = dst->src[0];
@@ -657,6 +763,32 @@ static void ggml_cuda_op_gated_delta_net_impl(
             }
         }
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cache && rep.st[0] && rep.st[1] && rep.st[2] && rep.st[3] && state_d == s_d &&
+            std::strcmp(dst->name, "nemo_gdn_short") == 0 && K == 1 && !kda && n_seqs == 1 &&
+            S_v == 128 && H == 24 && neqk1 == H && neq0 == S_v && neq2 == n_tokens &&
+            (n_tokens == 3 || n_tokens == 6 || n_tokens == 9) && rep.n_pend >= n_tokens && rep.n_pend <= 12 &&
+            sq1 == 128 && sq2 == 3072 && sv1 == 128 && sv2 == 3072 && sb1 == 1 && sb2 == 24 &&
+            rep.sk1 == 128 && rep.sk2 == 3072 && rep.sv1 == 128 && rep.sv2 == 3072 &&
+            rep.sg1 == 1 && rep.sg2 == 24 && rep.st2[0] == 3072 && rep.st2[1] == 3072 &&
+            rep.st2[2] == 24 && rep.st2[3] == 24) {
+        const nemo_gdn_args a{ q_d, k_d, v_d, g_d, b_d, state_d, dst_d, scale, rep };
+        const dim3 grid(24, 4);
+        switch (n_tokens) {
+            case 3: nemo_gdn_short<3><<<grid, 128, 0, stream>>>(a); break;
+            case 6: nemo_gdn_short<6><<<grid, 128, 0, stream>>>(a); break;
+            case 9: nemo_gdn_short<9><<<grid, 128, 0, stream>>>(a); break;
+        }
+        CUDA_CHECK(cudaGetLastError());
+        static const bool notice = [] {
+            GGML_LOG_INFO("NemoChonk: short GDN replay with 64 active columns\n");
+            return true;
+        }();
+        GGML_UNUSED(notice);
+        return;
+    }
+#endif
 
     static const int mode11 = [] {
         const char * s = swift_cuda_v2_setting("THUNDER_SWIFT_GDN11", "2");

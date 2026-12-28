@@ -6686,9 +6686,16 @@ struct ggml_tensor * ggml_lightning_indexer(
 
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
-    GGML_ASSERT(    mask->type == GGML_TYPE_F16);
+    // Nano can supply one [begin, end) prefix per query instead of a
+    // materialized F16 mask. Scores retain their full K dimension.
+    if (mask->type == GGML_TYPE_I32) {
+        GGML_ASSERT(mask->ne[0] == 4 && ggml_is_contiguous(mask));
+        GGML_ASSERT(q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] > 0 && q->ne[3] == 1);
+        GGML_ASSERT(k->type == GGML_TYPE_Q8_0);
+    } else {
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 && mask->ne[0] == k->ne[2]);
+    }
     GGML_ASSERT(      q->ne[0] == k->ne[0]);
-    GGML_ASSERT(   mask->ne[0] == k->ne[2]);
     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
     GGML_ASSERT(      k->ne[1] == 1);
     GGML_ASSERT(   mask->ne[1] == q->ne[2]);
@@ -7028,7 +7035,16 @@ struct ggml_tensor * ggml_top_k_mask(
         struct ggml_tensor  * score,
         struct ggml_tensor  * blocks,
         struct ggml_tensor  * extra) {
-    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    // An interval input produces only the selected F16 rows, in gather order.
+    const bool range = mask->type == GGML_TYPE_I32;
+    if (range) {
+        GGML_ASSERT(!score && !blocks && !extra && mask->ne[0] == 4);
+        GGML_ASSERT(ggml_is_matrix(mask) && ggml_is_contiguous(mask));
+        GGML_ASSERT(ggml_is_matrix(top_k) && ggml_is_contiguous(top_k));
+        GGML_ASSERT(mask->ne[1] == top_k->ne[1] && top_k->ne[1] <= 65535);
+    } else {
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    }
     GGML_ASSERT(mask->nb[0] == ggml_type_size(mask->type));
     GGML_ASSERT(top_k->type == GGML_TYPE_I32);
     GGML_ASSERT(top_k->ne[1] % mask->ne[1] == 0 && top_k->ne[2] % mask->ne[2] == 0 && top_k->ne[3] % mask->ne[3] == 0);
@@ -7049,7 +7065,9 @@ struct ggml_tensor * ggml_top_k_mask(
         GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
     }
 
-    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, mask->type, mask->ne[0], top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+    struct ggml_tensor * result = range
+        ? ggml_new_tensor_2d(ctx, GGML_TYPE_F16, top_k->ne[0], top_k->ne[1])
+        : ggml_new_tensor_4d(ctx, mask->type, mask->ne[0], top_k->ne[1], top_k->ne[2], top_k->ne[3]);
 
     result->op     = GGML_OP_TOP_K_MASK;
     result->src[0] = mask;

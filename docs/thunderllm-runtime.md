@@ -14,6 +14,7 @@ ThunderLLM builds through the llama.cpp CMake project. It keeps the llama API, G
 | [Volta Vision and Decision](https://github.com/mistrjirka/llama.cpp/commit/9af35ec5abb6ebd23fe8356a2796411f59f440be) | Qwen3VL D72, checked BF16 conversion, small-image batches, Perplexity protocol v4 and independent Qwen35 decisions. See [eligibility and measurements](../research/validation/volta-vision-decision.md). |
 | Qwen4 QSA pool reuse | Rebuild changed pool entries and retain a checked prefix for each eligible sequence. See [the initial CPU measurements](../research/validation/qwen4-qsa.md) and [the follow-up on GPU reconstruction and checked MTP sampling](../research/validation/qwen4-decode.md). |
 | [NInfer Volta](https://github.com/drcain1/ninfer-volta/tree/ccad49ba1236aeff0fc82e5d806bde1aa9250775) | Adaptations for GGUF include the SM70 MoE down projection, QSA V scale reduction, CUDA graph replay and MTP hidden-row reuse. See [switches and DFlash2 results](../research/validation/volta-dflash2.md), the [standalone value-cache experiment](../tools/thunderllm/experiments/volta-kv/README.md) and [Apache-2.0 license](../licenses/LICENSE-ninfer-volta). |
+| [Mistral 5 Nano](mistral-nano.md#origins) | NemoChonk GGUF conversion and loading, recurrent rollback, external MTP and sparse attention. ThunderLLM adds [Q3 and Q4 placement](../profiles/README.md#mistral-5-nano-95b-a7b-preview-at-256k) and [CUDA kernel comparisons](../tests/mistral-nano/check.sh) on SM70 and SM86. |
 
 ### Alternative implementations
 

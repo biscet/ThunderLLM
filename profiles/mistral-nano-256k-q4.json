@@ -1,0 +1,80 @@
+{
+  "arguments": [
+    "--model",
+    "{model}",
+    "--device",
+    "CUDA0,CUDA1",
+    "--split-mode",
+    "layer",
+    "--tensor-split",
+    "{tensor_split}",
+    "--gpu-layers",
+    "all",
+    "--fit",
+    "off",
+    "--parallel",
+    "1",
+    "--ctx-size",
+    "262144",
+    "--batch-size",
+    "256",
+    "--ubatch-size",
+    "64",
+    "--cache-type-k",
+    "q8_0",
+    "--cache-type-v",
+    "q8_0",
+    "--flash-attn",
+    "on",
+    "--cache-ram",
+    "0",
+    "--ctx-checkpoints",
+    "2",
+    "--no-context-shift",
+    "--load-mode",
+    "mmap",
+    "--no-repack",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}",
+    "--jinja",
+    "--metrics",
+    "--threads",
+    "10",
+    "--threads-batch",
+    "10",
+    "--no-warmup",
+    "--alias",
+    "mistral-nano"
+  ],
+  "environment": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "THUNDER_NEMO_SINGLE_SCHED": "1",
+    "THUNDER_NEMO_STREAM_LOAD": "1",
+    "THUNDER_NEMO_MTP_SHARE": "1",
+    "THUNDER_NEMO_GATHER": "1"
+  },
+  "artifacts": [
+    "model"
+  ],
+  "compute_capabilities": [
+    "8.6",
+    "7.0"
+  ],
+  "port": 8080,
+  "tensor_split": "10,31",
+  "cpu_experts": [
+    18,
+    19,
+    20,
+    23,
+    25
+  ],
+  "draft_length": 3,
+  "draft_sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+  "sha256": {
+    "model": "de3c3ce7a73668cac5b748550cfb77d14965f8caf046f93171b6382faf6cc23d",
+    "model_part2": "8135bc035ca8bcbf0c103b42ae877603aa249c62a026802532a0137136c09f27"
+  }
+}

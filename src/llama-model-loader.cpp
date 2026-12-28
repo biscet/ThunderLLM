@@ -1397,6 +1397,77 @@ static bool llm_tensor_is_expert_weight(const LLM_TN_IMPL & tn) {
 
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
 
+// Unlike heads with omitted embeddings, a standalone NemoChonk MTP GGUF carries its
+// own weights. Only borrow an exact match from the already loaded target. Compare
+// whole rows in bounded chunks before allocating the draft buffers or mmap.
+static ggml_tensor * try_share_nemochonk_mtp(
+        llama_model_loader & ml, const llama_hparams & hp,
+        const ggml_tensor & meta, ggml_backend_buffer_type_t buft) {
+    const char * enabled = std::getenv("THUNDER_NEMO_MTP_SHARE");
+    if (!enabled || std::strcmp(enabled, "1") != 0 || !hp.n_layer_nextn) {
+        return nullptr;
+    }
+
+    const LLM_TN tn(LLM_ARCH_NEMOCHONK);
+    char arch[64] = {};
+    if (ml.get_weight(tn(LLM_TENSOR_ATTN_NORM, "weight", 0).str().c_str()) ||
+            !ml.get_weight(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", hp.n_layer()).str().c_str()) ||
+            llama_model_meta_val_str(ml.model_shared, "general.architecture", arch, sizeof(arch)) <= 0 ||
+            ml.arch_name != arch) {
+        LLAMA_LOG_INFO("%s: keeping separate %s, expected standalone head matching target architecture\n", __func__, meta.name);
+        return nullptr;
+    }
+
+    // Repacked CPU weights and split buffers may not support partial reads.
+    const auto dev = ggml_backend_buft_get_device(buft);
+    const bool gpu_buffer = dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            (buft == ggml_backend_dev_buffer_type(dev) || buft == llama_buft_device_mapped_weights(dev));
+    if (!gpu_buffer && buft != ggml_backend_cpu_buffer_type()) {
+        LLAMA_LOG_INFO("%s: keeping separate %s, unsupported buffer %s\n", __func__, meta.name, ggml_backend_buft_name(buft));
+        return nullptr;
+    }
+
+    for (const auto & [name, target] : llama_internal_get_tensor_map(ml.model_shared)) {
+        if (name != meta.name) {
+            continue;
+        }
+        if (!target->buffer || !target->data || ggml_backend_buffer_get_type(target->buffer) != buft ||
+                target->type != meta.type || !ggml_are_same_shape(target, &meta) ||
+                !ggml_are_same_stride(target, &meta) || !ggml_is_contiguous(target)) {
+            LLAMA_LOG_INFO("%s: keeping separate %s, buffer or layout differs\n", __func__, meta.name);
+            return nullptr;
+        }
+
+        const auto & w = ml.require_weight(meta.name);
+        const auto & file = ml.files.at(w.idx);
+        const size_t size = ggml_nbytes(&meta);
+        const size_t row  = ggml_row_size(meta.type, meta.ne[0]);
+        if (row == 0 || row > 4*MiB || size == 0) {
+            return nullptr;
+        }
+        const size_t step = std::min(size, row*((4*MiB)/row));
+        std::vector<uint8_t> draft(step), loaded(step);
+        file->seek(w.offs, SEEK_SET);
+        for (size_t offset = 0; offset < size; offset += step) {
+            const size_t count = std::min(step, size - offset);
+            file->read_raw(draft.data(), count);
+            if (ml.check_tensors && !ggml_validate_row_data(meta.type, draft.data(), count)) {
+                throw std::runtime_error(format("tensor '%s' has invalid data", meta.name));
+            }
+            ggml_backend_tensor_get(target, loaded.data(), offset, count);
+            if (std::memcmp(draft.data(), loaded.data(), count) != 0) {
+                LLAMA_LOG_WARN("%s: keeping separate %s, draft bytes differ from target\n", __func__, meta.name);
+                return nullptr;
+            }
+        }
+        LLAMA_LOG_INFO("%s: sharing verified %s on %s (%.2f MiB)\n",
+                __func__, meta.name, ggml_backend_buft_name(buft), double(size)/MiB);
+        return target;
+    }
+    LLAMA_LOG_INFO("%s: no matching target tensor for %s\n", __func__, meta.name);
+    return nullptr;
+}
+
 
 struct ggml_tensor * llama_model_loader::borrow_shared_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) {
 
@@ -1868,6 +1939,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         q8.nb[3] = q8.nb[2];
         if (weight_buft_supported(hparams, &q8, GGML_OP_MUL_MAT, buft, ggml_backend_buft_get_device(buft))) {
             t_meta = q8;
+        }
+    }
+
+    // The base model constructs its tensor-name helper before arch is set.
+    // Use the architecture read directly from the GGUF metadata here.
+    if ((tn.tensor == LLM_TENSOR_TOKEN_EMBD || tn.tensor == LLM_TENSOR_OUTPUT) &&
+            model_shared && load_mtp && !no_alloc && flags == 0 && t_meta.type == cur->type &&
+            arch_name == llm_arch_name(LLM_ARCH_NEMOCHONK)) {
+        if (auto * shared = try_share_nemochonk_mtp(*this, hparams, t_meta, buft)) {
+            // The on-disk tensor was read during verification. No draft allocation is needed.
+            size_done += ggml_nbytes(cur);
+            n_created++;
+            return shared;
         }
     }
 

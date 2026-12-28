@@ -2020,6 +2020,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // Only the first draft input is the exact (pending target h, sampled
+    // token) pair required at pos0. Later inputs use unverified draft h.
+    bool nemo_prefix_enabled = false;
+    bool nemo_top1 = false;
+    struct {
+        llama_pos   pos = -1;
+        llama_token last = LLAMA_TOKEN_NULL;
+        llama_token proposal = LLAMA_TOKEN_NULL;
+        llama_token second = LLAMA_TOKEN_NULL;
+        bool        verified = false;
+    } prefix;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2054,12 +2066,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
 
+        is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+        chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
+
+        const auto is_nano = [](llama_context * ctx) {
+            char arch[32] = {};
+            return llama_model_meta_val_str(llama_get_model(ctx), "general.architecture", arch, sizeof(arch)) > 0 &&
+                   std::strcmp(arch, "nemochonk") == 0;
+        };
+        // A greedy Nano draft with no confidence threshold only consumes the
+        // first ID. Keep the full-vocabulary projection and target verification.
+        const char * top1 = std::getenv("THUNDER_NEMO_MTP_TOP1");
+        const bool request_top1 = top1 && std::strcmp(top1, "1") == 0 &&
+                std::all_of(params.types.begin(), params.types.end(), [](auto type) {
+                    return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                }) &&
+                n_seq == 1 && (n_max == 1 || n_max == 2) && n_mtp_layers == 1 && !is_mem_shared &&
+                !this->params.probabilistic && this->params.p_min == 0.0f &&
+                llama_n_seq_max(ctx_tgt) == 1 && llama_n_seq_max(ctx_dft) == 1 &&
+                is_nano(ctx_tgt) && is_nano(ctx_dft) &&
+                llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft))) == 262144;
+
         // offload draft sampling to the backend
         backend_chains.assign(n_seq, nullptr);
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(request_top1 ? 1 : 10));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
@@ -2070,11 +2103,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
-        chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
-
+        nemo_top1 = request_top1 && backend_chains[0] != nullptr;
+        if (nemo_top1) {
+            LOG_INF("THUNDER_NEMO_MTP_TOP1=1: full-vocabulary greedy draft, depth %d\n", n_max);
+        }
+        // Depth one never feeds a draft h row back to the head. Retain all
+        // target rows and the masked KV-only catch-up mode at either depth.
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
-        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+        llama_set_embeddings_nextn(ctx_dft, !nemo_top1 || n_max > 1, /*masked*/ true);
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -2098,8 +2134,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
+        const char * host = std::getenv("THUNDER_NEMO_MTP_HOST");
+        const bool host_rows = host && std::strcmp(host, "1") == 0 && is_nano(ctx_tgt) && is_nano(ctx_dft);
         // shared memory and chained heads keep the host rows
-        if (!is_mem_shared && !chain_heads) {
+        if (!is_mem_shared && !chain_heads && !host_rows) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
             if (!dev_rows) {
                 llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2107,6 +2145,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        const char * flag = std::getenv("THUNDER_NEMO_MTP_PREFIX");
+        const char * pair = std::getenv("THUNDER_NEMO_MTP_PREFIX2");
+        const bool prefix1 = n_max == 1 && flag && std::strcmp(flag, "1") == 0;
+        const bool prefix2 = n_max == 2 && pair && std::strcmp(pair, "1") == 0 &&
+                !this->params.probabilistic && llama_n_rs_seq(ctx_tgt) >= 2 && llama_n_rs_seq(ctx_dft) == 0 &&
+                llama_n_batch(ctx_tgt) >= 3 && llama_n_ubatch(ctx_tgt) >= 3 &&
+                llama_n_batch(ctx_dft) >= 2 && llama_n_ubatch(ctx_dft) >= 2;
+        nemo_prefix_enabled = (prefix1 || prefix2) && n_seq == 1 &&
+                n_mtp_layers == 1 && !is_mem_shared && !chain_heads &&
+                llama_n_seq_max(ctx_tgt) == 1 && llama_n_seq_max(ctx_dft) == 1 &&
+                llama_n_batch(ctx_tgt) >= 2 && llama_n_ubatch(ctx_tgt) >= 2 && is_nano(ctx_tgt) && is_nano(ctx_dft);
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2129,6 +2179,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
+        prefix = {};
         common_sampler_reset(smpls[seq_id].get());
 
         const int32_t N = (int32_t) prompt.size();
@@ -2149,6 +2200,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool process(const common_batch & batch_in) override {
+        if (prefix.pos >= 0) {
+            const auto & rows = batch_in.tokens;
+            const bool retry = prefix.proposal == LLAMA_TOKEN_NULL;
+            const bool two = !retry && prefix.second != LLAMA_TOKEN_NULL;
+            const int count = retry ? 0 : (two ? 2 : 1);
+            if (prefix.verified || rows.size() != size_t(count + 1) ||
+                    rows[0].seq_id != 0 || !rows[0].output || rows[0].id != prefix.last || rows[0].pos[0] != prefix.pos ||
+                    (!retry && (rows[1].seq_id != 0 || !rows[1].output || rows[1].id != prefix.proposal ||
+                               rows[1].pos[0] != prefix.pos + 1)) ||
+                    (two && (rows[2].seq_id != 0 || !rows[2].output || rows[2].id != prefix.second ||
+                             rows[2].pos[0] != prefix.pos + 2)) ||
+                    llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), 0) != prefix.pos ||
+                    llama_memory_seq_pos_max(llama_get_memory(params.ctx_tgt), 0) != prefix.pos + count) {
+                SPC_ERR("%s", "unexpected Nano MTP verification batch\n");
+                return false;
+            }
+            prefix.verified = true;
+            verify_h_rows[0] = 0;
+            if (retry) {
+                // The server now samples normally. Only the sampled token needs its carry.
+                accept(0, 0, false);
+            }
+            return true;
+        }
         if (batch_in.size() <= 0) {
             return true;
         }
@@ -2324,7 +2399,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
-            if (!dp.result_q) {
+            if (!dp.result_q && !nemo_top1) {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
@@ -2370,6 +2445,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (!drafting[seq_id]) {
+                    continue;
+                }
+
+                if (nemo_top1) {
+                    auto & dp = dparams[seq_id];
+                    GGML_ASSERT(!dp.result_q);
+                    const int row = i_last[seq_id];
+                    // The ID getter alone can return the full vocabulary on
+                    // missing output. In that case stop drafting this round.
+                    const llama_token * ids = llama_get_sampled_candidates_count_ith(ctx_dft, row) == 1
+                            ? llama_get_sampled_candidates_ith(ctx_dft, row) : nullptr;
+                    if (!ids || ids[0] < 0 || ids[0] >= 262144) {
+                        SPC_WRN("%s", "Nano MTP top-1 candidate unavailable, stopping draft\n");
+                    } else {
+                        const llama_token id = ids[0];
+                        dp.result->push_back(id);
+                        if ((int) dp.result->size() < params.n_max) {
+                            const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, row);
+                            if (h_row) {
+                                const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
+                                batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                                i_last[seq_id] = idx;
+                                continue;
+                            }
+                        }
+                    }
+                    drafting[seq_id] = false;
+                    n_drafting--;
                     continue;
                 }
 
@@ -2463,6 +2566,49 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        if (prefix.verified) {
+            const auto kept = prefix;
+            const int count = kept.proposal == LLAMA_TOKEN_NULL ? 0 : (kept.second == LLAMA_TOKEN_NULL ? 1 : 2);
+            if (n_accepted > count || llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), 0) != kept.pos) {
+                throw std::runtime_error("invalid Nano MTP prefix at acceptance");
+            }
+            // The last accepted target row is the carry. Rebuild only accepted KV
+            // rows, pairing each with its preceding verified target row.
+            const float * h = dev_rows ? nullptr : llama_get_embeddings_nextn(params.ctx_tgt);
+            if (dev_rows) {
+                if (!llama_get_embeddings_nextn_rows(params.ctx_tgt, n_accepted, 1, pending_h[0].data())) {
+                    throw std::runtime_error("cannot read Nano MTP target row");
+                }
+            } else {
+                if (!h) {
+                    throw std::runtime_error("missing Nano MTP target rows");
+                }
+                std::memcpy(pending_h[0].data(), h + (size_t) n_accepted*n_embd, (size_t) n_embd*sizeof(float));
+            }
+            if (n_accepted) {
+                batch.clear();
+                for (int j = 0; j < n_accepted; ++j) {
+                    const int idx = batch.add(j == 0 ? kept.proposal : kept.second, kept.pos + 1 + j, 0, false);
+                    if (dev_rows) {
+                        batch.set_embd_state_row(idx, j);
+                    } else {
+                        batch.set_embd_state(idx, { h + (size_t) j*n_embd, 1, (size_t) n_embd });
+                    }
+                }
+                if (llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    throw std::runtime_error("failed to append accepted Nano MTP token");
+                }
+            }
+            // Until this point release() must discard both caches on any error.
+            prefix = {};
+            static const bool notice = [] {
+                LOG_INF("THUNDER_NEMO_MTP_PREFIX: retained the sampled token in the draft cache\n");
+                return true;
+            }();
+            (void) notice;
             return;
         }
 
@@ -4875,6 +5021,73 @@ struct common_speculative {
 
     std::vector<double> synth_probs;
 };
+
+// Private server handshake. Only the ordinary, single-head MTP driver
+// participates; the device ring and other speculative drivers stay unchanged.
+static common_speculative_impl_draft_mtp * nemo_mtp_driver(common_speculative * spec) {
+    if (!spec || spec->impls.size() != 1 || spec->dparams.size() != 1 ||
+            spec->impl_last[0] != spec->impls.front().get() || !spec->synth_probs.empty()) {
+        return nullptr;
+    }
+    auto * mtp = dynamic_cast<common_speculative_impl_draft_mtp *>(spec->impl_last[0]);
+    return mtp && mtp->nemo_prefix_enabled ? mtp : nullptr;
+}
+
+bool common_speculative_keep_nemo_mtp_prefix(common_speculative * spec, llama_pos pos, llama_token last, llama_token proposal) {
+    auto * mtp = nemo_mtp_driver(spec);
+    if (!mtp || mtp->prefix.pos >= 0 || pos < 1 || last < 0 || proposal < 0) {
+        return false;
+    }
+    const auto & dp = spec->dparams[0];
+    auto * mem = llama_get_memory(mtp->params.ctx_dft);
+    const bool two = mtp->params.n_max == 2;
+    if (dp.pos0 != pos || dp.id_last != last || !dp.result || dp.result->size() != (two ? 2u : 1u) ||
+            dp.result->front() != proposal || llama_memory_seq_pos_max(mem, 0) != pos + (two ? 1 : 0)) {
+        return false;
+    }
+    // A shortened or failed pair takes the ordinary full catch-up path. For
+    // a complete pair, discard position pos+1 before target verification.
+    if (two && (dp.result->back() < 0 || llama_memory_seq_pos_max(llama_get_memory(mtp->params.ctx_tgt), 0) != pos - 1 ||
+                !llama_memory_seq_rm(mem, 0, pos + 1, -1) || llama_memory_seq_pos_max(mem, 0) != pos)) {
+        return false;
+    }
+    mtp->prefix = { pos, last, proposal, two ? dp.result->back() : LLAMA_TOKEN_NULL, false };
+    if (two) {
+        static const bool notice = [] {
+            LOG_INF("THUNDER_NEMO_MTP_PREFIX2: retained only the sampled token in the draft cache\n");
+            return true;
+        }();
+        (void) notice;
+    }
+    return true;
+}
+
+bool common_speculative_retry_nemo_mtp_prefix(common_speculative * spec) {
+    auto * mtp = nemo_mtp_driver(spec);
+    if (!mtp || mtp->prefix.pos < 0) {
+        return false;
+    }
+    if (mtp->prefix.verified || llama_memory_seq_pos_max(llama_get_memory(mtp->params.ctx_tgt), 0) != mtp->prefix.pos - 1) {
+        throw std::runtime_error("cannot retry a partially verified Nano MTP prefix");
+    }
+    mtp->prefix.proposal = LLAMA_TOKEN_NULL;
+    mtp->prefix.second = LLAMA_TOKEN_NULL;
+    return true;
+}
+
+bool common_speculative_abort_nemo_mtp_prefix(common_speculative * spec) {
+    auto * mtp = nemo_mtp_driver(spec);
+    if (!mtp || mtp->prefix.pos < 0) {
+        return false;
+    }
+    // A failed append may have submitted work without recording the read event.
+    llama_synchronize(mtp->params.ctx_dft);
+    llama_synchronize(mtp->params.ctx_tgt);
+    mtp->prefix = {};
+    mtp->verify_h_rows[0] = 0;
+    std::fill(mtp->pending_h[0].begin(), mtp->pending_h[0].end(), 0.0f);
+    return true;
+}
 
 static common_ngram_map get_common_ngram_map(
         common_speculative_type type,

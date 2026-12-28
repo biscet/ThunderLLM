@@ -5,6 +5,7 @@
 #include "ggml-cuda-expert.cuh"
 
 #include <cstdint>
+#include <cstring>
 
 namespace v100_mmq {
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
@@ -133,6 +134,89 @@ static ggml_prec v100_ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, cons
     return GGML_PREC_Q4;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Nano routes ten tokens' worth of expert work per token across 512 banks.
+// The ordinary grid reserves ceil(n_tokens / J) columns for *every* bank.
+static constexpr int NANO_MMQ_J = 8;
+
+struct nano_mmq_tile {
+    int expert;
+    int col;
+    int count;
+};
+
+static __global__ void nano_mmq_tiles(const int32_t * bounds, nano_mmq_tile * tiles, int capacity) {
+    const int e     = blockIdx.x;
+    const int begin = bounds[e];
+    const int end   = bounds[e + 1];
+    // The difference between consecutive starts is at least ceil((end - begin) / J).
+    // Give the last expert any unused tail (skipped routes). Every slot is initialized.
+    const int first = e + begin / NANO_MMQ_J;
+    const int limit = e + 1 == (int) gridDim.x ? capacity : e + 1 + end / NANO_MMQ_J;
+    for (int i = first + threadIdx.x; i < limit; i += blockDim.x) {
+        const int col = begin + (i - first)*NANO_MMQ_J;
+        tiles[i] = { e, col, min(NANO_MMQ_J, end - col) };
+    }
+}
+
+template <ggml_type type>
+__launch_bounds__(256, 1)
+static __global__ void nano_mmq_matmul(const mmq_args args, const nano_mmq_tile * tiles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ <= GGML_CUDA_CC_AMPERE_GA10X
+    const nano_mmq_tile tile = tiles[blockIdx.y];
+    if (tile.count <= 0) {
+        return;
+    }
+    constexpr int I = v100_ggml_cuda_mmq_get_I(type, NANO_MMQ_J, false, GGML_PREC_Q8);
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    const int row = blockIdx.x*I;
+    const int offset_x = tile.expert*args.stride_channel_x + row*args.stride_row_x;
+    const int offset_y = tile.col*(sizeof(block_q8_1_mmq)/sizeof(int));
+    extern __shared__ int ids_dst_shared[];
+    if (threadIdx.y == 0 && threadIdx.x < NANO_MMQ_J) {
+        const int j = threadIdx.x;
+        ids_dst_shared[j] = j < tile.count ? args.ids_dst[tile.col + j] : 0;
+    }
+    __syncthreads();
+    // Reuse MMQ's exact quantized tile loads, accumulation and scattered write-back.
+    mul_mat_q_process_tile<type, NANO_MMQ_J, false, false, GGML_PREC_Q8>(
+        args.x, offset_x, args.y + offset_y, ids_dst_shared, args.dst + row, nullptr, nullptr,
+        args.stride_row_x, args.ncols_y, args.nrows_dst, I - 1, tile.count - 1, 0, args.ncols_x/qk);
+#else
+    GGML_UNUSED_VARS(args, tiles);
+#endif
+}
+
+template <ggml_type type>
+static void nano_mmq_launch(ggml_backend_cuda_context & ctx, const mmq_args & args, int cc, cudaStream_t stream) {
+    const auto config = v100_ggml_cuda_mmq_get_config(type, NANO_MMQ_J, false, cc, GGML_PREC_Q8);
+    const int nbytes = mmq_get_nbytes_shared(config, cc);
+    CUDA_SET_SHARED_MEMORY_LIMIT((nano_mmq_matmul<type>), nbytes);
+    const int capacity = args.nchannels_x + args.ncols_y/NANO_MMQ_J;
+    ggml_cuda_pool_alloc<nano_mmq_tile> tiles(ctx.pool(), capacity);
+    nano_mmq_tiles<<<args.nchannels_x, 32, 0, stream>>>(args.expert_bounds, tiles.get(), capacity);
+    CUDA_CHECK(cudaGetLastError());
+    const dim3 grid(args.nrows_x/config.I, capacity);
+    const dim3 block(32, config.nthreads/32);
+    nano_mmq_matmul<type><<<grid, block, nbytes, stream>>>(args, tiles.get());
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static int nano_mmq_requested_j() {
+    const char * value = getenv("THUNDER_NEMO_MMQ_J");
+    if (value == nullptr || std::strcmp(value, "auto") == 0) {
+        return 0;
+    }
+    for (const int j : { 8, 16, 32 }) {
+        if (std::to_string(j) == value) {
+            return j;
+        }
+    }
+    GGML_LOG_WARN("THUNDER_NEMO_MMQ_J expects 8, 16, 32 or auto. Using auto.\n");
+    return 0;
+}
+#endif
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const char * const * expert_ptrs) {
@@ -191,6 +275,9 @@ void ggml_cuda_mul_mat_q(
 
     int J_best        = 0;
     int nthreads_best = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    bool nano_compact = false;
+#endif
     {
         int64_t ncols_opt = ne11;
         if (ids) {
@@ -198,10 +285,33 @@ void ggml_cuda_mul_mat_q(
             ncols_opt = ne12;
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
-            // On RDNA3 and RDNA4 it is faster to pick the tile size against this value instead of ne12.
-            if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
+            // Nano routes 10 of 512 experts per token. Select the tile here,
+            // before J_best also determines the amount of scratch padding.
+            static const bool nano_tiles = getenv("THUNDER_DISABLE_NEMO_TILES") == nullptr;
+            const bool nano_moe = nano_tiles && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+                ne02 == 512 && n_expert_used == 10 &&
+                (src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_MXFP4);
+            if (nano_moe || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
                 ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
             }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (nano_moe && ne12 > 8 && ne12 <= 4096 && ne03 == 1 && ne13 == 1 &&
+                    ((ne00 == 768 && ne01 == 4096) || (ne00 == 4096 && ne01 == 768)) &&
+                    (cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_AMPERE_GA10X) &&
+                    ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA &&
+                    !expert_ptrs && !ggml_mul_mat_id_is_expert_parallel(dst) && ggml_is_contiguous(src0) &&
+                    nb2 == nb1*ne1 && prec_src1 == GGML_PREC_Q8) {
+                static const int requested = nano_mmq_requested_j();
+                static const bool compact = [] {
+                    const char * value = getenv("THUNDER_NEMO_MMQ_COMPACT");
+                    return value && std::strcmp(value, "1") == 0;
+                }();
+                nano_compact = compact && (!requested || requested == NANO_MMQ_J);
+                if (requested || nano_compact) {
+                    ncols_opt = requested ? requested : NANO_MMQ_J;
+                }
+            }
+#endif
         }
 
         int ntiles_J_best = INT_MAX;
@@ -394,6 +504,16 @@ void ggml_cuda_mul_mat_q(
         ne03, ne13, s03, s13, s3,
         ne12, ncols_opt, expert_ptrs, J_best};
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (nano_compact && J_best == NANO_MMQ_J) {
+        switch (src0->type) {
+            case GGML_TYPE_IQ3_XXS: return nano_mmq_launch<GGML_TYPE_IQ3_XXS>(ctx, args, cc, stream);
+            case GGML_TYPE_IQ3_S:   return nano_mmq_launch<GGML_TYPE_IQ3_S>(ctx, args, cc, stream);
+            case GGML_TYPE_MXFP4:   return nano_mmq_launch<GGML_TYPE_MXFP4>(ctx, args, cc, stream);
+            default: break;
+        }
+    }
+#endif
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 

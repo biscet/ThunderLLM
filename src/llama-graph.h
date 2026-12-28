@@ -351,7 +351,8 @@ public:
     bool          has_rep  = false;
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq
-    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
+    int64_t       n_rep_stride = 1;   // GDN steps per token
+    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending GDN steps
     ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
 
     // views of rep_cols for the delta-net conv and the PLE conv windows, computed once per graph and shared across layers
@@ -1588,7 +1589,9 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * mask = nullptr,
+            ggml_tensor * top_k = nullptr) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 
@@ -1822,6 +1825,7 @@ struct llm_graph_context {
 
 
     void build_h_nextn_sink() const;
+    void build_draft_ring(ggml_tensor * cur, ggml_tensor * compact_top1 = nullptr) const;
 };
 
 // TODO: better name
