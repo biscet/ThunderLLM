@@ -1,5 +1,7 @@
 # Native CUDA launch profiles
 
+[Launch flags](../README.md#cuda-profiles) · [Environment variables](environment.md) · [Переменные окружения](environment.ru.md)
+
 Run the commands below from this directory. They print JSON containing the exact argument vector and environment overrides. Supply local paths to the built CUDA server, models and sidecar files. Use the same main/auxiliary order when selecting devices. A GPU index or full UUID can be used for each selector.
 
 ## Mistral 5 Nano 95B A7B Preview at 256K

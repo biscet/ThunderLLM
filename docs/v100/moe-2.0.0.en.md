@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next + MTP
 
-[简体中文](moe-2.0.0.md) | **English** | [← Home README](../../README.en.md) | [AI deployment guide](ai-deploy.en.md) | [27B dense model](27b.en.md) | [Qwen3.8-Flash-Next](moe-2.0.0.en.md) | [Benchmark history](benchmarks.en.md) | [Changelog](../../CHANGELOG.en.md)
+[简体中文](moe-2.0.0.md) | **English** | [← Home README](README.en.md) | [AI deployment guide](ai-deploy.en.md) | [27B dense model](27b.en.md) | [Qwen3.8-Flash-Next](moe-2.0.0.en.md) | [Benchmark history](benchmarks.en.md) | [Changelog](CHANGELOG.en.md)
 
 This page explains how to run Qwen3.8-Flash-Next on V100: supported configurations, model download, official sampling recommendations, start commands, the expert routing profile, host memory and VRAM, build and Docker, and known limitations. If you have not chosen a configuration yet, decide with the [AI deployment guide](ai-deploy.en.md) first.
 

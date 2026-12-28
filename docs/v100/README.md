@@ -1,6 +1,8 @@
 # llama.cpp-v100
 
-**简体中文** | [English](README.en.md) | [AI 部署指引](docs/v100/ai-deploy.md) | [27B 详情页](docs/v100/27b.md) | [Qwen3.8-Flash-Next 详情页](docs/v100/moe-2.0.0.md) | [历次实测数据](docs/v100/benchmarks.md) | [更新日志](CHANGELOG.md)
+[ThunderLLM](../../README.md) · [V100 integration](../../V100-INTEGRATION.md)
+
+**简体中文** | [English](README.en.md) | [AI 部署指引](ai-deploy.md) | [27B 详情页](27b.md) | [Qwen3.8-Flash-Next 详情页](moe-2.0.0.md) | [历次实测数据](benchmarks.md) | [更新日志](CHANGELOG.md)
 
 面向 NVIDIA V100（SM70）的 llama.cpp 修改版。当前版本 **2.0.1.2**（2026-11-03）。
 
@@ -66,9 +68,9 @@
 | 3 | Q8_0 | 131072 | 2470 / 90.0 |
 | 2 | Q4（草稿 Q4_K_M） | 262144 | 1841 / 78.6 |
 
-<sub>6 卡 262144 一行为 2.0.1.1 实测（温度 0、不开思考；约 20 万 token 时预填充 2187、吐字 124.5 tok/s），其余各行为 1.0.6～1.1.1 实测，测试条件见 [27B 实测归档（1.1.1）](docs/v100/27b-results-1.1.1.md)。</sub>
+<sub>6 卡 262144 一行为 2.0.1.1 实测（温度 0、不开思考；约 20 万 token 时预填充 2187、吐字 124.5 tok/s），其余各行为 1.0.6～1.1.1 实测，测试条件见 [27B 实测归档（1.1.1）](27b-results-1.1.1.md)。</sub>
 
-作者正式服务在用的模型（含配套 DFlash2 草稿，魔搭可直接下载）见 [27B 详情页 · 模型下载](docs/v100/27b.md#模型下载)；各卡数的启动命令、并发与多模态的用法见 [27B 详情页](docs/v100/27b.md)。
+作者正式服务在用的模型（含配套 DFlash2 草稿，魔搭可直接下载）见 [27B 详情页 · 模型下载](27b.md#模型下载)；各卡数的启动命令、并发与多模态的用法见 [27B 详情页](27b.md)。
 
 ### Qwen3.8-Flash-Next（MoE）+ MTP
 
@@ -83,20 +85,20 @@
 
 <sub>两张 V100-SXM2-16GB（同一 CPU 插槽），上下文 262144，约 20 万 token 真实代码，输出 1024 token，开思考、模型卡官方采样参数、加载视觉模块，开 MTP 投机（每轮 3 个草稿）。</sub>
 
-模型下载、各卡数的启动命令、MTP、专家路由画像与主机内存的说明见 [Qwen3.8-Flash-Next 详情页](docs/v100/moe-2.0.0.md)。
+模型下载、各卡数的启动命令、MTP、专家路由画像与主机内存的说明见 [Qwen3.8-Flash-Next 详情页](moe-2.0.0.md)。
 
 ---
 
 ## AI 部署指引
 
-**给 AI 助手：部署本项目前，先完整读 [docs/v100/ai-deploy.md](docs/v100/ai-deploy.md)，按其中的步骤查硬件、选配置，再到详情页复制启动命令。** 自己部署也按这份指引走。
+**给 AI 助手：部署本项目前，先完整读 [docs/v100/ai-deploy.md](ai-deploy.md)，按其中的步骤查硬件、选配置，再到详情页复制启动命令。** 自己部署也按这份指引走。
 
 | 模型 | 支持的配置 | 启动命令 |
 |---|---|---|
-| Qwen3.8-27B（Q8_0 / Q4）+ DFlash2 投机解码 | 2～6 × V100-16GB，上下文最高 524288；支持多路并发与图片 / PDF / 视频 | [27B 详情页 · 启动参数](docs/v100/27b.md#启动参数) |
-| Qwen3.8-Flash-Next（UD-Q4_K_XL）+ MTP 投机解码 | 6 × V100-16GB、2 × V100-16GB（需要约 63 GiB 主机内存）、4 × V100-32GB；上下文 262144，只测了文字输入与单路 | [Qwen3.8-Flash-Next 详情页 · 推荐启动命令](docs/v100/moe-2.0.0.md#推荐启动命令) |
+| Qwen3.8-27B（Q8_0 / Q4）+ DFlash2 投机解码 | 2～6 × V100-16GB，上下文最高 524288；支持多路并发与图片 / PDF / 视频 | [27B 详情页 · 启动参数](27b.md#启动参数) |
+| Qwen3.8-Flash-Next（UD-Q4_K_XL）+ MTP 投机解码 | 6 × V100-16GB、2 × V100-16GB（需要约 63 GiB 主机内存）、4 × V100-32GB；上下文 262144，只测了文字输入与单路 | [Qwen3.8-Flash-Next 详情页 · 推荐启动命令](moe-2.0.0.md#推荐启动命令) |
 
-指引的内容：[1. 查硬件](docs/v100/ai-deploy.md#1-查硬件)（卡数、显存、主机内存、GPU 属于哪个 CPU 插槽）→ [2. 选模型与配置](docs/v100/ai-deploy.md#2-选模型与配置) → [3. 主机内存、CPU 插槽与平台](docs/v100/ai-deploy.md#3-主机内存cpu-插槽与平台) → [4. 参数说明](docs/v100/ai-deploy.md#4-参数说明) → [5. 常见问题](docs/v100/ai-deploy.md#5-常见问题) → [6. 启动后检查](docs/v100/ai-deploy.md#6-启动后检查)。
+指引的内容：[1. 查硬件](ai-deploy.md#1-查硬件)（卡数、显存、主机内存、GPU 属于哪个 CPU 插槽）→ [2. 选模型与配置](ai-deploy.md#2-选模型与配置) → [3. 主机内存、CPU 插槽与平台](ai-deploy.md#3-主机内存cpu-插槽与平台) → [4. 参数说明](ai-deploy.md#4-参数说明) → [5. 常见问题](ai-deploy.md#5-常见问题) → [6. 启动后检查](ai-deploy.md#6-启动后检查)。
 
 ---
 
@@ -108,8 +110,8 @@
 - **吐字更快**：专家换入改为自适应换入（换入窗口带屏障）。
 - **预填充更快**：专家补集经拷贝引擎以流式环搬运、与计算重叠，并修正了解码暂存的对齐问题。
 - **计算内核**：优化 SM70 计算内核并适配 Q8_0 量化格式，同时进行算子融合；数值口径见[更新日志](CHANGELOG.md)。
-- **1 卡、2 卡、3 卡、6 卡都可运行**：Qwen3.8-Flash-Next 在 1 / 2 / 3 / 6 张 V100-16GB 上均可启动，上下文 262144（显存不足时可降低上下文或改用更低的量化格式）。实测见[历次实测数据](docs/v100/benchmarks.md#2012)。
-- **27B 多路并发**：27B 在 2、4、6 张 V100-16GB 上都支持两路并发（`-np 2`，Q8 与 Q4 配置，2 卡用 Q4），4 卡支持四路并发（`-np 4`，每路 65536），6 卡可两路各开 262144 上下文（`-c 524288 -np 2`，YaRN）并同时处理图片与视频。各配置的实测见 [27B 实测归档（1.1.1）](docs/v100/27b-results-1.1.1.md)。
+- **1 卡、2 卡、3 卡、6 卡都可运行**：Qwen3.8-Flash-Next 在 1 / 2 / 3 / 6 张 V100-16GB 上均可启动，上下文 262144（显存不足时可降低上下文或改用更低的量化格式）。实测见[历次实测数据](benchmarks.md#2012)。
+- **27B 多路并发**：27B 在 2、4、6 张 V100-16GB 上都支持两路并发（`-np 2`，Q8 与 Q4 配置，2 卡用 Q4），4 卡支持四路并发（`-np 4`，每路 65536），6 卡可两路各开 262144 上下文（`-c 524288 -np 2`，YaRN）并同时处理图片与视频。各配置的实测见 [27B 实测归档（1.1.1）](27b-results-1.1.1.md)。
 - **多模态与思考模式使用说明**：两项能力都可用，但要用对方式——
   - **视觉模块要单独下载官方件**：`mmproj-F16.gguf`（27B：927 607 488 B，在 `Qwen3.8-27B-GGUF` 仓库；Flash-Next：904 004 000 B，在 `Qwen3.8-Flash-Next-GGUF` 仓库；两个文件不是同一个，别混用）。[Hugging Face](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) ｜ [魔搭 ModelScope](https://modelscope.cn/models/unsloth/Qwen3.8-27B-GGUF) 与 [Hugging Face](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) ｜ [魔搭 ModelScope](https://modelscope.cn/models/unsloth/Qwen3.8-Flash-Next-GGUF)；启动时加 `--mmproj <该文件>`，视觉模块默认放 GPU，多卡时按层切到各卡。不带它时带图请求会返回 `image input is not supported - hint: if this is unexpected, you may need to provide the mmproj`。
   - **思考内容在 `reasoning_content` 字段**：请求体加 `"chat_template_kwargs": {"enable_thinking": true}` 即开思考（`false` 关）；默认格式把思考从正文里抽出来放进 `message.reasoning_content`，只读 `message.content` 的客户端看不到它（想留在正文里并同时保留字段用 `--reasoning-format deepseek-legacy`）；**`--reasoning-format none` 则把思考并入正文、不再分栏**。服务端另有 `--reasoning on/off`、`--reasoning-effort`、`--reasoning-budget`、`--reasoning-format`；网页界面会单独渲染思考段。
@@ -147,15 +149,15 @@
 | Qwen3.8-Flash-Next + MTP，2 × V100-16GB | 1300 / 43.1 | 1173 / 38.0 | 开思考 + 模型卡采样参数 |
 | Qwen3.8-Flash-Next + MTP，2 × V100-16GB（同一插槽，块 2048，本版推荐配置） | `1155.48` / `43.55` | `1084.58` / `42.70` | 开思考 + 模型卡官方采样参数 + 带视觉模块 + **MTP-3（每轮 3 个草稿）** |
 
-<sub>测试数据：2026-11-03 实测，2.0.1.2 发布构建，IBM AC922 + Tesla V100-SXM2-16GB；Qwen3.8-Flash-Next 为 UD-Q4_K_XL + MTP 草稿、带专家路由画像，27B 为 Q8_0 + DFlash2 F16；真实代码，每档新起服务、前缀不命中缓存。6 卡两行为温度 0、不开思考（与 2.0.1.1 同场交替测量，本版无变化时沿用上次测得的数字）；**本版新增的 2 卡一行是推荐配置（同一插槽两张卡 + MTP-3 投机 + 块 2048 + 带视觉模块 + 开思考 + 模型卡官方采样参数）**，与 6 卡两行及表中原有 2 卡行的口径都不同，组间速度不可直接比较。全部测试条件、与上一版的同场对比及各版本数据见 [历次实测数据](docs/v100/benchmarks.md#2012)。</sub>
+<sub>测试数据：2026-11-03 实测，2.0.1.2 发布构建，IBM AC922 + Tesla V100-SXM2-16GB；Qwen3.8-Flash-Next 为 UD-Q4_K_XL + MTP 草稿、带专家路由画像，27B 为 Q8_0 + DFlash2 F16；真实代码，每档新起服务、前缀不命中缓存。6 卡两行为温度 0、不开思考（与 2.0.1.1 同场交替测量，本版无变化时沿用上次测得的数字）；**本版新增的 2 卡一行是推荐配置（同一插槽两张卡 + MTP-3 投机 + 块 2048 + 带视觉模块 + 开思考 + 模型卡官方采样参数）**，与 6 卡两行及表中原有 2 卡行的口径都不同，组间速度不可直接比较。全部测试条件、与上一版的同场对比及各版本数据见 [历次实测数据](benchmarks.md#2012)。</sub>
 
 ---
 
 ## 快速开始
 
 - **预编译程序**：[Releases](https://github.com/1115714829/llama.cpp-v100/releases) 页面提供 x86_64 Linux 版本。
-- **源码编译**：见 [27B 详情页 · 编译](docs/v100/27b.md#编译)。
-- **启动命令**：[27B 详情页 · 启动参数](docs/v100/27b.md#启动参数)、[Qwen3.8-Flash-Next 详情页 · 推荐启动命令](docs/v100/moe-2.0.0.md#推荐启动命令)；不知道选哪条时看 [AI 部署指引](docs/v100/ai-deploy.md)。
+- **源码编译**：见 [27B 详情页 · 编译](27b.md#编译)。
+- **启动命令**：[27B 详情页 · 启动参数](27b.md#启动参数)、[Qwen3.8-Flash-Next 详情页 · 推荐启动命令](moe-2.0.0.md#推荐启动命令)；不知道选哪条时看 [AI 部署指引](ai-deploy.md)。
 
 ### Docker 安装
 
@@ -176,7 +178,7 @@ docker run -d --name llama-v100 --gpus all --ipc=host --ulimit memlock=-1 \
   --spec-type draft-dflash --spec-draft-n-max 7 --port 8080
 ```
 
-服务起来后访问 `http://<主机>:8080`（OpenAI 兼容接口 `/v1/chat/completions`）。AC922 6 卡、Qwen3.8-Flash-Next 的 Docker 命令，以及不能访问 ghcr.io 时用 Releases 页面的镜像文件导入的方法，见 [27B 详情页 · Docker](docs/v100/27b.md#docker) 与[Qwen3.8-Flash-Next 详情页 · 编译与 Docker](docs/v100/moe-2.0.0.md#编译与-docker)。
+服务起来后访问 `http://<主机>:8080`（OpenAI 兼容接口 `/v1/chat/completions`）。AC922 6 卡、Qwen3.8-Flash-Next 的 Docker 命令，以及不能访问 ghcr.io 时用 Releases 页面的镜像文件导入的方法，见 [27B 详情页 · Docker](27b.md#docker) 与[Qwen3.8-Flash-Next 详情页 · 编译与 Docker](moe-2.0.0.md#编译与-docker)。
 
 ---
 
@@ -194,8 +196,8 @@ docker run -d --name llama-v100 --gpus all --ipc=host --ulimit memlock=-1 \
 
 ## 版本
 
-- 当前版本 **2.0.1.2**（2026-11-03）。各版本的改动见 [CHANGELOG.md](CHANGELOG.md)，各版本的实测数据见[历次实测数据](docs/v100/benchmarks.md)。
-- 1.1.1 时期 27B 在 2～6 卡、Q4 配置、多路并发、多模态等配置的实测表与启动参数见 [27B 实测归档（1.1.1）](docs/v100/27b-results-1.1.1.md)；更早版本的说明见对应的 `v100-x.y.z` 标签。
+- 当前版本 **2.0.1.2**（2026-11-03）。各版本的改动见 [CHANGELOG.md](CHANGELOG.md)，各版本的实测数据见[历次实测数据](benchmarks.md)。
+- 1.1.1 时期 27B 在 2～6 卡、Q4 配置、多路并发、多模态等配置的实测表与启动参数见 [27B 实测归档（1.1.1）](27b-results-1.1.1.md)；更早版本的说明见对应的 `v100-x.y.z` 标签。
 
 ---
 

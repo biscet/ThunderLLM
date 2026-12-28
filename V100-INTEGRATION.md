@@ -6,6 +6,8 @@ from https://github.com/1115714829/llama.cpp-v100 (2.0.1.2).
 The fork snapshot has unrelated Git history; its known upstream base is `620d2225c`.
 The integration therefore uses an explicit-base three-way source merge, followed by API adaptation.
 
+The original llama.cpp-v100 guides are available in [English](docs/v100/README.en.md) and [Chinese](docs/v100/README.md), with the [V100 changelog](docs/v100/CHANGELOG.en.md).
+
 EAGLE4 chain drafting is ported from https://github.com/quimmedes/cafe-llama.cpp
 at `37025cc90480b0250b5d45e3a723b2721c8d893c`.
 The port covers architecture metadata, model loading and graph, feature normalization,

@@ -1,6 +1,6 @@
 # AI deployment guide (for AI assistants and beginners)
 
-[简体中文](ai-deploy.md) | **English** | [← Home README](../../README.en.md) | [27B detail page](27b.en.md) | [Qwen3.8-Flash-Next detail page](moe-2.0.0.en.md) | [Benchmark history](benchmarks.en.md) | [Changelog](../../CHANGELOG.en.md)
+[简体中文](ai-deploy.md) | **English** | [← Home README](README.en.md) | [27B detail page](27b.en.md) | [Qwen3.8-Flash-Next detail page](moe-2.0.0.en.md) | [Benchmark history](benchmarks.en.md) | [Changelog](CHANGELOG.en.md)
 
 This page is for AI assistants and first-time users: follow steps 1–3 to check the hardware and pick a launch command, adjust it with the parameter reference in step 4 and the common problems in step 5, and finally confirm with step 6 that the server works. The launch commands themselves are on the two detail pages and can be copied directly; just replace the model paths with the actual directory.
 

@@ -69,6 +69,10 @@ The launcher sets a fixed environment. To isolate one change, run the command fr
 
 ### Measured Q3 context use
 
+![Mistral 5 Nano Q3 on RTX 3060 and V100. For 8,192, 32,768 and 261,888 uncached input tokens the model generated 106.8, 110.0 and 98.6 tokens per second.](../media/mistral-nano-q3.png)
+
+[Source data](benchmarks/mistral-nano-v3.csv) · [How to verify the rates](#checking-the-numbers) · [Q3 and Q4 launch profiles](../profiles/README.md#mistral-5-nano-95b-a7b-preview-at-256k)
+
 These are development measurements for v3.0.0. The reference in the launcher comparison is an earlier Nano build. Version 2.3.0 has no Nano support. The final five switches are `THUNDER_NEMO_MV_GROUP`, `THUNDER_NEMO_Q8_MULTI`, `THUNDER_NEMO_ROUTER_LOOP`, `THUNDER_NEMO_QK_PACK` and `THUNDER_NEMO_INDEX_GATHER`. The same-binary comparison below isolates those switches.
 
 The hardware was an RTX 3060 12 GiB and Tesla PG500-216 32 GiB with NVIDIA 580.196.11. The V100 power limit was set externally to 185 W for both builds. The launcher leaves GPU power settings unchanged. The model, IQ3_XXS weights, two draft tokens, Q8_0 KV and 262,144-token context were unchanged.

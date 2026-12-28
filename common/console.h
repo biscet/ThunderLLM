@@ -20,6 +20,8 @@ enum display_type {
 namespace console {
     void init(bool use_simple_io, bool use_advanced_display);
     void cleanup();
+    bool color_enabled();
+    int get_width(); // 0 if the output has no known terminal width
     void set_display(display_type display);
     bool readline(std::string & line, bool multiline_input);
 

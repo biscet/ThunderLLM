@@ -1,152 +1,95 @@
 ![ThunderLLM](media/thunderllm.svg)
 
-**English** · [Русский](README.ru.md) · [API](tools/server/README.md) · [GPL-3.0](LICENSE)
+**English** · [Русский](README.ru.md) · [What's new](#whats-new) · [Profiles](#cuda-profiles) · [CLI flags](#cli-and-server) · [Build and run](#build-and-run) · [API](tools/server/README.md) · [GPL-3.0](LICENSE)
 
-Run GGUF models locally on Volta and mixed NVIDIA GPUs. ThunderLLM builds on llama.cpp and includes an OpenAI-compatible HTTP server, a CLI and a quantizer.
+Run GGUF models locally on a V100 or a mix of NVIDIA GPUs. ThunderLLM builds on [llama.cpp b12723](#standard-llamacpp-flags-and-settings) and includes a CLI, an OpenAI-compatible HTTP server and a quantizer.
 
-## What's new in v3.0.0
+[What the fork adds](docs/features.md) · [Tool flags](#model-preparation-benchmarks-and-integrations) · [Mistral 5 Nano Q3 performance chart](docs/mistral-nano.md#measured-q3-context-use)
 
-Run [Mistral 5 Nano 95B A7B Preview](docs/mistral-nano.md) on an RTX 3060 (12 GiB) and a V100 (32 GiB). The Q3 profile decoded **104.24 tokens/s** across six short responses. A fresh 261,888-token prompt took **238.4 s** to process.
+## Command line
 
-| Feature | How to use it |
+![ThunderLLM startup screen with Qwen3-0.6B and chat commands](media/cli/launch.png)
+
+[Chat with a model](docs/cli-examples.md#chat-with-a-model) · [Read a file](docs/cli-examples.md#read-a-file) · [Narrow terminals](docs/cli-examples.md#narrow-terminals)
+
+## ThunderLLM flags
+
+### CUDA profiles
+
+Use [`profiles/launch.py`](profiles/README.md) to run any of the eight profiles. Without `--execute` the launcher prints the server command and environment settings. To check a specific profile, run one of these commands.
+
+```sh
+python3 profiles/launch.py swift-512k --help
+python3 profiles/launch.py mistral-nano-256k-q3 --help
+```
+
+| Profile | Flags and usage |
 | --- | --- |
-| [Two 256K text profiles](profiles/README.md#mistral-5-nano-95b-a7b-preview-at-256k) | Q3 keeps all routed experts on the GPUs. Q4 places the expert matrices of five blocks on the CPU. The 262,144-token slot includes the answer. Only Q3 was tested near capacity. |
-| [External MTP](docs/mistral-nano.md#runtime-details) | Pass a matching MXFP4 draft with `--draft-model`. Q3 proposes up to two tokens per step and Q4 up to three. The target verifies every proposal. Omit the option for target-only decoding. |
-| [CUDA and measurements](docs/mistral-nano.md#measured-q3-context-use) | Q3 combines recurrent updates and grouped projections and fetches selected KV rows. At 261,888 tokens it read **1,098.7 tokens/s** and generated **98.6 tokens/s**. Both builds retrieved the code, but the reasoning differed. |
-| [Upgrading from v2](docs/mistral-nano.md#upgrading-from-v2) | Rebuild the server, shared libraries and linked applications together for ABI 3. Supply the GGUFs separately. Existing Swift launch commands still work. |
+| All | `--server FILE` · `--model GGUF` · `--devices IDS`<br>Required. Supply the server executable, the model or its first shard and a comma-separated list of GPU indices or UUIDs. |
+| All | `--port N` · `--library-dir DIR` · `--execute`<br>Override the port, add library directories and launch after GPU checks. Repeat `--library-dir` for multiple directories. |
+| [`swift-512k`](docs/swift-volta.md#run) | `--mmproj GGUF` · `--ru-template FILE`<br>The projector is required. Russian guidance is optional. |
+| Swift Standard | `--draft-ids FILE` · `--mtp-gguf GGUF` · `--optimize-mtp`<br>External MTP and optimized decoding can be enabled independently. Both require matching draft token IDs. |
+| Swift Fast | `--fast` · `--lora GGUF`<br>Enable Q8_0 projections and optionally load one adapter at scale 1.0. |
+| [`mistral-nano-256k-q3`](profiles/mistral-nano-256k-q3.json) and [`mistral-nano-256k-q4`](profiles/mistral-nano-256k-q4.json) | `--draft-model GGUF` or `--draft GGUF`<br>Enable MTP on the V100. Omit the draft for target-only decoding. |
+| Nano Q3 and Q4 | `--draft-length N` or `--spec-draft-n-max N`<br>Maximum draft tokens per step. Defaults to 2 for Q3 and 3 for Q4. |
+| Nano Q3 and Q4 | `--tensor-split A,B` · `--cpu-experts BLOCKS`<br>Set relative RTX 3060 and V100 weights and select blocks with experts on CPU. Defaults are `13,28` and `none` for Q3, `10,31` and `18,19,20,23,25` for Q4. |
+| `qwen4-256k` and `qwen4-512k-vision` | `--mmproj GGUF`<br>The text profile only needs the shared arguments. Vision requires the projector. |
+| `qwen4-256k-dflash2` | `--draft GGUF` · `--draft-length N`<br>Supply a DFlash2 draft. Choose 2 or 3 proposals per step (default 3). |
+| `qwen131k` | `--mmproj GGUF` · `--draft GGUF` · `--log FILE`<br>Supply the projector, draft and log file. |
+| `glm98k` | `--ngram FILE` · `--template FILE`<br>Supply the n-gram cache and chat template. |
 
-## What the fork adds
+[62 environment variables by profile](profiles/environment.md) · [Nano settings](docs/mistral-nano.md#runtime-details) · [Swift kernels](docs/swift-volta.md#switching-kernel-sets) · [DFlash2](research/validation/volta-dflash2.md#runtime-switches)
 
-ThunderLLM builds on llama.cpp revision `abca6920`. It combines the NVIDIA V100 backend from llama.cpp-v100 and EAGLE4 from cafe-llama.cpp with changes for Mistral, Qwen, GLM, mixed-GPU serving and LibreChat. [Upstream base](https://github.com/ggml-org/llama.cpp/commit/abca6920035ed77c1d80eaf23d066e9d3a7c5b23) · [Source history and credits](docs/thunderllm-runtime.md) · [All changes since the fork point](https://github.com/biscet/ThunderLLM/compare/abca6920035ed77c1d80eaf23d066e9d3a7c5b23...runtime)
+### CLI and server
 
-The released Qwen4 tokenizer and chat support incorporate later llama.cpp work. The source inventory identifies the origin of the CUDA kernels and their licenses. To list every changed path locally, run `git diff --find-renames --name-status abca6920 HEAD`. [Qwen4 source review](profiles/qwen4-source-review.json) · [Component credits and licenses](licenses/README.md)
+The following flags work with both `llama-cli` and `llama-server`, except for the server-only `--prefill-pace`.
 
-### Swift support in earlier releases
-
-| Release | Feature | Details |
+| Flag | Effect | Default |
 | --- | --- | --- |
-| [v2.3.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.3.0) | [External MTP](docs/swift-volta.md#external-mtp) | Attach a local draft with `--mtp-gguf draft.gguf --draft-ids vocab.bin`. The loader replaces 22 dense tensors in the draft block in memory. Keep both original Standard shards. |
-|  | [Faster verification](docs/swift-volta.md#upgrading-to-v230) | Add `--optimize-mtp` to a Standard launch with compact draft IDs. The server can reuse repeated text, select a draft token directly on the V100 and transfer fewer scores for eligible sampling settings. |
-|  | [Paired V100 runs](docs/benchmarks/swift-volta-v23.md) | With a tuned draft and the new runtime paths, decode rose from **215.34 to 223.75 tokens/s** across 48 Russian prompts and from **151.47 to 220.96** on seven requests with penalties. All 250 comparison pairs matched on the observed output and reasoning checks. |
-| [v2.2.1](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.1) | [Fast with one local LoRA](docs/swift-volta.md#fast-with-one-lora) | Use `--fast --lora FILE.gguf` to apply one correction at scale 1.0. The profile checks the file and rejects stacked adapters. The v14 measurements used no correction. |
-| [v2.2.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.2.0) | [Volta v14](docs/swift-volta.md#upgrading-to-v220) | With Russian guidance, Standard decoded **247.02 tokens/s** and reproduced all 79 v13 answers. Fast converted 130 F16 projections to Q8_0 and reached **268.58 tokens/s**. |
-|  | [Cold prefill and MTP](docs/benchmarks/swift-volta-v14.md) | Standard read 56,524 tokens in **21.19 s**, Fast in **21.32 s**. MTP can reuse matching suffixes or shortlist vocabulary blocks. The target checks the full vocabulary. |
-|  | [Answer review](docs/benchmarks/swift-volta-v14.md#answers-and-reasoning) | Fast passed 54/54 automated checks and Standard passed 53/54. A separate review of 24 Russian writing pairs favored Standard in six and Fast in one. |
-| [v2.1.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.1.0) | [Q4-VOLTA](https://huggingface.co/biscet/Qwen4-35B-A3B-Q4-VOLTA) | The `swift-512k` profile recognizes the released GGUF name and converts the F16 output head to Q8_0 in memory. Keep the existing shards and remove the old name override. |
-|  | [Swift on a V100](docs/benchmarks/swift-volta-v13.md) | The v13 development build decoded **233.64 tokens/s** with Russian guidance and **227.66 tokens/s** with the original template. That is a **13.12%** and **12.76%** gain over v11 on the same fixed-length tasks. Including input processing and local HTTP, the rates were 201.88 and 203.83 tokens/s. |
-|  | [CUDA and MTP](docs/swift-volta.md#switching-kernel-sets) | The V100 combines attention operations, reuses expert weights and packs five draft projections. Small metadata writes can share a transfer. Prefix reuse stays enabled. |
-|  | [Upgrade and verification](docs/swift-volta.md#upgrading-to-v210) | Rebuild the server and its libraries together. Set `THUNDER_SWIFT_VOLTA_V21=0` to select the v2.0 kernels. The [CUDA suite](tests/swift-volta/v21/compare.sh) compares 49 cases byte for byte. |
-| [v2.0.1](https://github.com/biscet/ThunderLLM/releases/tag/v2.0.1) | [Swift KV cache](docs/swift-volta.md#run) | Both chat templates in `swift-512k` now reuse matching prompt prefixes by default. Update the profile, restart the server and remove any client override that sets `cache_prompt` to `false`. |
-|  | Cache hits | Read `usage.prompt_tokens_details.cached_tokens` in the response. For streaming, set `stream_options.include_usage` to `true`. The first request after a restart starts with an empty cache. |
-| [v2.0.0](https://github.com/biscet/ThunderLLM/releases/tag/v2.0.0) | [Swift-Qwen4 on Volta](docs/swift-volta.md) | The `swift-512k` profile uses the new CUDA paths with either chat template. Set `THUNDER_SWIFT_VOLTA_V2=0` before launch to keep the previous kernel selection. |
-|  | Expert routing | The V100 prepares shared expert projections while selecting local experts. The gate and down projections reuse inputs across more output rows. |
-|  | Four-position MTP verification | Fused kernels read recurrent state, update the attention index, and write rotated keys and values to the Q8_0 cache. The target still verifies proposals with its full vocabulary. |
-|  | [Decode measurements](docs/swift-volta.md#v200-measurements) | Two runs of 12 fixed-length tasks on Swift-Qwen4-35B-A3B Q4_K_M averaged **200.92 tokens/s** with the original template and **206.27 tokens/s** with Russian guidance. The rates exclude prompt processing and vary with the workload. |
-|  | [CUDA tests](tests/swift-volta/v2/compare.sh) | 23 synthetic tests compare binary outputs between kernel selections. A separate model check matched all 79 answers and reasoning hashes against the previous optimization stage. |
-|  | Shared libraries | The libllama and libllama-common SONAME major version is now 2. Rebuild applications that link to these libraries and use a matching set of binaries. |
+| `--prefill-pace P` | Limit the share of time spent processing new prompts while other requests generate tokens. Within 1–99, lower values favor ongoing responses. | 30%. `0` disables pacing, `100` removes the limit. |
+| `--fit-mmproj on\|off` or `-fit-mmproj` | Include projector memory in `--fit`. When off, reserve it with `--fit-target`. | `on` |
+| `--spec-draft-window N` | Let the MTP draft attend to the last N positions. Use `0` for the full context. | `32768` |
+| `--spec-draft-ubatch N` | Set the draft microbatch size. This is a new alias for `--spec-draft-n-ubatch`. | `0` inherits the target's `-ub`. |
+| `--dump-expert-routing FILE` | Save per-expert routing counts and launch counts when the model unloads. | Off |
+| `--expert-profile FILE` | Use those counts to prioritize frequently used experts in GPU memory. | Uniform placement |
+| `--dump-routing-trace FILE` | Record the top-k experts selected for each token in a binary trace. | Off |
+| `--dump-routing-trace-size N` | Set the trace buffer size per GPU in MiB. N must be positive. | `4` |
 
-### Models and hardware configurations
+With multiple GPUs, both dump options write one `FILE.devN` per GPU. Concatenate the **text** routing counts for `--expert-profile`. The binary trace is for analysis.
 
-| Feature | Behavior |
+### Extended llama.cpp flags and GGUF conversion
+
+| Option | ThunderLLM behavior |
 | --- | --- |
-| Mistral 5 Nano 95B A7B Preview | The [NemoChonk runtime](docs/mistral-nano.md) pairs a sparse attention indexer with recurrent layers. Use RTX 3060 first and V100 second for [Q3](profiles/mistral-nano-256k-q3.json) or [Q4](profiles/mistral-nano-256k-q4.json). Both use Q8_0 KV and an optional draft on the V100. |
-| Qwen4 35B A3B on one 32 GiB V100 | The `qwen4-256k` profile runs both UD-Q4_K_M shards with 262,144 input tokens and room for 512 output tokens. Experts, token embeddings and both Q8_0 KV caches stay on the GPU. CUDA pins the 10.73 GiB per-layer n-gram embedding table (PLE) in host RAM. The draft uses the MTP block in the model. [Profile and hardware measurements](profiles/README.md#qwen4-35b-a3b-ud-q4_k_m-on-a-32-gib-v100) |
-| Qwen4 512K with vision | `qwen4-512k-vision` configures one slot for 524,288 input tokens plus 512 output tokens. The V100 runs the model and MTP. The RTX 3060 runs the vision projector. The launcher accepts a cgroup swap limit of up to 8 GiB. The 512K generation tests used both a restored prefix and an independent fill from an empty slot. [Profile](profiles/qwen4-512k-vision.json) · [Measurements through 512K](research/validation/qwen4-decode.md) |
-| Qwen4 256K with DFlash2 | The `qwen4-256k-dflash2` text profile places the target, draft and KV caches on a 32 GiB V100 and the PLE table on a 12 GiB RTX 3060. Supply both UD-Q4_K_M shards and a separate Q8_0 DFlash2 draft. The draft proposes three tokens per step by default. Switching to `--draft-length 2` can change the continuation. [Launch command](profiles/README.md#qwen4-256k-with-dflash2-and-gpu-resident-ple) · [MTP comparison](research/validation/volta-dflash2.md) |
-| Qwen3.8 27B Q6_K with DFlash2 | The target layers run on the V100. The RTX 3060 holds the token embeddings, vision projector and most of the draft model, which proposes up to five tokens per round. Two slots share a 147,456-token F16 KV pool, with a 131,072-token limit per slot. [Placement and launch command](profiles/README.md#qwen38-27b-q6_k-with-dflash2) |
-| Qwen3VL images | The V100 can run D72 attention, convert eligible BF16 matrices to F16 at load time and batch up to four same-size images. These modes can change responses and remain off by default. [Vision tests](research/validation/volta-vision-decision.md) |
-| GLM 5.3 Flash Q5_K_M | A single V100 serves a 98,304-token slot with F16 KV. The profile pairs a direct-answer template with greedy decoding. A static Extra 1B n-gram lookup cache proposes up to two tokens per round. [GLM configuration](profiles/README.md#glm-53-flash-q5_k_m-with-n-gram-speculation) |
-| Qwen3.8-Flash-Next on multiple V100s | The integrated llama.cpp-v100 guide includes a 262,144-token text configuration for UD-Q4_K_XL with a shared MTP draft. It documents expert placement and host-memory requirements for two and six 16 GiB V100s, with measurements from the donor project. [Hardware requirements and commands](docs/v100/moe-2.0.0.en.md) |
-| Qwen3.8 27B on multiple 16 GiB V100s | The llama.cpp-v100 guide includes four- and six-card layouts for the Q8_0 target with an F16 DFlash2 draft. Its helper downloads the Q8_0 target and BF16 draft from Hugging Face or ModelScope and converts the draft to F16. The guide links the donor’s measurements for Q4 and Q8 configurations. [Configurations and results](docs/v100/27b.en.md) · [Download and conversion script](scripts/v100-get-models.sh) |
+| `--mmproj-device CUDA0,CUDA1` | Accepts a list of projector devices. Use `none` for CPU. |
+| `--spec-type draft-eagle4` | Enables EAGLE4 with a compatible draft supplied via `--spec-draft-model`. |
+| `--override-tensor` | Also accepts extra buffer types registered by a backend. |
+| `--fit-target` | Reserves 1,024 MiB per device by default, or 800 MiB for expert-parallel tensor splits. |
+| `--port` | The standalone server listens on port `8080` by default. Upstream b12723 uses `9931`. |
+| [`convert_hf_to_gguf.py`](convert_hf_to_gguf.py) `--mtp --mtp-shared-embd` | Supported drafts reuse the target's token embeddings, output norm and output head. Set `<arch>.nextn_shared_target_tensors` to true separately. NemoChonk requires a complete draft with `--mtp` alone. |
 
-### Volta kernels and long-context attention
+For direct launches, `LLAMA_ARG_PREFILL_PACE`, `LLAMA_ARG_FIT_MMPROJ` and `LLAMA_ARG_SPEC_DRAFT_WINDOW` set the corresponding options. For the draft microbatch, use `LLAMA_ARG_SPEC_DRAFT_UBATCH` in place of `LLAMA_ARG_SPEC_DRAFT_N_UBATCH`.
 
-| Feature | Behavior |
+### Model preparation, benchmarks and integrations
+
+| Tool | Flags and settings |
 | --- | --- |
-| Quantized matrix multiplication | SM70 dispatch selects small-batch kernels for Q8_0 and K-quants, a four-warp path for eligible wide matrix-vector products, and fused gate/up projections for mixed Q5_K and Q6_K weights in either order. The CUDA graph recognizes compatible operations and fuses them, including supported hyper-connection projections. [V100 integration](V100-INTEGRATION.md) · [Mixed-quantization kernels](ggml/src/ggml-cuda/mixed-ffn-sm70.cuh) |
-| In-memory weight layout for V100 | The QPN8 kernels repack eligible Q8_0 and Q2_K–Q6_K weights on the GPU. They rearrange codes and scales for small matrix multiplies while keeping the same byte count. The on-disk GGUF keeps its original layout. [Q8_0 layout](ggml/src/ggml-cuda/q8-skinny.cuh) · [K-quant layouts](ggml/src/ggml-cuda/q4k-skinny.cuh) |
-| Weight conversion | Volta kernels group or pack reads and writes when converting eligible Q2_K through Q6_K and MXFP4 weights to F16. The loader can also convert BF16 weights to F16 on devices without native BF16 support and clamps finite values that exceed the F16 range. [CUDA conversions](ggml/src/ggml-cuda/convert.cu) · [Weight loader](src/llama-model-loader.cpp) |
-| Grouped-query attention | Qwen3.8 has dedicated SM70 paths for prefill with 256-dimensional heads and for verifying several draft tokens against a long KV history. The dispatcher selects head grouping, KV splits and row order for the query shape, including tuned grouped-query prefill for 768 and 1,024 rows. [Attention dispatcher](ggml/src/ggml-cuda/fattn.cu) · [D256 prefill](ggml/src/ggml-cuda/fattn-sm70-d256.cu) |
-| Compact causal and sliding-window masks | For eligible Qwen35 and Qwen4Exp Flash Attention graphs, four 32-bit integers per query describe up to two visible ranges of KV positions. This also covers a sliding window that wraps around the end of the cache ring. Other layouts use the regular mask. [KV range construction](src/llama-kv-cache.cpp) · [Ring tests](tests/test-kv-ring.cpp) |
-| Qwen4 sparse attention | The indexer selects blocks of keys for attention. The CUDA kernels support 8 query heads per KV head in the released 35B A3B model as well as the earlier 12-to-1 layout. Raw indexer keys survive speculative rollback across a pool boundary. QSA reuses indices for unchanged pools and shares one list across layers when all pools are visible. At long contexts the GPU reconstructs a verified contiguous prefix of the list. Rollback shortens that prefix. [QSA kernels](ggml/src/ggml-cuda/qsa.cu) · [Qwen4 source review](profiles/qwen4-source-review.json) · [Index reuse](research/validation/qwen4-qsa.md) |
-| Qwen4 indexer cache | The runtime stores pooled keys and keeps recent unpooled keys in a ring. Full sequence saves and partial checkpoints include the indexer state. At 32 or more query tokens and 16,384 or more KV positions, the graph selects key blocks and expands their indices in separate operations. Volta can score pooled keys on its tensor cores. [Indexer cache](src/llama-memory-hybrid-idx.cpp) · [Qwen4 graph](src/models/qwen4exp.cpp) · [Volta scorer](ggml/src/ggml-cuda/lightning-indexer.cu) |
-| Rotation matrices in the KV cache | Quantized attention caches keep Hadamard rotation matrices on the backend that owns the corresponding K or V buffer. DeepSeek, GLM-DSA, dots3note and MiniMax-M3 graphs look up the matrix for the current layer. Layers with the same buffer type can share a matrix in the standard cache. [Cache allocation](src/llama-kv-cache.cpp) · [Model graphs](src/models) |
-| Recurrent and expert layers | The backend adds chunked Gated Delta Net prefill, fused normalization, expert scaling and fused expert SwiGLU. The Qwen4 prefill path handles interleaved IQ4_XS expert weights. Its optional F32 router uses one CUDA block per expert row for one to four tokens and preserves the order of top-8 selection and expert dispatch. [Integration notes](V100-INTEGRATION.md) · [Router and expert checks](profiles/README.md#verification-on-sm70) |
-| Optional Volta optimizations | The Qwen4 DFlash2 profile fuses the down projection and weighted sum of eight experts in one kernel. Separate switches enable direct replay of validated CUDA graphs, a shared V scale reduction in QSA and reuse of the hidden state after a full MTP draft match. [Runtime switches](research/validation/volta-dflash2.md#runtime-switches) |
-| CUDA copies and recurrent rollback | The CUDA graph can issue one kernel for 2–16 independent F16 or F32 tensor copies with matching layouts. For eligible four-tap state-space convolutions, one kernel reads recurrent state, saves the snapshots needed for rollback and applies SiLU to the convolution output. [Graph matching](ggml/src/ggml-cuda/ggml-cuda.cu) · [Batched copies](ggml/src/ggml-cuda/cpy.cu) · [Recurrent kernel](ggml/src/ggml-cuda/ssm-conv.cu) |
+| [Swift preparation](profiles/swift_prepare.py) | `--model GGUF` reads the model. `--draft-ids FILE` writes token IDs and `--ru-template FILE` optionally writes a template. Pass the resulting files to `swift-512k`. |
+| [Qwen4 benchmark](profiles/qwen4-bench.py) | `--server localhost:8080` sets the endpoint. Choose `--task count` or `--task prose`. `--depths 8192 131072 262144`, `--reps 3` and `--predict 160` set prompt lengths, repetitions and output length. |
+| [Qwen4 snapshots](profiles/README.md#verification-on-sm70) | `--snapshot none` evaluates the entire prompt. Both `create` and `reuse` require a server with `--slot-save-path`. `--tail 4096` sets the suffix length. `--no-mtp` checks that the server proposed zero draft tokens. |
+| [V100 expert calibration](scripts/v100-expert-profile.sh) | `--model`, `--file` and `--output` specify the model, corpus and text file for `--expert-profile`. Optional flags include `--ctx`, `--chunks` and `--bin-dir`. Arguments after `--` go to `llama-perplexity`. |
+| [Routing statistics](tools/moe-route-stats/moe-route-stats.cpp) | `llama-moe-route-stats -m model.gguf -f prompt.txt -n 64 -o stats.bin` records prefill and decode counts separately in the binary MRS1 format. |
+| [Qwen3.8 and DFlash2 downloads](scripts/v100-get-models.sh) | Select `-s hf` or `-s modelscope`, set the model directory with `-d DIR` and point `-q FILE` at `llama-quantize`. |
+| [Oboro VRAM two-GPU tests](tools/oboro-vram/README.md#examples-and-benchmarks) | In `split_linear.py` and `split_search.py`, pass `--run` to start. Set the transfer route with `--route`, split rows with `--first-rows` and control warmup and repetitions with `--warmup` and `--repeats`. |
+| [LibreChat](integrations/librechat/README.md) | `apply.py CHECKOUT` checks the patch. Add `--apply` to write it. In `tests/verify_reuse.py`, pass `--server` and `--model` and optionally add `--openai-sdk` to test SDK streaming. |
 
-### GPU placement and host memory
+### Standard llama.cpp flags and settings
 
-| Feature | Behavior |
-| --- | --- |
-| Work across several GPUs | The V100 backend distributes tensor operations, sequence rows and experts across devices. Its planner accounts for GPU topology and host NUMA nodes. The scheduler stages microbatches and transfers. Supported layouts use reduce-scatter and all-gather for sequence partitions and push all-reduce for peer GPUs. [V100 backend](V100-INTEGRATION.md) · [Placement planner](common/fit.cpp) |
-| Separate decode scheduler | Eligible short batches that request output for every token use a dedicated scheduler. The limit is up to 16 tokens for a single sequence and up to 64 for several sequences, bounded by the physical batch size. The DFlash draft uses separate graph paths for feature input and token input. [Scheduler selection](src/llama-context.cpp) |
-| Attention on three or six GPUs | With an equal three-way tensor split, eligible Qwen35 layers can divide the query heads evenly even when the KV heads do not divide by three. A separate six-GPU prefill path lets two idle GPUs help four owners on eligible long attention batches. These paths come from the V100 integration. [Three-GPU graph](src/models/qwen35.cpp) · [Six-GPU scheduler](ggml/src/ggml-backend-meta.cpp) |
-| Models with more experts than fit in VRAM | The expert store keeps frequently used experts in VRAM and streams the remaining weights from host memory for GPU computation. `--dump-expert-routing` records per-layer counts for placement on a later `--expert-profile` run. `--dump-routing-trace` records per-token selections in a buffer sized by `--dump-routing-trace-size`. `llama-moe-route-stats` counts prefill and decode routing separately. [Routing statistics](tools/moe-route-stats/moe-route-stats.cpp) · [Expert routing guide](docs/v100/moe-2.0.0.en.md#expert-routing-profile) |
-| Calibrating expert placement | A script runs a calibration corpus through `llama-perplexity`, merges per-device routing counts and writes zeroes for unseen experts. The planner uses token counts to balance work across GPUs and launch counts, when available, to rank experts for resident slots. [Calibration script](scripts/v100-expert-profile.sh) · [Profile format](common/arg.cpp) |
-| Expert transfers during prefill and decode | During prefill, a ring of staging buffers overlaps host-to-GPU expert copies with computation. During decode, the store adapts the swap-in window. A watchdog records the transfer and compute state if a ring stalls. [CUDA expert store](ggml/src/ggml-cuda/ggml-cuda-expert.cu) |
-| PLE placement | With `THUNDER_QWEN4_RESIDENT=1`, loading fails if the PLE table is pageable or the experts land outside CUDA device memory. In automatic placement mode, the planner can instead read just the required PLE rows from the GGUF shard. The reader deduplicates reads and uses direct I/O where supported. Qwen4 looks up preceding token IDs for the n-gram in its KV cells, using EOS for a missing predecessor. [Residency check](src/llama-model.cpp) · [Row reader](src/llama-ple-reader.h) |
-| Automatic memory planning | The planner sizes the target and speculative contexts together, including DFlash feature buffers or MTP hidden states. For expert-parallel loads it budgets resident expert slots, staging and communication buffers, and checks host memory by NUMA node. Operators can supply individual GPU margins with `--fit-target`. [Memory planner](common/fit.cpp) · [Draft configuration](common/common.cpp) |
-| Loading GGUF on NUMA hosts | On Linux, NUMA mode retains sequential prefetch for regular mapped weights and gives lazy ranges their own access hint. After copying eligible tensors, the loader can ask Linux to release their source pages from the file cache. [File mapping](src/llama-mmap.cpp) · [Tensor loading](src/llama-model-loader.cpp) |
-| Vision projector and draft placement | `--mmproj-device` accepts a list of GPUs. The MTMD loader can split projector weights across them or place the projector on one card. `--fit-mmproj` lets the planner reserve projector memory. A tensor override can also put weights on a GPU with no model layers. The context initializes that backend, and GPU-only overrides allow eligible layer splits to keep pipeline parallelism. [Device initialization](src/llama-context.cpp) · [Command-line options](common/arg.cpp) · [V100 + RTX example](profiles/qwen131k.json) |
+ThunderLLM retains the standard options from [llama.cpp **b12723**](https://github.com/ggml-org/llama.cpp/tree/b12723) (`1.0.0-dev`, [`abca6920`](https://github.com/ggml-org/llama.cpp/commit/abca6920035ed77c1d80eaf23d066e9d3a7c5b23), November 25, 2026).
 
-### Speculative decoding and model support
+[CLI flags](https://github.com/ggml-org/llama.cpp/blob/b12723/tools/cli/README.md#usage) · [Server flags](https://github.com/ggml-org/llama.cpp/blob/b12723/tools/server/README.md#usage) · [INI presets](https://github.com/ggml-org/llama.cpp/blob/b12723/docs/preset.md) · [Build options](https://github.com/ggml-org/llama.cpp/blob/b12723/docs/build.md)
 
-| Feature | Behavior |
-| --- | --- |
-| Native Qwen4 multi-token prediction | The target and MTP draft exchange hidden states on the GPU. Compatible draft heads can borrow the target embeddings and output head. `--spec-draft-window` sets how much history the draft sees, with zero selecting the full context. During MTP prefill, batches that only populate KV can skip the remaining feed-forward and output work. Both Qwen4 profiles propose up to three tokens per round. `--spec-draft-ubatch` sets a separate physical batch size for the draft. [MTP graph](src/models/qwen4exp.cpp) · [Speculative drivers](common/speculative.cpp) · [Qwen4 settings](profiles/qwen4-256k.json) |
-| Compact MTP draft GGUFs | For supported converters, `convert_hf_to_gguf.py --mtp --mtp-shared-embd` omits the token embeddings, final norm and output head. Loading such a draft requires the GGUF metadata flag `<arch>.nextn_shared_target_tensors` set to true and a matching target. Supply that flag separately when using this export switch. The loader verifies the dimensions of each borrowed tensor. [Converter option](convert_hf_to_gguf.py) · [Loader requirements](src/llama-model-loader.cpp) |
-| DFlash2 on long prompts | For eligible cold text prompts longer than 32,768 tokens on the Qwen3.8 27B profile, the target reads the entire input and the draft processes only the tail it will need. Media inputs and partially cached prompts follow the ordinary draft path, which respects the cached prefix. The Qwen3.8 profile also skips an unused host copy of raw draft logits and enables a fast path for reporting the top token’s probability. [Server implementation](tools/server/server-context.cpp) · [Profile switches](profiles/qwen131k.json) |
-| DFlash feature transport | The V100 driver maps target hidden-state rows to draft tokens by sequence and position when requests share a batch. When capture triggers another graph reservation, the scheduler reuses the existing pipeline stages if their count matches. [Draft driver](common/speculative.cpp) · [Graph reservation](src/llama-context.cpp) |
-| Verification and sampling | The V100 speculative path also supports device sampling and rejection of probabilistic drafts. If a checkpoint restore drops tokens already accepted by the target, the server replays those decisions without sampling them again. [Sampler](common/sampling.cpp) · [Checkpoint replay](tools/server/server-context.cpp) |
-| MTP verification | For eligible requests with top-k from 1 to 63, the GPU returns 64 candidates per position. The server fetches full logits if scores tie within the selection or at the cutoff, or if validation fails. It copies sampler state only when verification may require a checkpoint rollback. [Verification checks](src/llama-checked-topk.h) |
-| Top-k logits in the C API | Clients enable candidate output with `llama_set_logits_topk` and read token IDs and logits with `llama_get_logits_topk_ith`. For single-sequence verification with multiple output rows, this avoids copying the full vocabulary to the host. A sharded vocabulary can yield an unordered set of candidates from each shard. The server calls `llama_reserve` on target and draft contexts before loading a vision projector. [Public API](include/llama.h) · [Server initialization](tools/server/server-context.cpp) |
-| EAGLE4 chain drafting | `--spec-type draft-eagle4` loads a matching draft GGUF. The port handles model metadata, feature normalization and a single chain of proposed tokens. Set `LLAMA_EAGLE4_CANDIDATE_HEAD=1` to use the low-rank candidate head when the draft contains its weights. [EAGLE4 usage and port scope](V100-INTEGRATION.md#eagle4-usage) |
-| Whittle EAGLE3 prototype | The converter and `llama-whittle-eagle3-capture` expose the native attention features of the 40-block Qwen4 experimental model. The utility writes features from layers 2, 20 and 37 and the final mixer for draft-model work. [Capture utility](tools/whittle-eagle3/capture.cpp) |
-| GLM5Next | The graph fixes the shape of pooled-key indices, exposes selected layer inputs for DFlash, applies LoRA to the output head and uses a router normalization epsilon of `1e-20`. The n-gram cache draft honors the requested depth and supports rollback. [GLM graph](src/models/glm5-next.cpp) · [Runtime changes](docs/thunderllm-runtime.md) |
-| Perplexity Decider 1.3 and D3 | The converter supports protocol 4. The server isolates questions that use noncausal attention. Optional batching of equal-length questions preserved the selected answers in tests but changed some probabilities. [Decision isolation](research/validation/volta-vision-decision.md#decision-isolation) |
-
-<a id="server-kv-reuse-and-librechat"></a>
-
-### Server and KV reuse
-
-| Feature | Behavior |
-| --- | --- |
-| Cross-slot prefix reuse | With unified KV on a text-only server, a completion can reuse a longer matching prefix from another slot when prompt caching is enabled and the checkpoint and LoRA settings match. An active draft also needs its state in the checkpoint. Slot files can save and restore checkpoints, draft state and speculative state. [Slot and checkpoint handling](tools/server/server-context.cpp) |
-| Checkpoint retention in long conversations | When a slot reaches its checkpoint limit, eviction prioritizes the eight newest checkpoints and the boundaries of progressively larger token ranges. Cross-slot reuse requires a usable checkpoint that advances the current slot by more than 256 tokens. [Retention and reuse rules](tools/server/server-context.cpp) |
-| Local server port | `llama-server` defaults to port 8080. The fork updates the CLI examples and benchmark clients to match. The pinned upstream revision used port 9931. [Server defaults](common/common.h) · [Benchmark client](scripts/server-bench.py) |
-| Concurrent prompt processing | `--prefill-pace` limits the fraction of time spent processing new prompts while another request generates tokens. The default is 30%. Values from 1 to 99 set the time budget. Both 0 and 100 allow unrestricted prefill. [Server option](common/arg.cpp) |
-| Qwen4 chat and tool calls | The converter recognizes released Qwen4 checkpoints and reads `tokenizer-compat/tokenizer.json` when the root tokenizer is absent. It tags the tiktoken vocabulary so the runtime honors `ignore_merges`. The bundled Jinja template and parser handle compact `<think>` blocks, continued assistant messages and Qwen4 tool-result turns. The API accepts `off` as an alias for `none` in `reasoning_effort`. [Tokenizer conversion](conversion/qwen4exp.py) · [Chat template](models/templates/Qwen4-35B-A3B.jinja) · [Parser tests](tests/test-chat.cpp) |
-
-### LibreChat and API bridge
-
-| Feature | Behavior |
-| --- | --- |
-| LibreChat slot scheduling | The optional integration for LibreChat v0.8.8 sends one interactive client’s turns to slot 0. Memory updates and title generation wait for 1.2 seconds without foreground work and use slot 1, preserving the chat prefix. The included CPU test checks the slot order and the actual number of reused tokens through the HTTP bridge. In the recorded run the follow-up returned to slot 0 and reused 154 of 210 prompt tokens already there. [Setup](integrations/librechat/README.md#prefix-reuse-and-helper-scheduling) · [CPU test result](research/validation/README.md#model-tools-and-clients) |
-| MCP search before the first answer | The client can send the user’s original question to a configured MCP search tool before the first model response. It checks permissions and skips presearch for greetings or explicit search opt-outs on the selected preset. The preset can defer the Context7, DeepWiki and Reader MCP schemas while honoring explicit per-tool settings. [Client patch](integrations/librechat/librechat-v0.8.8.patch) · [Preset rules](integrations/librechat/overlay/qwen-latency.cjs) |
-| Verbatim first search query | On the first matching tool call of a new foreground conversation, the client can replace a model-reworded search with the user’s exact question and record both versions in the result. The default length limit is 2,048 characters. Later searches can use new wording. [Search guard and tests](integrations/librechat/librechat-v0.8.8.patch) |
-| Reasoning controls, sampling and usage | The LibreChat patch exposes model-specific reasoning choices, preserves an explicit `top_p` of zero, and requests token usage in the final streaming chunk when `streamUsage` is enabled. The bridge checks supported model aliases against the live model list before applying their reasoning settings. [Client patch](integrations/librechat/librechat-v0.8.8.patch) · [Bridge routing](integrations/librechat/bridge/bridge.py) |
-| Images returned by tools | On `/v1/responses`, the bridge keeps text and call IDs in the tool results and forwards their images in a labeled user message after consecutive tool replies. It also collects developer and system messages into `instructions`. [Responses adapter](integrations/librechat/bridge/bridge.py) |
-| Interrupted or reasoning-only replies | For chats routed through its reasoning handler, the bridge tracks whether a choice produced visible text or a tool call. Clients can query `/v1/reasoning/status/<id>` to distinguish a completed reply from an interrupted or empty one. The optional authenticated cancellation endpoint closes active upstream requests. [Response states](integrations/librechat/bridge/qwen_reasoning.py) · [HTTP handlers](integrations/librechat/bridge/bridge.py) |
-| Context budgets and long messages | The Qwen bridge counts the formatted request on the native server, caps reply and reasoning budgets, and handles streamed responses, cancellation and reasoning replay. The v0.8.8 client patch avoids double-counting reasoning present in multiple fields and keeps tool calls with their results during pruning. For the original Qwen3.8 Q6_K alias it waits for tokenizer initialization and recounts saved user text segments longer than 4,096 characters. [Bridge and client integration](integrations/librechat/README.md) |
-| Installing the LibreChat integration | The installer checks the exact v0.8.8 revision and the full patch before writing, and recognizes a previously patched checkout. The package patch for `@librechat/agents` 4.0.1 checks the installed files against their expected hashes. [Installer](integrations/librechat/apply.py) · [Package setup](integrations/librechat/README.md) |
-
-### Launch, diagnostics and reproducible measurements
-
-| Feature | Behavior |
-| --- | --- |
-| Checked launch commands | `profiles/launch.py` prints the command and environment for all eight profiles. On execution it checks pinned artifact hashes, GPU identity, compute capability and active clients. The Qwen4 MTP profiles also check free VRAM, available host RAM and cgroup swap limits. The Qwen4 DFlash2 profile checks free VRAM on both GPUs. [Launcher](profiles/launch.py) |
-| V100 containers on x86_64 and POWER9 | The donor container recipe builds SM70 with NCCL and includes FFmpeg and numactl. On IBM AC922, a script generates a Podman CDI specification for individual GPUs or all GPUs with their driver libraries. `LLAMA_NUMA_MEMBIND` selects which NUMA nodes supply host memory. [Container recipe](.devops/v100-cuda.Dockerfile) · [AC922 device setup](.devops/v100-ac922-cdi.sh) · [Deployment guide](docs/v100/ai-deploy.en.md) |
-| Memory diagnostics by stage | Trace logs show free memory on each GPU and the change since the preceding sample at model load, buffer reservation, warmup, first prefill and first decode. The fit code can also report resident host pools. A separate probe measures GPU reads from pinned host memory across NUMA nodes and allocation methods. [Runtime counters](common/fit.cpp) · [Pinned-memory benchmark](tests/bench-pinned-read.cu) |
-| Building for a V100 alongside newer GPUs | When the CUDA architecture list includes SM70, CMake compiles the dedicated D256 attention and chunked GDN sources as SM70 objects and links them into the CUDA backend. The remaining sources can also target the other architectures in the same build. [CUDA build rules](ggml/src/ggml-cuda/CMakeLists.txt) |
-| CUDA compilation record | The published CUDA 12.9 check compiled 20 source files, inspected 38 native SM70 and SM86 images, and linked the objects with `ld -r` on Linux/aarch64. The source hashes match revision `7c228cb09`. The later Qwen4 update changed the CUDA dispatcher and the fused expert kernel. [Compilation record](research/validation/cuda-compile.json) · [Qwen4 changes](https://github.com/biscet/ThunderLLM/commit/3c16e2e6af5281caa89634a69e9d074d5ce1fe1c) · [Hardware measurements](profiles/README.md#verification-on-sm70) |
-| Model evaluation tools | `thunder-quantize-copy` encodes FP32 rows in GGML formats. `thunder-score-gold` scores reference continuations and stop tokens. `thunder-trace-weights` lists tensors reached during graph execution. Standalone probes compare logits, recurrent state, attention output and top-1 probabilities. [Native utilities](docs/thunderllm-runtime.md#native-evaluation-utilities) · [Regression probes](research/probes/README.md) |
-| Qwen4 long-context benchmark | The harness checks uncached token counts, key retrieval, draft activity and repeated output IDs. Its snapshot mode restores a populated native slot and measures a fixed tail (4,096 tokens by default). In one cold 262,144-token run on a V100, the tuned profile reduced prefill from 165.90 to 126.18 seconds versus the working ThunderLLM baseline. Counting decode went from 111.3 to 106.1 tokens/s. In a separate router-only comparison with the batch size fixed, median decode improved by 0.4–1.0% with matching greedy output hashes and draft acceptance counts. [Method and measurements](profiles/README.md#verification-on-sm70) |
-| Qwen4 on V100 at 512K | In the Qwen4 35B A3B MTP-3 test, median generation speed rose from **64.57 to 89.26 tokens/s** at T = 0 and from **59.30 to 87.73** at T = 0.65. These rates exclude prefill. Across 77 paired checks, the decode patch matched all 11,912 output token IDs from `2a2ce56`. [Generation measurements](research/validation/qwen4-decode.md#results) |
-| CPU implementations and POWER9 correction | The CPU backend implements QSA block selection, index expansion and sparse attention, plus sequence scatter and gather. The POWER9 dot product for IQ1_S weights and Q8_K activations includes the correction from llama.cpp-v100. [CPU operations](ggml/src/ggml-cpu/ops.cpp) · [POWER9 implementation](ggml/src/ggml-cpu/arch/powerpc/quants.c) |
-| Backend regression tests | A separate V100 numerical suite exercises grouped attention, expert routing (including 24 experts), quantized weights and fused operators. Focused tests cover IQ4_XS SwiGLU, the router grid, the PLE row reader, KV rings, NUMA placement and scheduler stages. Separate CUDA microbenchmarks measure MoE decode and small quantized matrix multiplies. [Integration checks](V100-INTEGRATION.md) · [Test sources](tests) · [MoE benchmark](tests/bench-moe-decode.cpp) · [Matrix benchmark](tests/bench-q8-skinny-cold.cpp) |
-| FP8 experiment | A standalone benchmark compares read latency and numerical error for FP8 and Q8_0 values. The Qwen4 profiles keep both KV caches in Q8_0. [KV benchmark](tools/thunderllm/experiments/volta-kv/README.md) |
-| Historical experiments | Five paired datasets cover V100 versus mixed-GPU placement, cold versus warm prefixes, one versus two slots, DFlash2 and CUDA Graphs. The archive maps nine studies to 37 experimental patches. Two additional archived patches cover an alternative Volta short-query attention kernel and native Qwen reasoning on the Windows b10809 base. Each applies to its specified historical source tree. [Benchmark tables and patch archive](research/README.md) · [Platform patches](docs/thunderllm-runtime.md#alternative-implementations) · [Runtime validation](research/validation/README.md) |
+See the full ThunderLLM tables for [llama-cli](tools/cli/README.md#usage), [llama-server](tools/server/README.md#usage) and [llama-completion](tools/completion/README.md#usage). Run each binary with `--help` to check your build.
 
 ## Build and run
 
@@ -163,6 +106,18 @@ build/bin/llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8080
 
 Check `curl http://127.0.0.1:8080/health`. Set your client's base URL to `http://127.0.0.1:8080/v1`.
 
+To chat with the running server, open another terminal and run `build/bin/llama-cli --server-base http://127.0.0.1:8080`. To load a GGUF directly, run `build/bin/llama-cli -m model.gguf`. Use `--color off` for a plain text header without colors.
+
 For CPU, replace both CUDA options with `-DGGML_CUDA=OFF -DGGML_METAL=OFF`.
 
-[LibreChat setup](integrations/librechat/README.md) · [Build checks](research/validation/README.md) · [Runtime internals](docs/thunderllm-runtime.md) · [Benchmarks](research/README.md) · [Third-party licenses](licenses/README.md)
+[LibreChat setup](integrations/librechat/README.md) · [Build checks](research/validation/README.md) · [Runtime internals](docs/thunderllm-runtime.md) · [Benchmarks](research/README.md) · [Third-party licenses](licenses/README.md) · [llama.cpp-v100](docs/v100/README.en.md)
+
+## What's new
+
+**[ThunderLLM v3.0.1](https://github.com/biscet/ThunderLLM/releases/tag/v3.0.1)**
+
+- The [CLI startup screen](docs/cli-examples.md) adapts to the terminal width. Use `--color off` for a plain text header.
+- The [launch guide](#cuda-profiles) lists flags for all eight CUDA profiles and links to [62 environment variables](profiles/environment.md).
+- [Feature tables](docs/features.md) and illustrated examples now have their own pages. The [standard llama.cpp options](#standard-llamacpp-flags-and-settings) link to the fork's base version, b12723.
+
+[Full release notes and earlier versions](WHATS_NEW.md)

@@ -1,6 +1,6 @@
 # AI 部署指引（给 AI 助手与新手）
 
-**简体中文** | [English](ai-deploy.en.md) | [← 主页 README](../../README.md) | [27B 详情页](27b.md) | [Qwen3.8-Flash-Next 详情页](moe-2.0.0.md) | [历次实测数据](benchmarks.md) | [更新日志](../../CHANGELOG.md)
+**简体中文** | [English](ai-deploy.en.md) | [← 主页 README](README.md) | [27B 详情页](27b.md) | [Qwen3.8-Flash-Next 详情页](moe-2.0.0.md) | [历次实测数据](benchmarks.md) | [更新日志](CHANGELOG.md)
 
 本页写给 AI 助手和第一次部署的用户：按第 1～3 步查硬件、选出启动命令，再用第 4 步的参数说明和第 5 步的常见问题对照调整，最后按第 6 步确认服务正常。启动命令本身在两张详情页里，可以直接复制，把模型路径换成实际目录即可。
 

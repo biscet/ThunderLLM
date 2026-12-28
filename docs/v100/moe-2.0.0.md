@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next + MTP
 
-**简体中文** | [English](moe-2.0.0.en.md) | [← 主页 README](../../README.md) | [AI 部署指引](ai-deploy.md) | [27B 稠密模型](27b.md) | [Qwen3.8-Flash-Next](moe-2.0.0.md) | [历次实测数据](benchmarks.md) | [更新日志](../../CHANGELOG.md)
+**简体中文** | [English](moe-2.0.0.en.md) | [← 主页 README](README.md) | [AI 部署指引](ai-deploy.md) | [27B 稠密模型](27b.md) | [Qwen3.8-Flash-Next](moe-2.0.0.md) | [历次实测数据](benchmarks.md) | [更新日志](CHANGELOG.md)
 
 本页说明怎样在 V100 上运行 Qwen3.8-Flash-Next：支持的配置、模型下载、官方推荐采样参数、启动命令、专家路由画像、主机内存与显存、编译与 Docker、已知限制。还没选好配置时，先按 [AI 部署指引](ai-deploy.md) 判断。
 

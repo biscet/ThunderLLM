@@ -1,6 +1,6 @@
 # Qwen3.8-27B + DFlash2: measured results per configuration from the 1.1.1 era (archive)
 
-[简体中文](27b-results-1.1.1.md) | **English** | [← 27B detail page](27b.en.md) | [← Home README](../../README.en.md) | [Changelog (Chinese)](../../CHANGELOG.md)
+[简体中文](27b-results-1.1.1.md) | **English** | [← 27B detail page](27b.en.md) | [← Home README](README.en.md) | [Changelog (Chinese)](CHANGELOG.md)
 
 This page archives the 27B measurements taken at the 1.1.1 release across configurations: 4 GPUs / 6 GPUs / 6 GPUs with a 524288 context, the model card's sampling parameters, batch-size comparison, concurrency, the 2–6 GPU and Q4 quantization compatibility table, multimodal, plus the matching launch parameters. These configurations were **not re-measured one by one on 2.0.x** (the 2.0.x multi-GPU runtime and kernel changes apply to them as well; the current 6-GPU 262144 numbers are on the [27B detail page](27b.en.md#measured-results)). The small print under each table says which version and date the data comes from. Whenever a configuration is re-measured on a new version, the new table goes to the detail page and this page keeps the historical values.
 

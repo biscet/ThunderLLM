@@ -1,6 +1,6 @@
 # Benchmark history
 
-[简体中文](benchmarks.md) | **English** | [← Home README](../../README.en.md) | [AI deployment guide](ai-deploy.en.md) | [27B detail page](27b.en.md) | [Qwen3.8-Flash-Next detail page](moe-2.0.0.en.md) | [Changelog](../../CHANGELOG.en.md)
+[简体中文](benchmarks.md) | **English** | [← Home README](README.en.md) | [AI deployment guide](ai-deploy.en.md) | [27B detail page](27b.en.md) | [Qwen3.8-Flash-Next detail page](moe-2.0.0.en.md) | [Changelog](CHANGELOG.en.md)
 
 This page collects the measured data of every release at the time it was released, newest first. The numbers are recorded as they appeared in the detail pages, READMEs and changelog of the time, nothing changed or added; the text keeps only test conditions, methodology and results. The note under each table gives the test date, build/version, machine and methodology (thinking on or off, temperature and sampling parameters); when a release's table is identical to that of the following release (not re-measured at the time, only carried over), it is not repeated, and a single sentence says it is the same as in that release's section and was not re-measured. The "Performance at a glance" section of the home page uses the current release's numbers. Speeds measured under different methodologies (temperature 0, thinking off vs. thinking on + the model card's sampling parameters) cannot be compared directly.
 

@@ -39,16 +39,6 @@ static bool should_stop() {
 
 static constexpr size_t FILE_GLOB_MAX_RESULTS = 100;
 
-const char * LLAMA_ASCII_LOGO = R"(
-▄▄ ▄▄
-██ ██
-██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
-██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
-██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
-                                    ██    ██
-                                    ▀▀    ▀▀
-)";
-
 // number of values an arg consumes on the command line
 static int arg_num_values(const common_arg & opt) {
     if (opt.value_hint_2 != nullptr) {
@@ -424,38 +414,34 @@ int cli_context::run() {
         modalities += ", video";
     }
 
-    std::string banner;
-    banner += "\n";
-    banner += LLAMA_ASCII_LOGO;
-    banner += "\n";
-    banner += "build      : " + build_info + "\n";
-    banner += "model      : " + model_name + "\n";
+    ui::startup_banner banner;
+    banner.field("build      :", build_info);
+    banner.field("model      :", model_name);
     if (!model_ftype.empty()) {
-        banner += "ftype      : " + model_ftype + "\n";
+        banner.field("ftype      :", model_ftype);
     }
-    banner += "modalities : " + modalities + "\n";
+    banner.field("modalities :", modalities);
     if (!params.system_prompt.empty()) {
-        banner += "using custom system prompt\n";
+        banner.text += "using custom system prompt\n";
     }
-    banner += "\n";
-    banner += "available commands:\n";
-    banner += "  /exit or Ctrl+C     stop or exit\n";
-    banner += "  /regen              regenerate the last response\n";
-    banner += "  /clear              clear the chat history\n";
-    banner += "  /read <file>        add a text file\n";
-    banner += "  /glob <pattern>     add text files using globbing pattern\n";
+
+    banner.text += "\navailable commands:\n";
+    banner.command("/exit",  " or Ctrl+C", "stop or exit");
+    banner.command("/regen", "",           "regenerate the last response");
+    banner.command("/clear", "",           "clear the chat history");
+    banner.command("/read",  " <file>",    "add a text file");
+    banner.command("/glob",  " <pattern>", "add text files using globbing pattern");
     if (has_vision) {
-        banner += "  /image <file>       add an image file\n";
+        banner.command("/image", " <file>", "add an image file");
     }
     if (has_audio) {
-        banner += "  /audio <file>       add an audio file\n";
+        banner.command("/audio", " <file>", "add an audio file");
     }
     if (has_video) {
-        banner += "  /video <file>       add a video file\n";
+        banner.command("/video", " <file>", "add a video file");
     }
-    banner += "\n";
 
-    ui::show_message(banner);
+    ui::show_message(banner.text + "\n");
 
     // interactive loop
     std::string cur_msg;

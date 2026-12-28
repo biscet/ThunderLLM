@@ -170,6 +170,25 @@ namespace console {
     // Display and IO
     //
 
+    bool color_enabled() {
+        return advanced_display;
+    }
+
+    int get_width() {
+#if defined(_WIN32)
+        CONSOLE_SCREEN_BUFFER_INFO info;
+        if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+            return info.srWindow.Right - info.srWindow.Left + 1;
+        }
+#else
+        struct winsize size = {};
+        if (ioctl(fileno(out), TIOCGWINSZ, &size) == 0) {
+            return size.ws_col;
+        }
+#endif
+        return 0;
+    }
+
     // Keep track of current display and only emit ANSI code if it changes
     void set_display(display_type display) {
         if (advanced_display && current_display != display) {
@@ -346,9 +365,7 @@ namespace console {
         int width = x2 - x1;
         if (width < 0) {
             // Calculate the width considering text wrapping
-            struct winsize w;
-            ioctl(STDOUT_FILENO, TIOCGWINSZ, &w);
-            width += w.ws_col;
+            width += get_width();
         }
         return width;
 #endif

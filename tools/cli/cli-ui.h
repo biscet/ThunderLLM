@@ -6,6 +6,7 @@
 #include <array>
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <string_view>
 
@@ -136,6 +137,68 @@ namespace ui {
 
         console::set_completion_callback(auto_completion_callback);
     }
+
+    struct startup_banner {
+        std::string text = "\n\n";
+        std::string accent, label, reset;
+        const int columns = console::get_width();
+
+        startup_banner() {
+            if (!console::color_enabled()) {
+                text += "ThunderLLM\n\n";
+                return;
+            }
+
+            const char * color_term = std::getenv("COLORTERM");
+            const char * term = std::getenv("TERM");
+            const bool rgb = color_term && (std::string_view(color_term) == "truecolor" || std::string_view(color_term) == "24bit");
+            const bool indexed = term && std::string_view(term).find("256color") != std::string_view::npos;
+            accent = rgb ? "\033[38;2;98;238;227m" : indexed ? "\033[38;5;80m" : "\033[36m";
+            label  = rgb ? "\033[38;2;136;158;184m" : indexed ? "\033[38;5;110m" : "\033[90m";
+            reset  = "\033[0m";
+
+            // The wordmark spans 71 columns. Use a smaller bolt for 80-column terminals.
+            if (columns < 79) {
+                text += "Thunder" + accent + "LLM" + reset + "\n\n";
+                return;
+            }
+
+            static constexpr struct {
+                const char * bolt;
+                const char * small_bolt;
+                const char * thunder;
+                const char * llm;
+            } rows[] = {
+                { "    ▄███▀   ", "   ▄█▀  ", "███████ ██                       ██              ", "██     ██     ██▄  ▄██" },
+                { "  ▄███▀     ", "  ▄█▀   ", "  ██    ██▄▄▄  ▄▄  ▄▄ ▄▄▄▄▄   ▄▄▄██  ▄▄▄▄  ▄▄ ▄▄ ", "██     ██     ███▄▄███" },
+                { "▄████████▀  ", "▄████▀  ", "  ██    ██▀▀██ ██  ██ ██▀▀██ ██▀▀██ ██▀▀██ ███▀▀ ", "██     ██     ██ ██ ██" },
+                { "   ▄███▀    ", "  ██▀   ", "  ██    ██  ██ ██  ██ ██  ██ ██  ██ ██▀▀▀▀ ██    ", "██     ██     ██    ██" },
+                { "  ███▀      ", " ▄█▀    ", "  ██    ██  ██ ▀█████ ██  ██ ▀█████ ▀█████ ██    ", "██████ ██████ ██    ██" },
+            };
+
+            const char * title = rgb ? "\033[38;2;236;244;252m" : "\033[39m";
+            for (const auto & row : rows) {
+                text += accent + (columns >= 83 ? row.bolt : row.small_bolt) + title + row.thunder + accent + row.llm + reset + "\n";
+            }
+            text += accent + " █▀" + reset + "\n\n";
+        }
+
+        void field(const char * name, const std::string & value) {
+            text += label + name + reset + " " + value + "\n";
+        }
+
+        void command(const std::string & name, const std::string & args, const char * help) {
+            text += "  " + accent + name + reset + args;
+            if (columns > 0 && columns < 59) {
+                text += "\n   ";
+            } else {
+                const size_t length = name.size() + args.size();
+                text.append(length < 20 ? 20 - length : 1, ' ');
+            }
+            text += help;
+            text += "\n";
+        }
+    };
 
     struct spinner {
         spinner(const std::string & message) {

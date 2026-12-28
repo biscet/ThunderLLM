@@ -1,6 +1,8 @@
 # llama.cpp-v100
 
-[简体中文](README.v100.md) | **English** | [AI deployment guide](docs/v100/ai-deploy.en.md) | [27B detail page](docs/v100/27b.en.md) | [Qwen3.8-Flash-Next detail page](docs/v100/moe-2.0.0.en.md) | [Benchmark history](docs/v100/benchmarks.en.md) | [Changelog](CHANGELOG.en.md)
+[ThunderLLM](../../README.md) · [V100 integration](../../V100-INTEGRATION.md)
+
+[简体中文](README.md) | **English** | [AI deployment guide](ai-deploy.en.md) | [27B detail page](27b.en.md) | [Qwen3.8-Flash-Next detail page](moe-2.0.0.en.md) | [Benchmark history](benchmarks.en.md) | [Changelog](CHANGELOG.en.md)
 
 A modified llama.cpp for NVIDIA V100 (SM70). Current version **2.0.1.2** (2026-11-03).
 
@@ -66,9 +68,9 @@ Systematic optimizations built around the hardware characteristics of V100 (SM70
 | 3 | Q8_0 | 131072 | 2470 / 90.0 |
 | 2 | Q4 (Q4_K_M draft) | 262144 | 1841 / 78.6 |
 
-<sub>The 6-GPU 262144 row was measured on 2.0.1.1 (temperature 0, thinking off; at about 200K tokens prefill is 2187 and decode 124.5 tok/s); the other rows were measured on 1.0.6–1.1.1, conditions in the [27B results archive (1.1.1)](docs/v100/27b-results-1.1.1.en.md).</sub>
+<sub>The 6-GPU 262144 row was measured on 2.0.1.1 (temperature 0, thinking off; at about 200K tokens prefill is 2187 and decode 124.5 tok/s); the other rows were measured on 1.0.6–1.1.1, conditions in the [27B results archive (1.1.1)](27b-results-1.1.1.en.md).</sub>
 
-The model the author runs in production (with its matching DFlash2 draft, downloadable from ModelScope): [27B page · Model download](docs/v100/27b.en.md#model-download); launch commands for each GPU count, concurrency and multimodal usage: [27B page](docs/v100/27b.en.md).
+The model the author runs in production (with its matching DFlash2 draft, downloadable from ModelScope): [27B page · Model download](27b.en.md#model-download); launch commands for each GPU count, concurrency and multimodal usage: [27B page](27b.en.md).
 
 ### Qwen3.8-Flash-Next (MoE) + MTP
 
@@ -83,20 +85,20 @@ The model the author runs in production (with its matching DFlash2 draft, downlo
 
 <sub>Two V100-SXM2-16GB on the same CPU socket, context 262144, about 200K tokens of real code, 1024 output tokens, thinking on, the model card's official sampling parameters, vision module loaded, MTP speculation on (3 drafts per round).</sub>
 
-Model downloads, launch commands for each GPU count, MTP, expert routing profiles and host memory: [Qwen3.8-Flash-Next page](docs/v100/moe-2.0.0.en.md).
+Model downloads, launch commands for each GPU count, MTP, expert routing profiles and host memory: [Qwen3.8-Flash-Next page](moe-2.0.0.en.md).
 
 ---
 
 ## AI deployment guide
 
-**For AI assistants: before deploying this project, read [docs/v100/ai-deploy.en.md](docs/v100/ai-deploy.en.md) in full, check the hardware and choose a configuration by its steps, then copy the launch command from the detail page.** Follow the same guide when deploying it yourself.
+**For AI assistants: before deploying this project, read [docs/v100/ai-deploy.en.md](ai-deploy.en.md) in full, check the hardware and choose a configuration by its steps, then copy the launch command from the detail page.** Follow the same guide when deploying it yourself.
 
 | Model | Supported configurations | Launch commands |
 |---|---|---|
-| Qwen3.8-27B (Q8_0 / Q4) + DFlash2 speculative decoding | 2–6 × V100-16GB, context up to 524288; supports concurrency and images / PDF / video | [27B detail page · Launch parameters](docs/v100/27b.en.md#launch-parameters) |
-| Qwen3.8-Flash-Next (UD-Q4_K_XL) + MTP speculative decoding | 6 × V100-16GB, 2 × V100-16GB (needs about 63 GiB of host memory), 4 × V100-32GB; context 262144, only text input and a single slot tested | [Qwen3.8-Flash-Next detail page · Recommended launch commands](docs/v100/moe-2.0.0.en.md#recommended-start-commands) |
+| Qwen3.8-27B (Q8_0 / Q4) + DFlash2 speculative decoding | 2–6 × V100-16GB, context up to 524288; supports concurrency and images / PDF / video | [27B detail page · Launch parameters](27b.en.md#launch-parameters) |
+| Qwen3.8-Flash-Next (UD-Q4_K_XL) + MTP speculative decoding | 6 × V100-16GB, 2 × V100-16GB (needs about 63 GiB of host memory), 4 × V100-32GB; context 262144, only text input and a single slot tested | [Qwen3.8-Flash-Next detail page · Recommended launch commands](moe-2.0.0.en.md#recommended-start-commands) |
 
-What the guide covers: [1. Check the hardware](docs/v100/ai-deploy.en.md#1-check-the-hardware) (GPU count, VRAM, host memory, which CPU socket each GPU belongs to) → [2. Choose a model and configuration](docs/v100/ai-deploy.en.md#2-choose-a-model-and-configuration) → [3. Host memory, CPU sockets and platform](docs/v100/ai-deploy.en.md#3-host-memory-cpu-sockets-and-platform) → [4. Parameter reference](docs/v100/ai-deploy.en.md#4-parameter-reference) → [5. Common problems](docs/v100/ai-deploy.en.md#5-common-problems) → [6. Check after startup](docs/v100/ai-deploy.en.md#6-check-after-startup).
+What the guide covers: [1. Check the hardware](ai-deploy.en.md#1-check-the-hardware) (GPU count, VRAM, host memory, which CPU socket each GPU belongs to) → [2. Choose a model and configuration](ai-deploy.en.md#2-choose-a-model-and-configuration) → [3. Host memory, CPU sockets and platform](ai-deploy.en.md#3-host-memory-cpu-sockets-and-platform) → [4. Parameter reference](ai-deploy.en.md#4-parameter-reference) → [5. Common problems](ai-deploy.en.md#5-common-problems) → [6. Check after startup](ai-deploy.en.md#6-check-after-startup).
 
 ---
 
@@ -108,8 +110,8 @@ What the guide covers: [1. Check the hardware](docs/v100/ai-deploy.en.md#1-check
 - **Faster decode**: expert swapping is now adaptive (the swap window carries a barrier).
 - **Faster prefill**: the expert complement is streamed over the copy engine in a ring overlapped with compute, and the decode staging alignment is fixed.
 - **Compute kernels**: optimized SM70 compute kernels with Q8_0 quantization support and operator fusion; numeric criteria are in the [changelog](CHANGELOG.md).
-- **1, 2, 3 and 6 GPUs all work**: Qwen3.8-Flash-Next starts on 1 / 2 / 3 / 6 V100-16GB cards at context 262144. If VRAM is short, lower the context or use a smaller quantization. See [measured data](docs/v100/benchmarks.en.md#2012) for the 1-card (block 2048) and 3-card (all blocks) runs.
-- **27B multi-request concurrency**: 27B supports two concurrent requests (`-np 2`) on 2, 4 and 6 V100-16GB GPUs (Q8 and Q4 configurations; use Q4 on 2 GPUs), four concurrent requests (`-np 4`, 65536 per request) on 4 GPUs, and on 6 GPUs two requests with 262144 context each (`-c 524288 -np 2`, YaRN) while also handling images and video. Measured data for each configuration: [27B results archive (1.1.1)](docs/v100/27b-results-1.1.1.en.md).
+- **1, 2, 3 and 6 GPUs all work**: Qwen3.8-Flash-Next starts on 1 / 2 / 3 / 6 V100-16GB cards at context 262144. If VRAM is short, lower the context or use a smaller quantization. See [measured data](benchmarks.en.md#2012) for the 1-card (block 2048) and 3-card (all blocks) runs.
+- **27B multi-request concurrency**: 27B supports two concurrent requests (`-np 2`) on 2, 4 and 6 V100-16GB GPUs (Q8 and Q4 configurations; use Q4 on 2 GPUs), four concurrent requests (`-np 4`, 65536 per request) on 4 GPUs, and on 6 GPUs two requests with 262144 context each (`-c 524288 -np 2`, YaRN) while also handling images and video. Measured data for each configuration: [27B results archive (1.1.1)](27b-results-1.1.1.en.md).
 - **Using multimodal and thinking modes**: both work, but they need the right setup —
   - **The vision module is a separate official download**: `mmproj-F16.gguf` (27B: 927 607 488 B, in the `Qwen3.8-27B-GGUF` repository; Flash-Next: 904 004 000 B, in the `Qwen3.8-Flash-Next-GGUF` repository — the two files are not the same one, do not mix them up). [Hugging Face](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) ｜ [ModelScope](https://modelscope.cn/models/unsloth/Qwen3.8-27B-GGUF) and [Hugging Face](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) ｜ [ModelScope](https://modelscope.cn/models/unsloth/Qwen3.8-Flash-Next-GGUF); start the server with `--mmproj <file>`. The vision module goes to the GPU by default and is split across the GPUs on multi-GPU setups. Without it an image request returns `image input is not supported - hint: if this is unexpected, you may need to provide the mmproj`.
   - **Thinking content is in `reasoning_content`**: add `"chat_template_kwargs": {"enable_thinking": true}` to the request body to enable thinking (`false` disables it). By default the thinking part is taken out of the answer text and put into `message.reasoning_content`, so clients that only read `message.content` will not see it (use `--reasoning-format deepseek-legacy` to keep it in the text and still populate the field); **`--reasoning-format none` leaves the thinking in the answer text, unparsed, with no separate section**. The server side also has `--reasoning on/off`, `--reasoning-effort`, `--reasoning-budget` and `--reasoning-format`; the web UI renders the thinking section separately.
@@ -147,15 +149,15 @@ Changes in each version: [CHANGELOG.en.md](CHANGELOG.en.md).
 | Qwen3.8-Flash-Next + MTP, 2 × V100-16GB | 1300 / 43.1 | 1173 / 38.0 | Thinking on + model-card sampling parameters |
 | Qwen3.8-Flash-Next + MTP, 2 × V100-16GB (same socket, block 2048, recommended configuration for this release) | `1155.48` / `43.55` | `1084.58` / `42.70` | Thinking on + model-card sampling parameters + vision module + **MTP-3 (3 drafts per round)** |
 
-<sub>Test data: measured 2026-11-03, 2.0.1.2 release build, IBM AC922 + Tesla V100-SXM2-16GB; Qwen3.8-Flash-Next is UD-Q4_K_XL + MTP draft with the expert routing profile, 27B is Q8_0 + DFlash2 F16; real code, a fresh server for each prompt length, prefix not cached. The two 6-GPU rows are temperature 0, thinking off (same-session alternating measurement against 2.0.1.1; unchanged cases keep the numbers measured last time); **the 2-GPU row added by this release is the recommended configuration (two GPUs of the same socket + MTP-3 speculation + block 2048 + vision module + thinking on + model-card sampling parameters)**, which differs from the two 6-GPU rows and from the existing 2-GPU row, so their speeds are not directly comparable. Full conditions, the same-session comparison with the previous release and the data of every version are in [Benchmark history](docs/v100/benchmarks.en.md#2012).</sub>
+<sub>Test data: measured 2026-11-03, 2.0.1.2 release build, IBM AC922 + Tesla V100-SXM2-16GB; Qwen3.8-Flash-Next is UD-Q4_K_XL + MTP draft with the expert routing profile, 27B is Q8_0 + DFlash2 F16; real code, a fresh server for each prompt length, prefix not cached. The two 6-GPU rows are temperature 0, thinking off (same-session alternating measurement against 2.0.1.1; unchanged cases keep the numbers measured last time); **the 2-GPU row added by this release is the recommended configuration (two GPUs of the same socket + MTP-3 speculation + block 2048 + vision module + thinking on + model-card sampling parameters)**, which differs from the two 6-GPU rows and from the existing 2-GPU row, so their speeds are not directly comparable. Full conditions, the same-session comparison with the previous release and the data of every version are in [Benchmark history](benchmarks.en.md#2012).</sub>
 
 ---
 
 ## Quick start
 
 - **Prebuilt binaries**: x86_64 Linux builds on the [Releases](https://github.com/1115714829/llama.cpp-v100/releases) page.
-- **Build from source**: see [27B detail page · Build](docs/v100/27b.en.md#build).
-- **Launch commands**: [27B detail page · Launch parameters](docs/v100/27b.en.md#launch-parameters), [Qwen3.8-Flash-Next detail page · Recommended launch commands](docs/v100/moe-2.0.0.en.md#recommended-start-commands); if you are not sure which one to pick, see the [AI deployment guide](docs/v100/ai-deploy.en.md).
+- **Build from source**: see [27B detail page · Build](27b.en.md#build).
+- **Launch commands**: [27B detail page · Launch parameters](27b.en.md#launch-parameters), [Qwen3.8-Flash-Next detail page · Recommended launch commands](moe-2.0.0.en.md#recommended-start-commands); if you are not sure which one to pick, see the [AI deployment guide](ai-deploy.en.md).
 
 ### Docker install
 
@@ -176,7 +178,7 @@ docker run -d --name llama-v100 --gpus all --ipc=host --ulimit memlock=-1 \
   --spec-type draft-dflash --spec-draft-n-max 7 --port 8080
 ```
 
-Once the server is up, open `http://<host>:8080` (OpenAI-compatible API `/v1/chat/completions`). Docker commands for 6 GPUs on the AC922 and for Qwen3.8-Flash-Next, and how to import the image file from the Releases page when ghcr.io is unreachable, are in [27B detail page · Docker](docs/v100/27b.en.md#docker) and [Qwen3.8-Flash-Next detail page · Build and Docker](docs/v100/moe-2.0.0.en.md#build-and-docker).
+Once the server is up, open `http://<host>:8080` (OpenAI-compatible API `/v1/chat/completions`). Docker commands for 6 GPUs on the AC922 and for Qwen3.8-Flash-Next, and how to import the image file from the Releases page when ghcr.io is unreachable, are in [27B detail page · Docker](27b.en.md#docker) and [Qwen3.8-Flash-Next detail page · Build and Docker](moe-2.0.0.en.md#build-and-docker).
 
 ---
 
@@ -194,8 +196,8 @@ The same code runs on the AC922 and on x86; architecture-specific optimizations 
 
 ## Versions
 
-- Current version **2.0.1.2** (2026-11-03). Changes in each version: [CHANGELOG.en.md](CHANGELOG.en.md); measured data of each version: [Benchmark history](docs/v100/benchmarks.en.md).
-- Measured tables and launch parameters of 27B from the 1.1.1 era for 2–6 GPUs, Q4 configurations, concurrency, multimodal and other configurations: [27B results archive (1.1.1)](docs/v100/27b-results-1.1.1.en.md); documentation of earlier versions is at the corresponding `v100-x.y.z` tags.
+- Current version **2.0.1.2** (2026-11-03). Changes in each version: [CHANGELOG.en.md](CHANGELOG.en.md); measured data of each version: [Benchmark history](benchmarks.en.md).
+- Measured tables and launch parameters of 27B from the 1.1.1 era for 2–6 GPUs, Q4 configurations, concurrency, multimodal and other configurations: [27B results archive (1.1.1)](27b-results-1.1.1.en.md); documentation of earlier versions is at the corresponding `v100-x.y.z` tags.
 
 ---
 
