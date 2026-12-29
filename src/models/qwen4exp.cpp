@@ -212,7 +212,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
 
 
-    gate_up_fused_swiglu = true;
+    // The CUDA SwiGLU path interleaves rows into a new buffer. Keep the original
+    // gate/up layout on CPU, where the weights can be mapped read-only.
+    gate_up_fused_swiglu = ggml_backend_dev_type(dev_layer(0)) == GGML_BACKEND_DEVICE_TYPE_GPU;
 
 
 
@@ -344,9 +346,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             return;
         }
 
-        // Keep the released 35B router in its GGUF precision. Preserve the
-        // original load policy for the older experimental architecture.
-        const int gate_flags = type == LLM_TYPE_35B_A3B ? flags : flags | TENSOR_F32_AS_BF16;
+        // Only the legacy 48-layer model needs the BF16 router conversion.
+        const int gate_flags = type == LLM_TYPE_A3B ? flags | TENSOR_F32_AS_BF16 : flags;
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, gate_flags);
         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
         create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags,

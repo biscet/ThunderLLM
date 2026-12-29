@@ -12,9 +12,13 @@ import struct
 import subprocess
 
 HERE = Path(__file__).resolve().parent
+QWEN4_PROFILES = ('qwen4-256k', 'qwen4-512k-vision', 'qwen4-256k-dflash2', 'swift-512k')
 NANO_PROFILES = ('mistral-nano-256k-q3', 'mistral-nano-256k-q4')
-PROFILES = ('qwen131k', 'glm98k', 'qwen4-256k', 'qwen4-512k-vision', 'qwen4-256k-dflash2', 'swift-512k',
-            *NANO_PROFILES)
+PROFILES = ('qwen131k', 'glm98k', *QWEN4_PROFILES, *NANO_PROFILES)
+ABLITERATED_LORA = {
+    **dict.fromkeys(QWEN4_PROFILES, 'Qwen4-35B-A3B-abliterated-LoRA.gguf'),
+    **dict.fromkeys(NANO_PROFILES, 'Mistral-5-Nano-95B-A7B-abliterated-LoRA.gguf'),
+}
 
 
 def load_profile(name):
@@ -106,6 +110,12 @@ def fast_lora_path(args):
     # llama-server parses --lora as a CSV list, even for one path.
     if any(c in str(path) for c in ',"\r\n'):
         raise ValueError('Use a LoRA path without commas, quotes or line breaks.')
+    return checked_lora_path(path)
+
+
+def checked_lora_path(path):
+    if not path.is_file():
+        raise ValueError(f'LoRA file does not exist: {path}')
     with path.open('rb') as stream:
         header = stream.read(48)
     if header.startswith(b'version https://git-lfs.github.com/spec/'):
@@ -195,6 +205,13 @@ def build_plan(args, profile):
             command.extend(['--jinja', '--chat-template-file', str(args.ru_template)])
         if args.lora:
             command.extend(['--lora', fast_lora_path(args)])
+    if getattr(args, 'abliterated_lora', None):
+        if len(args.abliterated_lora) != 1:
+            raise ValueError('Select only one abliterated LoRA.')
+        path = args.abliterated_lora[0] or args.model.with_name(ABLITERATED_LORA[args.profile]).resolve()
+        if getattr(args, 'lora', None) and path.samefile(args.lora[0]):
+            raise ValueError('The abliterated LoRA is already selected with --lora.')
+        command.extend(['--abliterated-lora', checked_lora_path(path)])
     if args.library_dir:
         dirs = [p.expanduser().resolve() for p in args.library_dir]
         if not all(p.is_dir() for p in dirs):
@@ -298,6 +315,12 @@ def main():
         for artifact in profile['artifacts']:
             split = artifact == 'model' and (profile.get('split_model') or 'model_part2' in profile['sha256'])
             sub.add_argument('--' + artifact, required=True, type=split_model_path if split else file_path)
+        if name in ABLITERATED_LORA:
+            adapter = sub.add_mutually_exclusive_group()
+            adapter.add_argument('--abliterated', dest='abliterated_lora', action='append_const', const=None,
+                                 help=f'load {ABLITERATED_LORA[name]} beside the model')
+            adapter.add_argument('--abliterated-lora', type=file_path, action='append', metavar='GGUF',
+                                 help='load an abliterated LoRA from a local GGUF file')
         if name in NANO_PROFILES:
             sub.add_argument('--draft-model', '--draft', dest='draft', type=file_path, metavar='GGUF',
                              help='enable MTP with a separate Nano draft on CUDA1 (V100)')

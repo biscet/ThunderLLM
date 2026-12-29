@@ -1215,6 +1215,14 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     if (arch.empty()) {
         return info;
     }
+    info.architecture = arch;
+    auto has_string = [&](const char * key, const char * value) {
+        const int64_t id = gguf_find_key(gguf_ctx.get(), key);
+        return id >= 0 && gguf_get_kv_type(gguf_ctx.get(), id) == GGUF_TYPE_STRING &&
+               strcmp(gguf_get_val_str(gguf_ctx.get(), id), value) == 0;
+    };
+    info.is_lora = has_string("general.type", "adapter") && has_string("adapter.type", "lora") &&
+                   gguf_get_n_tensors(gguf_ctx.get()) >= 2;
 
     const int64_t type_id = gguf_find_key(gguf_ctx.get(), (arch + ".decision.type").c_str());
     if (type_id < 0) {
@@ -1286,8 +1294,46 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+// Resolve after downloads, before allocating the model or fitting it to the GPUs.
+static bool resolve_abliterated_lora(common_params & params) {
+    namespace fs = std::filesystem;
+    const std::string arch = common_get_gguf_info(params.model.path).architecture;
+    if (arch != "qwen4exp" && arch != "nemochonk") {
+        COM_ERR("--abliterated requires a Qwen4 or Mistral 5 Nano GGUF, got '%s'\n", arch.c_str());
+        return false;
+    }
+    fs::path path = params.abliterated_lora;
+    if (path.empty()) {
+        const char * name = arch == "qwen4exp" ? "Qwen4-35B-A3B-abliterated-LoRA.gguf"
+                                              : "Mistral-5-Nano-95B-A7B-abliterated-LoRA.gguf";
+        path = fs::path(params.model.path).parent_path() / name;
+    }
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) {
+        COM_ERR("missing abliterated LoRA '%s', use --abliterated-lora GGUF to specify its path\n", path.string().c_str());
+        return false;
+    }
+    const auto info = common_get_gguf_info(path.string());
+    if (!info.is_lora || info.architecture != arch) {
+        COM_ERR("expected a %s GGUF LoRA in '%s'\n", arch.c_str(), path.string().c_str());
+        return false;
+    }
+    for (const auto & other : params.lora_adapters) {
+        if (fs::equivalent(path, other.path, ec)) {
+            COM_ERR("abliterated LoRA already selected: '%s'\n", other.path.c_str());
+            return false;
+        }
+    }
+    params.lora_adapters.push_back({path.string(), 1.0f, "", "", nullptr});
+    params.abliterated = false; // subsequent initializations reuse the resolved list
+    return true;
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    if (!model_only && params.abliterated && !resolve_abliterated_lora(params)) {
+        return;
+    }
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 

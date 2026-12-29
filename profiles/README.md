@@ -4,6 +4,8 @@
 
 Run the commands below from this directory. They print JSON containing the exact argument vector and environment overrides. Supply local paths to the built CUDA server, models and sidecar files. Use the same main/auxiliary order when selecting devices. A GPU index or full UUID can be used for each selector.
 
+All three Qwen4 profiles, `swift-512k` and both Nano profiles support [`--abliterated` and `--abliterated-lora GGUF`](../docs/abliterated-lora.md). These options require a rebuilt server with the corresponding flag.
+
 ## Mistral 5 Nano 95B A7B Preview at 256K
 
 Set `MODELS` to the directory containing `GGUF`, `SERVER` to your v3 `llama-server` executable, and `RTX` and `V100` to the GPU indices shown by `nvidia-smi`. Select the **RTX 3060 12 GiB first, V100 32 GiB second**. Use a ThunderLLM build for SM86 and SM70. Both profiles have one 262,144-token slot shared by the prompt and answer, Q8_0 KV, Flash Attention, 10 CPU threads and a full attention window for the draft. Keep each GGUF pair together.

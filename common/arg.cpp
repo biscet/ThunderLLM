@@ -909,6 +909,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    if (params.abliterated && !params.server_base.empty()) {
+        throw std::invalid_argument("error: with --server-base, enable the LoRA when starting llama-server\n");
+    }
+    if (params.abliterated && params.lora_init_without_apply) {
+        throw std::invalid_argument("error: --abliterated requires applying the LoRA at startup\n");
+    }
+
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
 
@@ -3035,6 +3042,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.no_op_offload = !value;
         }
     ));
+    static const auto enable_abliterated = [](common_params & params, const std::string & path) {
+        if (params.abliterated) {
+            throw std::invalid_argument("select --abliterated or --abliterated-lora only once");
+        }
+        params.abliterated = true;
+        params.abliterated_lora = path;
+    };
+    add_opt(common_arg(
+        {"--abliterated"},
+        "load the Qwen4 or Mistral 5 Nano abliterated LoRA next to the model (default: off)",
+        [](common_params & params) {
+            enable_abliterated(params, "");
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION}));
+    add_opt(common_arg(
+        {"--abliterated-lora"}, "GGUF",
+        "enable abliterated mode with one local Qwen4 or Mistral 5 Nano LoRA at scale 1",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("expected a local GGUF adapter path");
+            }
+            enable_abliterated(params, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION}));
     add_opt(common_arg(
         {"--lora"}, "FNAME",
         "path to LoRA adapter (use comma-separated values to load multiple adapters)",

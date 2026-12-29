@@ -296,6 +296,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         }
     }
 
+    if (ab_map.empty()) {
+        throw std::runtime_error("LoRA adapter contains no weight pairs");
+    }
+
     // get extra buffer types of the CPU
     // TODO: a more general solution for non-CPU extra buft should be implemented in the future
     //       ref: https://github.com/ggml-org/llama.cpp/pull/12593#pullrequestreview-2718659948
@@ -372,6 +376,13 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             }
             if (w.a->ne[1] != w.b->ne[0]) {
                 throw std::runtime_error("lora_a tensor is not transposed (hint: adapter from \"finetune\" example is no longer supported)");
+            }
+            // Both MUL_MAT_ID operations index the same set of routed experts.
+            if (model_tensor->ne[2] != w.a->ne[2] || model_tensor->ne[2] != w.b->ne[2]) {
+                throw std::runtime_error("LoRA expert count mismatch for '" + name + "'");
+            }
+            if (model_tensor->ne[2] > 1 && (w.a->ne[3] != 1 || w.b->ne[3] != 1)) {
+                throw std::runtime_error("LoRA expert factors must be three-dimensional for '" + name + "'");
             }
         }
 

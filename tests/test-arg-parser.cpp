@@ -335,6 +335,34 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
 
+    {
+        auto parse_adapter = [&list_str_to_char](common_params & p, std::vector<std::string> args) {
+            args.insert(args.begin(), {"binary_name", "-m", "model.gguf"});
+            return common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER);
+        };
+        common_params automatic, manual;
+        assert(!automatic.abliterated);
+        assert(parse_adapter(automatic, {"--abliterated"}));
+        assert(automatic.abliterated && automatic.abliterated_lora.empty());
+        assert(parse_adapter(manual, {"--lora", "fast.gguf", "--abliterated-lora", "one,adapter.gguf"}));
+        assert(manual.abliterated && manual.abliterated_lora == "one,adapter.gguf");
+        assert(manual.lora_adapters.size() == 1 && manual.lora_adapters.front().path == "fast.gguf");
+        common_params invalid;
+        assert(!parse_adapter(invalid, {"--abliterated", "--abliterated-lora", "other.gguf"}));
+        assert(!parse_adapter(invalid, {"--abliterated-lora", ""}));
+        assert(!parse_adapter(invalid, {"--abliterated", "--lora-init-without-apply"}));
+
+        std::vector<std::string> remote = {"binary_name", "--server-base", "http://localhost:8080"};
+        common_params client;
+        assert(common_params_parse(remote.size(), list_str_to_char(remote).data(), client, LLAMA_EXAMPLE_CLI));
+        remote.push_back("--abliterated");
+        common_params remote_auto, remote_file;
+        assert(!common_params_parse(remote.size(), list_str_to_char(remote).data(), remote_auto, LLAMA_EXAMPLE_CLI));
+        remote.back() = "--abliterated-lora";
+        remote.push_back("adapter.gguf");
+        assert(!common_params_parse(remote.size(), list_str_to_char(remote).data(), remote_file, LLAMA_EXAMPLE_CLI));
+    }
+
     // multi-value args (CSV)
     argv = {"binary_name", "--lora", "file1.gguf,\"file2,2.gguf\",\"file3\"\"3\"\".gguf\",file4\".gguf"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));

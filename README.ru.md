@@ -40,6 +40,7 @@ python3 profiles/launch.py mistral-nano-256k-q3 --help
 | --- | --- |
 | Все | `--server FILE` · `--model GGUF` · `--devices IDS`<br>Обязательные параметры. Укажите исполняемый файл сервера, модель или её первую часть и индексы либо UUID карт через запятую. |
 | Все | `--port N` · `--library-dir DIR` · `--execute`<br>Порт, каталоги библиотек и запуск после проверки GPU. Для нескольких каталогов повторите `--library-dir`. |
+| Qwen4, Swift 4 и Nano | [`--abliterated` или `--abliterated-lora GGUF`](docs/abliterated-lora.ru.md)<br>Подключает локальный адаптер при запуске модели. |
 | [`swift-512k`](docs/swift-volta.md#run) | `--mmproj GGUF` · `--ru-template FILE`<br>Проектор обязателен. Русский шаблон можно подключить отдельно. |
 | Swift Standard | `--draft-ids FILE` · `--mtp-gguf GGUF` · `--optimize-mtp`<br>Внешний черновик и ускорение MTP включаются независимо. Для каждого нужен подходящий файл ID токенов. |
 | Swift Fast | `--fast` · `--lora GGUF`<br>Включает проекции Q8_0. Можно добавить один адаптер с весом 1,0. |
@@ -59,6 +60,7 @@ python3 profiles/launch.py mistral-nano-256k-q3 --help
 
 | Флаг | Что делает | По умолчанию |
 | --- | --- | --- |
+| [`--abliterated`](docs/abliterated-lora.ru.md) или `--abliterated-lora GGUF` | Загружает адаптер из каталога первой части модели или по указанному пути. Применяется к основной модели Qwen4 или Nano с весом 1. | Выкл. |
 | `--prefill-pace P` | Задаёт долю времени на обработку новых запросов во время генерации. В диапазоне 1–99 меньшие значения повышают приоритет текущих ответов. | 30%. `0` отключает регулирование, `100` снимает лимит. |
 | `--fit-mmproj on\|off` или `-fit-mmproj` | Учитывает память проектора при автоматическом подборе параметров через `--fit`. При `off` задайте запас через `--fit-target`. | `on` |
 | `--spec-draft-window N` | Ограничивает окно внимания черновика MTP последними N позициями. Значение `0` открывает весь контекст. | `32768` |
@@ -127,8 +129,8 @@ build/bin/llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8080
 
 ## Что нового
 
-**[ThunderLLM v3.0.2](https://github.com/biscet/ThunderLLM/releases/tag/v3.0.2)**
-
-Добавили [обзор оптимизаций](#как-thunderllm-ускоряет-работу-модели) для вычислений на GPU, работы с длинным контекстом, генерации текста и параллельных запросов.
-
-[Все изменения и предыдущие версии](WHATS_NEW.ru.md)
+| [ThunderLLM v3.1.0](https://github.com/biscet/ThunderLLM/releases/tag/v3.1.0) | Изменения |
+| --- | --- |
+| [Abliterated LoRA](docs/abliterated-lora.ru.md) | Для Qwen4 35B A3B, Swift 4 и Mistral 5 Nano можно подключить локальную LoRA. Флаг `--abliterated` ищет её рядом с моделью, а `--abliterated-lora GGUF` принимает путь к файлу. |
+| [Профили запуска](profiles/README.md) | Оба флага работают в шести профилях. По умолчанию адаптер выключен. |
+| [История выпусков](WHATS_NEW.ru.md) | Конвертация, проверки, исправления для CPU и предыдущие версии. |

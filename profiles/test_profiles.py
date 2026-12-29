@@ -44,6 +44,36 @@ class FastLoraTests(unittest.TestCase):
         self.assertEqual(after['environment_overrides'], before['environment_overrides'])
         self.assertEqual(after['environment_overrides']['THUNDER_SWIFT_FAST'], '1')
 
+    def test_abliterated_with_fast_lora(self):
+        extra = self.lora.with_name('separate, adapter.gguf')
+        extra.write_bytes(self.lora.read_bytes())
+        argv = [sys.executable, *self.argv, '--fast', '--lora', str(self.lora)]
+        before = json.loads(subprocess.check_output(argv, text=True))
+        after = json.loads(subprocess.check_output([*argv, '--abliterated-lora', str(extra)], text=True))
+        self.assertEqual(after['command'], before['command'] + ['--abliterated-lora', str(extra.resolve())])
+        self.assertEqual(after['environment_overrides'], before['environment_overrides'])
+
+    def test_abliterated_guards(self):
+        default = self.lora.with_name('Qwen4-35B-A3B-abliterated-LoRA.gguf')
+        opt = ['--abliterated-lora', str(self.lora)]
+
+        def reject(message, *args):
+            result = subprocess.run([sys.executable, *self.argv, *args], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
+
+        reject(default.name, '--abliterated')
+        reject('does not exist', '--abliterated-lora', str(default))
+        reject('not allowed', '--abliterated', *opt)
+        reject('only one', '--abliterated', '--abliterated')
+        reject('only one', *opt, *opt)
+        os.link(self.lora, default)
+        reject('already selected', '--fast', '--lora', str(self.lora), '--abliterated')
+        self.lora.write_bytes(b'version https://git-lfs.github.com/spec/v1\n')
+        reject('Git LFS', '--abliterated')
+        self.lora.write_bytes(b'GGUF')
+        reject('Expected a GGUF', *opt)
+
     def test_invalid_combinations(self):
         opt = ['--lora', str(self.lora)]
         for extra, message in [(opt, 'requires --fast'), (['--fast', *opt, *opt], 'only one'),
@@ -98,6 +128,9 @@ class FastLoraTests(unittest.TestCase):
         stock = plan()
         tuned = plan('--mtp-gguf', str(draft))
         optimized = plan('--mtp-gguf', str(draft), '--optimize-mtp')
+        adapted = plan('--mtp-gguf', str(draft), '--optimize-mtp', '--abliterated-lora', str(self.lora))
+        self.assertEqual(adapted['command'], optimized['command'] + ['--abliterated-lora', str(self.lora.resolve())])
+        self.assertEqual(adapted['environment_overrides'], optimized['environment_overrides'])
         self.assertEqual(tuned['command'], stock['command'])
         self.assertEqual(optimized['command'], stock['command'])
         self.assertEqual(tuned['environment_overrides'],
@@ -151,6 +184,9 @@ class NanoProfileTests(unittest.TestCase):
             return json.loads(subprocess.check_output(argv, text=True))['command']
 
         cmd = plan()
+        adapter = self.draft.with_name('Mistral-5-Nano-95B-A7B-abliterated-LoRA.gguf')
+        adapter.write_bytes(struct.pack('<4sIQQ', b'GGUF', 3, 2, 4) + bytes(256))
+        self.assertEqual(plan('--abliterated'), cmd + ['--abliterated-lora', str(adapter.resolve())])
         for key, expected in {
             '--spec-type': 'draft-mtp', '--spec-draft-model': str(self.draft.resolve()),
             '--spec-draft-device': 'CUDA1', '--spec-draft-ngl': 'all', '--spec-draft-n-max': '3',
@@ -266,8 +302,18 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index('--host') + 1], '127.0.0.1')
                 self.assertEqual(cmd[cmd.index('--port') + 1], '23456')
                 self.assertTrue(all('{' not in item and '}' not in item for item in cmd))
+                self.assertNotIn('--abliterated-lora', cmd)
                 if name in ('qwen131k', 'glm98k'):
                     self.assertIn('--no-host', cmd)
+                    rejected = subprocess.run([*argv, '--abliterated'], text=True, capture_output=True)
+                    self.assertNotEqual(rejected.returncode, 0)
+                else:
+                    family = 'Mistral-5-Nano-95B-A7B' if name in launch.NANO_PROFILES else 'Qwen4-35B-A3B'
+                    adapter = folder / (family + '-abliterated-LoRA.gguf')
+                    adapter.write_bytes(struct.pack('<4sIQQ', b'GGUF', 3, 2, 4) + bytes(256))
+                    adapted = json.loads(subprocess.check_output([*argv, '--abliterated'], text=True))
+                    self.assertEqual(adapted['command'], cmd + ['--abliterated-lora', str(adapter.resolve())])
+                    self.assertEqual(adapted['environment_overrides'], result['environment_overrides'])
                 self.assertFalse((folder / 'native.log').exists())
                 env = result['environment_overrides']
                 if name == 'qwen131k':
@@ -489,6 +535,7 @@ class ProfileTests(unittest.TestCase):
         output = subprocess.check_output([os.environ['THUNDER_SERVER_HELP_BINARY'], '--help'], text=True)
         switches = set(re.findall(r'(?<![\w-])--?[A-Za-z][\w-]*(?![\w-])', output))
         self.assertIn('--lora', switches)
+        self.assertIn('--abliterated-lora', switches)
         for name in launch.PROFILES:
             spec = launch.load_profile(name)
             args = spec['arguments']

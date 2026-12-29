@@ -40,6 +40,7 @@ python3 profiles/launch.py mistral-nano-256k-q3 --help
 | --- | --- |
 | All | `--server FILE` · `--model GGUF` · `--devices IDS`<br>Required. Supply the server executable, the model or its first shard and a comma-separated list of GPU indices or UUIDs. |
 | All | `--port N` · `--library-dir DIR` · `--execute`<br>Override the port, add library directories and launch after GPU checks. Repeat `--library-dir` for multiple directories. |
+| Qwen4, Swift 4 and Nano | [`--abliterated` or `--abliterated-lora GGUF`](docs/abliterated-lora.md)<br>Load one local adapter alongside the base model. |
 | [`swift-512k`](docs/swift-volta.md#run) | `--mmproj GGUF` · `--ru-template FILE`<br>The projector is required. Russian guidance is optional. |
 | Swift Standard | `--draft-ids FILE` · `--mtp-gguf GGUF` · `--optimize-mtp`<br>External MTP and optimized decoding can be enabled independently. Both require matching draft token IDs. |
 | Swift Fast | `--fast` · `--lora GGUF`<br>Enable Q8_0 projections and optionally load one adapter at scale 1.0. |
@@ -59,6 +60,7 @@ The following flags work with both `llama-cli` and `llama-server`, except for th
 
 | Flag | Effect | Default |
 | --- | --- | --- |
+| [`--abliterated`](docs/abliterated-lora.md) or `--abliterated-lora GGUF` | Select the adapter beside the first model shard or supply its path. Applies to the Qwen4 or Nano target at scale 1. | Off |
 | `--prefill-pace P` | Limit the share of time spent processing new prompts while other requests generate tokens. Within 1–99, lower values favor ongoing responses. | 30%. `0` disables pacing, `100` removes the limit. |
 | `--fit-mmproj on\|off` or `-fit-mmproj` | Include projector memory in `--fit`. When off, reserve it with `--fit-target`. | `on` |
 | `--spec-draft-window N` | Let the MTP draft attend to the last N positions. Use `0` for the full context. | `32768` |
@@ -127,8 +129,8 @@ For CPU, replace both CUDA options with `-DGGML_CUDA=OFF -DGGML_METAL=OFF`.
 
 ## What's new
 
-**[ThunderLLM v3.0.2](https://github.com/biscet/ThunderLLM/releases/tag/v3.0.2)**
-
-The [performance overview](#how-thunderllm-speeds-up-inference) explains how ThunderLLM handles GPU workloads, long prompts, token generation and concurrent requests.
-
-[Full release notes and earlier versions](WHATS_NEW.md)
+| [ThunderLLM v3.1.0](https://github.com/biscet/ThunderLLM/releases/tag/v3.1.0) | Changes |
+| --- | --- |
+| [Abliterated LoRA](docs/abliterated-lora.md) | Load a local adapter for Qwen4 35B A3B, Swift 4 or Mistral 5 Nano. Use `--abliterated` beside the model or `--abliterated-lora GGUF` for another location. |
+| [Launch profiles](profiles/README.md) | Six profiles support both options. The adapter stays off by default. |
+| [Release history](WHATS_NEW.md) | Conversion, validation and CPU fixes, plus earlier releases. |

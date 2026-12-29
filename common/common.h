@@ -570,6 +570,8 @@ struct common_params {
     std::string dump_routing_trace  = "";
     int dump_routing_trace_size     = 4;
 
+    bool abliterated = false;
+    std::string abliterated_lora; // empty selects the adapter next to the first model shard
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
@@ -1029,6 +1031,8 @@ common_decision_type common_get_decision_type(const struct llama_model * model);
 
 // metadata of a GGUF file, read without loading the model
 struct common_gguf_info {
+    std::string          architecture;
+    bool                 is_lora       = false;
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template

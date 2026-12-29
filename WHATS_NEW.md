@@ -4,6 +4,16 @@
 
 **English** · [Русский](WHATS_NEW.ru.md) · [Back to README](README.md)
 
+## What's new in v3.1.0
+
+| Area | Change |
+| --- | --- |
+| [Local adapters](docs/abliterated-lora.md) | `llama-server` and the local `llama-cli` can select an FP16 GGUF LoRA by model architecture. The adapter runs at scale 1. The base GGUF stays unchanged. |
+| [Profiles](profiles/README.md) | Three Qwen4 profiles, Swift 4 and both Mistral Nano profiles accept `--abliterated` or `--abliterated-lora GGUF`. |
+| [Conversion](scripts/prepare-abliterated-lora.py) | Convert the pinned Qwen4 GGUF and Nano PEFT adapters to FP16 GGUF. The converter checks input hashes, tensor pairs and the output values. |
+| Validation | Startup rejects missing, duplicate and incompatible adapters. For a remote CLI session, enable the LoRA on the server. |
+| CPU and MoE | Qwen4 keeps its original gate and up projections on CPU. The V100 MoE path now feeds the original input to the LoRA branch when the base weights use a folded Hadamard transform. |
+
 ## What's new in v3.0.2
 
 The [README](README.md#how-thunderllm-speeds-up-inference) now explains how the runtime uses quantized matrix multiplication, CUDA graph replay and expert placement. It also covers sparse attention, KV cache reuse across slots, draft verification, GPU candidate selection and scheduling new prompts during generation.
